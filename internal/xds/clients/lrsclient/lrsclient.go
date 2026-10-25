@@ -68,6 +68,9 @@ func New(config Config) (*Client, error) {
 	if config.TransportBuilder == nil {
 		return nil, errors.New("lrsclient: transport builder is nil")
 	}
+	if _, err := clientsinternal.NodeProto(config.Node); err != nil {
+		return nil, fmt.Errorf("lrsclient: %w", err)
+	}
 
 	minInterval := config.MinLoadReportingInterval
 	if minInterval <= 0 {
@@ -130,7 +133,10 @@ func (c *Client) getOrCreateLRSStream(serverIdentifier clients.ServerIdentifier)
 		return nil, fmt.Errorf("lrsclient: failed to create transport for server identifier %s: %v", serverIdentifier, err)
 	}
 
-	nodeProto := clientsinternal.NodeProto(c.node)
+	nodeProto, err := clientsinternal.NodeProto(c.node)
+	if err != nil {
+		return nil, fmt.Errorf("lrsclient: failed to convert node: %w", err)
+	}
 	nodeProto.ClientFeatures = []string{clientFeatureNoOverprovisioning, clientFeatureResourceWrapper}
 	lrs := newStreamImpl(streamOpts{
 		transport:   tr,
