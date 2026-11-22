@@ -32,7 +32,7 @@ import (
 const accessTokenCredsTypeURL = "type.googleapis.com/envoy.extensions.grpc_service.call_credentials.access_token.v3.AccessTokenCredentials"
 
 func init() {
-	RegisterCallCredsParser(accessTokenCredsTypeURL, func(config *anypb.Any) (BuildableCallCreds, error) {
+	RegisterCallCredsParser(accessTokenCredsTypeURL, func(config *anypb.Any) (*CallCreds, error) {
 		var accessToken accesstokenpb.AccessTokenCredentials
 		if err := anypb.UnmarshalTo(config, &accessToken, proto.UnmarshalOptions{}); err != nil {
 			return nil, fmt.Errorf("credentials: failed to unmarshal AccessTokenCredentials: %v", err)
@@ -41,9 +41,9 @@ func init() {
 			return nil, fmt.Errorf("credentials: access token must be non-empty")
 		}
 		token := accessToken.GetToken()
-		return &CallCreds{identity: protoIdentity(config), build: func() (credentials.PerRPCCredentials, func(), error) {
+		return NewCallCreds(protoIdentity(config), func() (credentials.PerRPCCredentials, func(), error) {
 			return &accessTokenCallCreds{token: token}, func() {}, nil
-		}}, nil
+		}), nil
 	})
 }
 

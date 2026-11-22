@@ -1151,8 +1151,8 @@ func (s) TestGetConfiguration_Federation(t *testing.T) {
 						}},
 						// Equal compares the built credentials by identity, so
 						// the fixture carries identity-only pairs.
-						sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
-						sideCallCreds: []*xdscreds.CallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{
+						sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+						sideCallCreds: []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{
 							Type: "jwt_token_file",
 							Data: json.RawMessage("{\n\"jwt_token_file\": \"/var/run/secrets/tokens/istio-token\"\n}"),
 						})},
@@ -1761,7 +1761,7 @@ func (s) TestAllowedGRPCServices_UnmarshalJSON(t *testing.T) {
 			json: `{"dns:///sharding-service:443": {"channel_creds": [{"type": "insecure"}]}}`,
 			want: AllowedGRPCServices{target: {
 				targetURI:        target,
-				sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+				sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
 			}},
 		},
 		{
@@ -1769,8 +1769,8 @@ func (s) TestAllowedGRPCServices_UnmarshalJSON(t *testing.T) {
 			json: `{"dns:///sharding-service:443": {"channel_creds": [{"type": "insecure"}], "call_creds": [{"type": "jwt_token_file", "config": {"jwt_token_file": "/var/run/secrets/tokens/istio-token"}}]}}`,
 			want: AllowedGRPCServices{target: {
 				targetURI:        target,
-				sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
-				sideCallCreds: []*xdscreds.CallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{
+				sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+				sideCallCreds: []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{
 					Type: "jwt_token_file",
 					Data: json.RawMessage(`{"jwt_token_file": "/var/run/secrets/tokens/istio-token"}`),
 				})},
@@ -1784,7 +1784,7 @@ func (s) TestAllowedGRPCServices_UnmarshalJSON(t *testing.T) {
 			json: `{"dns:///sharding-service:443": {"channel_creds": [{"type": "insecure"}], "call_creds": [{"type": "unsupported_call_creds_type"}]}}`,
 			want: AllowedGRPCServices{target: {
 				targetURI:        target,
-				sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+				sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
 			}},
 		},
 		{
@@ -1794,13 +1794,13 @@ func (s) TestAllowedGRPCServices_UnmarshalJSON(t *testing.T) {
 			json: `{"dns:///sharding-service:443": {"channel_creds": [{"type": "insecure"}], "call_creds": [{"type": "jwt_token_file", "config": {"jwt_token_file": "/tokens/token-one"}}, {"type": "jwt_token_file", "config": {"jwt_token_file": "/tokens/token-two"}}]}}`,
 			want: AllowedGRPCServices{target: {
 				targetURI:        target,
-				sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+				sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
 				sideCallCreds: []*xdscreds.CallCreds{
-					xdscreds.NewCallCreds(nil, xdscreds.Identity{
+					xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{
 						Type: "jwt_token_file",
 						Data: json.RawMessage(`{"jwt_token_file": "/tokens/token-one"}`),
 					}),
-					xdscreds.NewCallCreds(nil, xdscreds.Identity{
+					xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{
 						Type: "jwt_token_file",
 						Data: json.RawMessage(`{"jwt_token_file": "/tokens/token-two"}`),
 					}),
@@ -1813,7 +1813,7 @@ func (s) TestAllowedGRPCServices_UnmarshalJSON(t *testing.T) {
 			json: `{"dns:///sharding-service:443": {"channel_creds": [{"type": "tls", "config": {}}]}}`,
 			want: AllowedGRPCServices{target: {
 				targetURI:        target,
-				sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: json.RawMessage("{}")}),
+				sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: json.RawMessage("{}")}),
 			}},
 		},
 		{
@@ -1821,7 +1821,7 @@ func (s) TestAllowedGRPCServices_UnmarshalJSON(t *testing.T) {
 			json: `{"dns:///sharding-service:443": {"channel_creds": [{"type": "unsupported_cred_type"}, {"type": "insecure"}]}}`,
 			want: AllowedGRPCServices{target: {
 				targetURI:        target,
-				sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+				sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
 			}},
 		},
 	}
@@ -1967,7 +1967,7 @@ func (s) TestAllowedGRPCServices_Enabled(t *testing.T) {
 	cfg := `{"dns:///side-channel:443": {"channel_creds": [{"type": "insecure"}]}}`
 	want := AllowedGRPCServices{target: {
 		targetURI:        target,
-		sideChannelCreds: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+		sideChannelCreds: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
 	}}
 
 	tests := []struct {

@@ -566,7 +566,7 @@ func (s) TestConvertToServiceConfig_Autosharding_UntrustedServer(t *testing.T) {
 
 	wantGS := &grpcservice.Config{
 		TargetURI:          shardingServiceURI,
-		ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+		ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
 	}
 	wantKey := wantGS.Key()
 	wantGRPCServices := map[string]*grpcservice.Config{wantKey: wantGS}
@@ -696,7 +696,7 @@ func (s) TestConvertToServiceConfig_Autosharding_TrustedServer(t *testing.T) {
 
 	wantInsecureGS := &grpcservice.Config{
 		TargetURI: shardingServiceURI,
-		ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{
+		ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{
 			Type: insecurePlugin.GetTypeUrl(),
 			Data: insecurePlugin.GetValue(),
 		}),
@@ -705,7 +705,7 @@ func (s) TestConvertToServiceConfig_Autosharding_TrustedServer(t *testing.T) {
 
 	wantXDSCredsGS := &grpcservice.Config{
 		TargetURI: shardingServiceURI,
-		ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{
+		ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{
 			Type: xdsWithInsecureFallbackPlugin.GetTypeUrl(),
 			Data: xdsWithInsecureFallbackPlugin.GetValue(),
 		}),

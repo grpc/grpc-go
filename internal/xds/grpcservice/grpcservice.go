@@ -58,11 +58,11 @@ type Config struct {
 	InitialMetadata metadata.MD
 	// ChannelCredentials are the channel credentials to create the side
 	// channel with, paired with the identity of their source configuration.
-	ChannelCredentials xdscreds.BuildableChannelCreds
+	ChannelCredentials *xdscreds.ChannelCreds
 	// CallCredentials are the call credentials to apply to RPCs sent on the
 	// side channel, paired with the identities of their source
 	// configurations, preserving order.
-	CallCredentials []xdscreds.BuildableCallCreds
+	CallCredentials []*xdscreds.CallCreds
 }
 
 // Key returns a string that uniquely identifies the config , suitable for use
@@ -120,51 +120,49 @@ func (c *Config) Equal(other *Config) bool {
 	targetEqual := c.TargetURI == other.TargetURI
 	timeoutEqual := c.Timeout == other.Timeout
 	metadataEqual := maps.EqualFunc(c.InitialMetadata, other.InitialMetadata, slices.Equal)
-	channelCredsEqual := xdscreds.EqualChannelCreds(c.ChannelCredentials, other.ChannelCredentials)
-	callCredsEqual := slices.EqualFunc(c.CallCredentials, other.CallCredentials, xdscreds.EqualCallCreds)
+	channelCredsEqual := c.ChannelCredentials.Equal(other.ChannelCredentials)
+	callCredsEqual := slices.EqualFunc(c.CallCredentials, other.CallCredentials, (*xdscreds.CallCreds).Equal)
 	return targetEqual && timeoutEqual && metadataEqual && channelCredsEqual && callCredsEqual
 }
 
-// Dial creates a channel and acquires its credentials. The returned release
-// function closes the channel before releasing its credentials. It is safe to
-// call repeatedly or concurrently, and is the only way to close the channel.
-// Failures release any credentials already acquired.
-func (c *Config) Dial(opts ...grpc.DialOption) (_ grpc.ClientConnInterface, _ func(), err error) {
+// Dial creates a gRPC channel to the external service specified by Config,
+// along with any credentials it requires. If Dial fails, it releases any
+// credentials it already created and returns a non-nil error.
+//
+// On success it returns the new channel and a cleanup function that closes the
+// channel before releasing its credentials. The cleanup function is safe to call
+// repeatedly or concurrently.
+func (c *Config) Dial(opts ...grpc.DialOption) (grpc.ClientConnInterface, func(), error) {
 	bundle, release, err := c.ChannelCredentials.Build()
 	if err != nil {
 		return nil, nil, err
 	}
 	cleanups := []func(){release}
 	cleanup := func() {
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			if cleanups[i] != nil {
-				cleanups[i]()
-			}
+		for _, release := range cleanups {
+			release()
 		}
 	}
-	defer func() {
-		if err != nil {
-			cleanup()
-		}
-	}()
 	// Append credentials last so the supplied options cannot override them.
 	dialOpts := make([]grpc.DialOption, 0, len(opts)+len(c.CallCredentials)+1)
 	dialOpts = append(dialOpts, opts...)
 	dialOpts = append(dialOpts, grpc.WithCredentialsBundle(bundle))
 	for _, config := range c.CallCredentials {
-		creds, release, err := config.Build()
+		callCreds, callRelease, err := config.Build()
 		if err != nil {
+			cleanup()
 			return nil, nil, err
 		}
-		cleanups = append(cleanups, release)
-		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(creds))
+		cleanups = append(cleanups, callRelease)
+		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(callCreds))
 	}
-	conn, err := grpc.NewClient(c.TargetURI, dialOpts...)
+	cc, err := grpc.NewClient(c.TargetURI, dialOpts...)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
-	return conn, sync.OnceFunc(func() {
-		conn.Close()
+	return cc, sync.OnceFunc(func() {
+		cc.Close()
 		cleanup()
 	}), nil
 }
@@ -181,7 +179,7 @@ func (c *Config) Dial(opts ...grpc.DialOption) (_ grpc.ClientConnInterface, _ fu
 // the credentials configured there.
 //
 // Parse validates credential configurations without acquiring resources.
-// Credentials are built only when Dial creates a channel.
+// Credentials are built only in Dial.
 func Parse(gs *v3corepb.GrpcService, bc *bootstrap.Config, sc *bootstrap.ServerConfig) (*Config, error) {
 	googleGrpc := gs.GetGoogleGrpc()
 	if googleGrpc == nil {
@@ -227,7 +225,7 @@ func Parse(gs *v3corepb.GrpcService, bc *bootstrap.Config, sc *bootstrap.ServerC
 
 // parseChannelCredentials validates the first supported channel plugin.
 // A malformed supported plugin is an error, not a reason to try the next one.
-func parseChannelCredentials(plugins []*anypb.Any, bc *bootstrap.Config) (xdscreds.BuildableChannelCreds, error) {
+func parseChannelCredentials(plugins []*anypb.Any, bc *bootstrap.Config) (*xdscreds.ChannelCreds, error) {
 	for _, plugin := range plugins {
 		if plugin == nil {
 			continue
@@ -236,19 +234,19 @@ func parseChannelCredentials(plugins []*anypb.Any, bc *bootstrap.Config) (xdscre
 		if parser == nil {
 			continue
 		}
-		parsed, err := parser(plugin, bc)
+		creds, err := parser(plugin, bc)
 		if err != nil {
 			return nil, fmt.Errorf("grpcservice: failed to parse channel credentials %q: %v", plugin.GetTypeUrl(), err)
 		}
-		return parsed, nil
+		return creds, nil
 	}
 	return nil, fmt.Errorf("grpcservice: no supported channel credentials found in grpc_service")
 }
 
 // parseCallCredentials validates supported call plugins, preserving their order.
 // Unsupported plugins are skipped. Call credentials are optional.
-func parseCallCredentials(plugins []*anypb.Any) ([]xdscreds.BuildableCallCreds, error) {
-	var out []xdscreds.BuildableCallCreds
+func parseCallCredentials(plugins []*anypb.Any) ([]*xdscreds.CallCreds, error) {
+	var out []*xdscreds.CallCreds
 	for _, plugin := range plugins {
 		if plugin == nil {
 			continue
@@ -257,11 +255,11 @@ func parseCallCredentials(plugins []*anypb.Any) ([]xdscreds.BuildableCallCreds, 
 		if parser == nil {
 			continue
 		}
-		parsed, err := parser(plugin)
+		creds, err := parser(plugin)
 		if err != nil {
 			return nil, fmt.Errorf("grpcservice: failed to parse call credentials %q: %v", plugin.GetTypeUrl(), err)
 		}
-		out = append(out, parsed)
+		out = append(out, creds)
 	}
 	return out, nil
 }

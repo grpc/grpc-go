@@ -43,15 +43,14 @@ const (
 )
 
 func init() {
-	RegisterChannelCredsParser(insecureCredsTypeURL, func(config *anypb.Any, _ CertProviderConfigResolver) (BuildableChannelCreds, error) {
-		return newChannelCreds(config, func() (credentials.Bundle, func(), error) { return insecure.NewBundle(), func() {}, nil }), nil
+	RegisterChannelCredsParser(insecureCredsTypeURL, func(config *anypb.Any, _ CertProviderConfigResolver) (*ChannelCreds, error) {
+		return NewChannelCreds(protoIdentity(config), func() (credentials.Bundle, func(), error) { return insecure.NewBundle(), func() {}, nil }), nil
 	})
-	RegisterChannelCredsParser(googleDefaultCredsTypeURL, func(config *anypb.Any, _ CertProviderConfigResolver) (BuildableChannelCreds, error) {
-		return newChannelCreds(config, func() (credentials.Bundle, func(), error) { return google.NewDefaultCredentials(), func() {}, nil }), nil
+	RegisterChannelCredsParser(googleDefaultCredsTypeURL, func(config *anypb.Any, _ CertProviderConfigResolver) (*ChannelCreds, error) {
+		return NewChannelCreds(protoIdentity(config), func() (credentials.Bundle, func(), error) { return google.NewDefaultCredentials(), func() {}, nil }), nil
 	})
-	// Side channels have no xDS cluster security configuration. Resolve the
-	// required fallback without building it, preserving the outer identity.
-	RegisterChannelCredsParser(xdsCredsTypeURL, func(config *anypb.Any, resolver CertProviderConfigResolver) (BuildableChannelCreds, error) {
+	// Side channels use the configured fallback credentials.
+	RegisterChannelCredsParser(xdsCredsTypeURL, func(config *anypb.Any, resolver CertProviderConfigResolver) (*ChannelCreds, error) {
 		var cfg xdscredspb.XdsCredentials
 		if err := anypb.UnmarshalTo(config, &cfg, proto.UnmarshalOptions{}); err != nil {
 			return nil, fmt.Errorf("credentials: failed to unmarshal XdsCredentials: %v", err)
@@ -68,7 +67,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		return newChannelCreds(config, parsed.Build), nil
+		return NewChannelCreds(protoIdentity(config), parsed.Build), nil
 	})
 }
 
@@ -80,31 +79,12 @@ type CertProviderConfigResolver interface {
 	CertProviderConfigs() map[string]*certprovider.BuildableConfig
 }
 
-// BuildableChannelCreds is validated channel credential configuration.
-// Parsed configurations hold no acquired resources. Bootstrap adapters borrow
-// credentials whose lifetime remains owned by bootstrap.
-// Build acquires resources for one channel; the returned function releases
-// them after the channel closes. Build must clean up partial acquisitions on error.
-// Each successful Build must be released independently, even when providers
-// are shared internally.
-type BuildableChannelCreds interface {
-	Identity() Identity
-	Build() (credentials.Bundle, func(), error)
-}
-
-// BuildableCallCreds is validated call credential configuration, with the same
-// acquisition and release contract as BuildableChannelCreds.
-type BuildableCallCreds interface {
-	Identity() Identity
-	Build() (credentials.PerRPCCredentials, func(), error)
-}
-
 // ChannelCredsParser validates a plugin and resolves bootstrap references.
 // It must not acquire resources.
-type ChannelCredsParser func(*anypb.Any, CertProviderConfigResolver) (BuildableChannelCreds, error)
+type ChannelCredsParser func(*anypb.Any, CertProviderConfigResolver) (*ChannelCreds, error)
 
 // CallCredsParser validates a call credentials plugin without acquiring resources.
-type CallCredsParser func(*anypb.Any) (BuildableCallCreds, error)
+type CallCredsParser func(*anypb.Any) (*CallCreds, error)
 
 var (
 	// channelCredsParsers is a map from proto type URL to
@@ -116,8 +96,8 @@ var (
 
 // RegisterChannelCredsParser registers the parser for the given proto type
 // URL. Must be called at init time. Not thread safe.
-func RegisterChannelCredsParser(typeURL string, b ChannelCredsParser) {
-	channelCredsParsers[typeURL] = b
+func RegisterChannelCredsParser(typeURL string, parser ChannelCredsParser) {
+	channelCredsParsers[typeURL] = parser
 }
 
 // GetChannelCredsParser returns the parser registered for the given proto
@@ -128,8 +108,8 @@ func GetChannelCredsParser(typeURL string) ChannelCredsParser {
 
 // RegisterCallCredsParser registers the parser for the given proto type
 // URL. Must be called at init time. Not thread safe.
-func RegisterCallCredsParser(typeURL string, b CallCredsParser) {
-	callCredsParsers[typeURL] = b
+func RegisterCallCredsParser(typeURL string, parser CallCredsParser) {
+	callCredsParsers[typeURL] = parser
 }
 
 // GetCallCredsParser returns the parser registered for the given proto type
@@ -153,30 +133,35 @@ func (i Identity) Equal(other Identity) bool {
 	return i.Type == other.Type && bytes.Equal(i.Data, other.Data)
 }
 
-// ChannelCreds is buildable channel credential configuration.
+// ChannelCreds is a validated channel credential configuration. It holds no
+// resources and is safe for concurrent use.
 type ChannelCreds struct {
 	identity Identity
 	build    func() (credentials.Bundle, func(), error)
 }
 
 func protoIdentity(config *anypb.Any) Identity {
-	return Identity{Type: config.GetTypeUrl(), Data: bytes.Clone(config.GetValue())}
+	return Identity{Type: config.GetTypeUrl(), Data: config.GetValue()}
 }
 
-func newChannelCreds(config *anypb.Any, build func() (credentials.Bundle, func(), error)) *ChannelCreds {
-	return &ChannelCreds{identity: protoIdentity(config), build: build}
-}
-
-// NewChannelCreds adapts a bundle owned by bootstrap. Build borrows the bundle
-// and returns a no-op release; bootstrap remains responsible for cleanup.
-func NewChannelCreds(bundle credentials.Bundle, identity Identity) *ChannelCreds {
+// NewChannelCreds creates a configuration whose Build calls build.
+// build must be safe for concurrent use and follow the Build contract.
+func NewChannelCreds(identity Identity, build func() (credentials.Bundle, func(), error)) *ChannelCreds {
 	identity.Data = bytes.Clone(identity.Data)
-	return &ChannelCreds{identity: identity, build: func() (credentials.Bundle, func(), error) {
-		return bundle, func() {}, nil
-	}}
+	return &ChannelCreds{identity: identity, build: build}
 }
 
-// Build acquires credentials for a channel.
+// NewBorrowedChannelCreds wraps a bundle owned elsewhere, such as by bootstrap.
+func NewBorrowedChannelCreds(bundle credentials.Bundle, identity Identity) *ChannelCreds {
+	return NewChannelCreds(identity, func() (credentials.Bundle, func(), error) {
+		return bundle, func() {}, nil
+	})
+}
+
+// Build acquires credentials for one channel. On success the caller must
+// invoke the non-nil release function exactly once, after closing the channel.
+// Each build is released independently, including builds that share resources.
+// On error Build releases any partial acquisitions itself.
 func (c *ChannelCreds) Build() (credentials.Bundle, func(), error) { return c.build() }
 
 // Identity returns the source configuration identity.
@@ -192,22 +177,28 @@ func (c *ChannelCreds) Equal(other *ChannelCreds) bool {
 	return c.identity.Equal(other.identity)
 }
 
-// CallCreds is buildable call credential configuration.
+// CallCreds is the call credential counterpart of ChannelCreds.
 type CallCreds struct {
 	identity Identity
 	build    func() (credentials.PerRPCCredentials, func(), error)
 }
 
-// NewCallCreds adapts call credentials owned by bootstrap. Build borrows them
-// and returns a no-op release.
-func NewCallCreds(creds credentials.PerRPCCredentials, identity Identity) *CallCreds {
+// NewCallCreds creates a configuration whose Build calls build.
+// build must be safe for concurrent use and follow the Build contract.
+func NewCallCreds(identity Identity, build func() (credentials.PerRPCCredentials, func(), error)) *CallCreds {
 	identity.Data = bytes.Clone(identity.Data)
-	return &CallCreds{identity: identity, build: func() (credentials.PerRPCCredentials, func(), error) {
-		return creds, func() {}, nil
-	}}
+	return &CallCreds{identity: identity, build: build}
 }
 
-// Build acquires call credentials for a channel.
+// NewBorrowedCallCreds wraps call credentials owned elsewhere.
+func NewBorrowedCallCreds(creds credentials.PerRPCCredentials, identity Identity) *CallCreds {
+	return NewCallCreds(identity, func() (credentials.PerRPCCredentials, func(), error) {
+		return creds, func() {}, nil
+	})
+}
+
+// Build acquires call credentials for one channel. See ChannelCreds.Build
+// for the release contract.
 func (c *CallCreds) Build() (credentials.PerRPCCredentials, func(), error) { return c.build() }
 
 // Identity returns the source configuration identity.
@@ -221,20 +212,4 @@ func (c *CallCreds) Equal(other *CallCreds) bool {
 		return c == other
 	}
 	return c.identity.Equal(other.identity)
-}
-
-// EqualChannelCreds compares buildable channel credential identities.
-func EqualChannelCreds(a, b BuildableChannelCreds) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	return a.Identity().Equal(b.Identity())
-}
-
-// EqualCallCreds compares buildable call credential identities.
-func EqualCallCreds(a, b BuildableCallCreds) bool {
-	if a == nil || b == nil {
-		return a == nil && b == nil
-	}
-	return a.Identity().Equal(b.Identity())
 }

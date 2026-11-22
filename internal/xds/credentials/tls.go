@@ -41,7 +41,7 @@ func init() {
 
 // parseTLSCredentials resolves and validates both provider references without
 // starting providers. Startup failures are reported by Build at channel creation.
-func parseTLSCredentials(config *anypb.Any, resolver CertProviderConfigResolver) (BuildableChannelCreds, error) {
+func parseTLSCredentials(config *anypb.Any, resolver CertProviderConfigResolver) (*ChannelCreds, error) {
 	var cfg tlscredspb.TlsCredentials
 	if err := anypb.UnmarshalTo(config, &cfg, proto.UnmarshalOptions{}); err != nil {
 		return nil, fmt.Errorf("credentials: failed to unmarshal TlsCredentials: %v", err)
@@ -70,7 +70,7 @@ func parseTLSCredentials(config *anypb.Any, resolver CertProviderConfigResolver)
 		}
 		identityOpts = certprovider.BuildOptions{CertName: identity.GetCertificateName(), WantIdentity: true}
 	}
-	return newChannelCreds(config, func() (credentials.Bundle, func(), error) {
+	return NewChannelCreds(protoIdentity(config), func() (credentials.Bundle, func(), error) {
 		rootProvider, err := rootCfg.Build(rootOpts)
 		if err != nil {
 			return nil, nil, fmt.Errorf("credentials: failed to build root certificate provider: %v", err)

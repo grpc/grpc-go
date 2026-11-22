@@ -64,10 +64,10 @@ func (s) TestAccessTokenCredsParse_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			callCreds, err := xdscreds.GetCallCredsParser(accessTokenCredsTypeURL)(tt.config)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Build returned error %v, want error containing %q", err, tt.wantErr)
+				t.Fatalf("Parse returned error %v, want error containing %q", err, tt.wantErr)
 			}
 			if callCreds != nil {
-				t.Errorf("Build returned non-nil call credentials alongside error")
+				t.Errorf("Parse returned non-nil call credentials alongside error")
 			}
 		})
 	}

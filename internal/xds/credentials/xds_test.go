@@ -80,7 +80,7 @@ func (s) TestXDSCredsParse_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := xdscreds.GetChannelCredsParser(xdsCredsTypeURL)(tt.config, nil)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Build returned error %v, want error containing %q", err, tt.wantErr)
+				t.Fatalf("Parse returned error %v, want error containing %q", err, tt.wantErr)
 			}
 		})
 	}

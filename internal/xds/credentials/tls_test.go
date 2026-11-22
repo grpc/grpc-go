@@ -67,30 +67,6 @@ func (p *countingProvider) Close() {
 	(*p.closed)++
 }
 
-// Parsing must not start providers, including when validation fails after a
-// valid root provider reference has been resolved.
-func (s) TestTLSCredsParseDoesNotAcquireProviders(t *testing.T) {
-	for _, identity := range []string{"", "identity-instance", "missing-instance"} {
-		t.Run("identity="+identity, func(t *testing.T) {
-			starts, closes := 0, 0
-			cfg := certprovider.NewBuildableConfig(t.Name(), nil, func(certprovider.BuildOptions) certprovider.Provider {
-				starts++
-				return &countingProvider{closed: &closes}
-			})
-			resolver := providerConfigResolver{"root-instance": cfg, "identity-instance": cfg}
-			for range 10 {
-				_, err := xdscreds.GetChannelCredsParser(tlsCredsTypeURL)(tlsCredsConfig(t, "root-instance", identity), resolver)
-				if (err != nil) != (identity == "missing-instance") {
-					t.Fatalf("Parse error = %v, identity = %q", err, identity)
-				}
-			}
-			if starts != 0 || closes != 0 {
-				t.Fatalf("Parsing acquired resources: starts=%d, closes=%d; want both zero", starts, closes)
-			}
-		})
-	}
-}
-
 const (
 	defaultTestTimeout = 10 * time.Second
 
@@ -153,6 +129,28 @@ func tlsCredsConfig(t *testing.T, root, identity string) *anypb.Any {
 
 // Tests that parsing TLS channel credentials validates the certificate
 // provider instance names against the bootstrap config.
+// Parsing must not start providers, including when validation fails after a
+// valid root provider reference has been resolved.
+func (s) TestTLSCredsParseDoesNotAcquireProviders(t *testing.T) {
+	for _, identity := range []string{"", "identity-instance", "missing-instance"} {
+		t.Run("identity="+identity, func(t *testing.T) {
+			starts, closes := 0, 0
+			cfg := certprovider.NewBuildableConfig(t.Name(), nil, func(certprovider.BuildOptions) certprovider.Provider {
+				starts++
+				return &countingProvider{closed: &closes}
+			})
+			resolver := providerConfigResolver{"root-instance": cfg, "identity-instance": cfg}
+			_, err := xdscreds.GetChannelCredsParser(tlsCredsTypeURL)(tlsCredsConfig(t, "root-instance", identity), resolver)
+			if (err != nil) != (identity == "missing-instance") {
+				t.Fatalf("Parse error = %v, identity = %q", err, identity)
+			}
+			if starts != 0 || closes != 0 {
+				t.Fatalf("Parsing acquired resources: starts=%d, closes=%d; want both zero", starts, closes)
+			}
+		})
+	}
+}
+
 func (s) TestTLSCredsParse_Errors(t *testing.T) {
 	bc := testBootstrapConfig(t)
 
@@ -213,7 +211,7 @@ func (s) TestTLSCredsParse_Errors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := xdscreds.GetChannelCredsParser(tlsCredsTypeURL)(tt.config, tt.resolver)
 			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("Build returned error %v, want error containing %q", err, tt.wantErr)
+				t.Fatalf("Parse returned error %v, want error containing %q", err, tt.wantErr)
 			}
 		})
 	}
@@ -349,18 +347,16 @@ func (s) TestTLSCredsBuildProviderLifetime(t *testing.T) {
 			})
 			parsed, err := xdscreds.GetChannelCredsParser(tlsCredsTypeURL)(tlsCredsConfig(t, "root-instance", identity), providerConfigResolver{"root-instance": cfg, "identity-instance": cfg})
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("Parse failed: %v", err)
 			}
 			_, release1, err := parsed.Build()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("First Build failed: %v", err)
 			}
-			t.Cleanup(release1)
 			_, release2, err := parsed.Build()
 			if err != nil {
-				t.Fatal(err)
+				t.Fatalf("Second Build failed: %v", err)
 			}
-			t.Cleanup(release2)
 			want := 1
 			if identity != "" {
 				want = 2

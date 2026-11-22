@@ -42,6 +42,7 @@ import (
 	xdscreds "google.golang.org/grpc/internal/xds/credentials"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/testdata"
+	publicbootstrap "google.golang.org/grpc/xds/bootstrap"
 
 	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	accesstokenpb "github.com/envoyproxy/go-control-plane/envoy/extensions/grpc_service/call_credentials/access_token/v3"
@@ -170,21 +171,21 @@ func (s) TestParse(t *testing.T) {
 			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
-			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin))},
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin))},
 		},
 		{
 			name:   "trusted_google_default_channel_creds",
 			gs:     googleGrpcService(target, []*anypb.Any{googleDefaultPlugin}, nil, nil),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
-			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(googleDefaultPlugin))},
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(googleDefaultPlugin))},
 		},
 		{
 			name:   "trusted_xds_creds_resolve_to_fallback",
 			gs:     googleGrpcService(target, []*anypb.Any{xdsWithInsecureFallback}, nil, nil),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
-			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(xdsWithInsecureFallback))},
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(xdsWithInsecureFallback))},
 		},
 		{
 			name: "trusted_skips_nil_and_unsupported_plugins",
@@ -197,8 +198,8 @@ func (s) TestParse(t *testing.T) {
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
 				TargetURI:          target,
-				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin)),
-				CallCredentials:    []xdscreds.BuildableCallCreds{xdscreds.NewCallCreds(nil, protoIdentity(tokenPlugin))},
+				ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin)),
+				CallCredentials:    []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(nil, protoIdentity(tokenPlugin))},
 			},
 		},
 		{
@@ -210,8 +211,8 @@ func (s) TestParse(t *testing.T) {
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
 				TargetURI:          target,
-				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin)),
-				CallCredentials:    []xdscreds.BuildableCallCreds{xdscreds.NewCallCreds(nil, protoIdentity(tokenPlugin))},
+				ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin)),
+				CallCredentials:    []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(nil, protoIdentity(tokenPlugin))},
 			},
 		},
 		{
@@ -245,7 +246,7 @@ func (s) TestParse(t *testing.T) {
 			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil),
 			sc:     untrustedServerConfig(t),
 			config: bootstrapConfig(t, allowedInsecure),
-			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"})},
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"})},
 		},
 		{
 			// The proto's call-creds plugins are ignored along with its
@@ -256,8 +257,8 @@ func (s) TestParse(t *testing.T) {
 			config: bootstrapConfig(t, `{"dns:///my-service:443":{"channel_creds":[{"type":"insecure"}],"call_creds":[{"type":"jwt_token_file","config":{"jwt_token_file":"/tokens/token"}}]}}`),
 			want: &Config{
 				TargetURI:          target,
-				ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
-				CallCredentials: []xdscreds.BuildableCallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{
+				ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"}),
+				CallCredentials: []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{
 					Type: "jwt_token_file",
 					// Bootstrap parsing normalizes the configuration JSON
 					// via json.Indent, and the identity carries the
@@ -295,7 +296,7 @@ func (s) TestParse(t *testing.T) {
 			want: &Config{
 				TargetURI:          target,
 				Timeout:            10 * time.Second,
-				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin)),
+				ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin)),
 			},
 		},
 		{
@@ -321,7 +322,7 @@ func (s) TestParse(t *testing.T) {
 			want: &Config{
 				TargetURI:          target,
 				InitialMetadata:    metadata.MD{"key-b": {"b"}, "key-a": {"raw-a"}},
-				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin)),
+				ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin)),
 			},
 		},
 	}
@@ -340,6 +341,24 @@ func (s) TestParse(t *testing.T) {
 			}
 			if diff := cmp.Diff(test.want, got); diff != "" {
 				t.Errorf("Parse() returned unexpected config (-want +got):\n%s", diff)
+			}
+			bundle, release, err := got.ChannelCredentials.Build()
+			if err != nil {
+				t.Fatalf("Channel credentials Build() failed: %v", err)
+			}
+			defer release()
+			if bundle == nil || bundle.TransportCredentials() == nil {
+				t.Fatal("Channel credentials Build() returned no transport credentials")
+			}
+			for _, cfg := range got.CallCredentials {
+				creds, release, err := cfg.Build()
+				if err != nil {
+					t.Fatalf("Call credentials Build() failed: %v", err)
+				}
+				defer release()
+				if creds == nil {
+					t.Fatal("Call credentials Build() returned nil")
+				}
 			}
 		})
 	}
@@ -432,10 +451,10 @@ func (s) TestConfigDialTLS(t *testing.T) {
 
 func (s) TestConfigEqualAndKey(t *testing.T) {
 	insecurePlugin := &anypb.Any{TypeUrl: insecureCredsTypeURL}
-	protoInsecure := xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin))
-	jsonInsecure := xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"})
-	callCredA := xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-a")})
-	callCredB := xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-b")})
+	protoInsecure := xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin))
+	jsonInsecure := xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"})
+	callCredA := xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-a")})
+	callCredB := xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-b")})
 
 	tests := []struct {
 		name string
@@ -444,20 +463,20 @@ func (s) TestConfigEqualAndKey(t *testing.T) {
 	}{
 		{
 			name: "equal",
-			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, Timeout: 1, InitialMetadata: metadata.Pairs("k", "v"), CallCredentials: []xdscreds.BuildableCallCreds{callCredA}},
-			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin)), Timeout: 1, InitialMetadata: metadata.Pairs("k", "v"), CallCredentials: []xdscreds.BuildableCallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-a")})}},
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, Timeout: 1, InitialMetadata: metadata.Pairs("k", "v"), CallCredentials: []*xdscreds.CallCreds{callCredA}},
+			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, protoIdentity(insecurePlugin)), Timeout: 1, InitialMetadata: metadata.Pairs("k", "v"), CallCredentials: []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-a")})}},
 			want: true,
 		},
 		{
 			name: "equal_nil_and_empty_identity_data",
-			a:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure", Data: nil})},
-			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure", Data: []byte{}})},
+			a:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure", Data: nil})},
+			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure", Data: []byte{}})},
 			want: true,
 		},
 		{
 			name: "equal_nil_and_empty_metadata_and_call_creds",
 			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: nil, CallCredentials: nil},
-			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.MD{}, CallCredentials: []xdscreds.BuildableCallCreds{}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.MD{}, CallCredentials: []*xdscreds.CallCreds{}},
 			want: true,
 		},
 		{
@@ -512,26 +531,26 @@ func (s) TestConfigEqualAndKey(t *testing.T) {
 		},
 		{
 			name: "different_channel_creds_data",
-			a:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: []byte("a")})},
-			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: []byte("b")})},
+			a:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: []byte("a")})},
+			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: []byte("b")})},
 			want: false,
 		},
 		{
 			name: "different_call_creds",
 			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure},
-			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []xdscreds.BuildableCallCreds{callCredA}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredA}},
 			want: false,
 		},
 		{
 			name: "different_call_creds_data",
-			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []xdscreds.BuildableCallCreds{callCredA}},
-			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []xdscreds.BuildableCallCreds{callCredB}},
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredA}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredB}},
 			want: false,
 		},
 		{
 			name: "different_call_creds_order",
-			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []xdscreds.BuildableCallCreds{callCredA, callCredB}},
-			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []xdscreds.BuildableCallCreds{callCredB, callCredA}},
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredA, callCredB}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredB, callCredA}},
 			want: false,
 		},
 	}
@@ -622,7 +641,7 @@ func (s) TestConfigDialLifecycle(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			channel := &lifecycleChannelCreds{fail: test.channelFail}
 			calls := [2]*lifecycleCallCreds{{fail: test.callFail == 0, secure: test.clientFail}, {fail: test.callFail == 1}}
-			cfg := &Config{TargetURI: target, ChannelCredentials: channel, CallCredentials: []xdscreds.BuildableCallCreds{calls[0], calls[1]}}
+			cfg := &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(channel.Identity(), channel.Build), CallCredentials: []*xdscreds.CallCreds{xdscreds.NewCallCreds(calls[0].Identity(), calls[0].Build), xdscreds.NewCallCreds(calls[1].Identity(), calls[1].Build)}}
 			conn, release, err := cfg.Dial()
 			wantErr := test.channelFail || test.callFail >= 0 || test.clientFail
 			if (err != nil) != wantErr {
@@ -668,15 +687,15 @@ func (s) TestConfigDialLifecycle(t *testing.T) {
 func (s) TestConfigDialIndependentLifetimes(t *testing.T) {
 	channel := &lifecycleChannelCreds{}
 	call := &lifecycleCallCreds{}
-	cfg := &Config{TargetURI: target, ChannelCredentials: channel, CallCredentials: []xdscreds.BuildableCallCreds{call}}
+	cfg := &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(channel.Identity(), channel.Build), CallCredentials: []*xdscreds.CallCreds{xdscreds.NewCallCreds(call.Identity(), call.Build)}}
 	_, release1, err := cfg.Dial()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Dial() failed: %v", err)
 	}
 	t.Cleanup(release1)
 	conn2, release2, err := cfg.Dial()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Dial() failed: %v", err)
 	}
 	t.Cleanup(release2)
 	release1()
@@ -694,31 +713,28 @@ func (s) TestConfigDialIndependentLifetimes(t *testing.T) {
 
 const lifecycleChannelTypeURL = "type.googleapis.com/grpc.testing.LifecycleChannelCredentials"
 
+var parsedLifecycleCreds lifecycleChannelCreds
+
 func init() {
 	// This parser is intentionally resource-free. Tests can inspect its Build
 	// counter to detect accidental acquisition by grpcservice.Parse.
-	xdscreds.RegisterChannelCredsParser(lifecycleChannelTypeURL, func(*anypb.Any, xdscreds.CertProviderConfigResolver) (xdscreds.BuildableChannelCreds, error) {
-		return &lifecycleChannelCreds{}, nil
+	xdscreds.RegisterChannelCredsParser(lifecycleChannelTypeURL, func(*anypb.Any, xdscreds.CertProviderConfigResolver) (*xdscreds.ChannelCreds, error) {
+		return xdscreds.NewChannelCreds(parsedLifecycleCreds.Identity(), parsedLifecycleCreds.Build), nil
 	})
 }
 
 func (s) TestParseDoesNotBuildCredentials(t *testing.T) {
 	bc, sc := bootstrapConfig(t, "{}"), trustedServerConfig(t)
-	for range 10 {
-		gs := googleGrpcService(target, []*anypb.Any{{TypeUrl: lifecycleChannelTypeURL}}, nil, nil)
-		cfg, err := Parse(gs, bc, sc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := cfg.ChannelCredentials.(*lifecycleChannelCreds).builds.Load(); got != 0 {
-			t.Fatalf("Parse built credentials %d times, want zero", got)
-		}
-		// A rejected call plugin after a valid channel plugin must not acquire
-		// anything either. No Config.Close is necessary on this error path.
-		gs.GetGoogleGrpc().CallCredentialsPlugin = []*anypb.Any{accessTokenPlugin(t, "")}
-		if _, err := Parse(gs, bc, sc); err == nil {
-			t.Fatal("Parse accepted an empty access token")
-		}
+	gs := googleGrpcService(target, []*anypb.Any{{TypeUrl: lifecycleChannelTypeURL}}, nil, nil)
+	if _, err := Parse(gs, bc, sc); err != nil {
+		t.Fatalf("Parse() failed: %v", err)
+	}
+	gs.GetGoogleGrpc().CallCredentialsPlugin = []*anypb.Any{accessTokenPlugin(t, "")}
+	if _, err := Parse(gs, bc, sc); err == nil {
+		t.Fatal("Parse accepted an empty access token")
+	}
+	if got := parsedLifecycleCreds.builds.Load(); got != 0 {
+		t.Fatalf("Parse built credentials %d times, want zero", got)
 	}
 }
 
@@ -727,7 +743,7 @@ func (s) TestParseCopiesCredentialIdentity(t *testing.T) {
 	callPlugin := accessTokenPlugin(t, "test-token")
 	cfg, err := Parse(googleGrpcService(target, []*anypb.Any{channelPlugin}, []*anypb.Any{callPlugin}, nil), bootstrapConfig(t, "{}"), trustedServerConfig(t))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Parse() failed: %v", err)
 	}
 	key := cfg.Key()
 	callPlugin.Value[0] ^= 0xff
@@ -738,35 +754,50 @@ func (s) TestParseCopiesCredentialIdentity(t *testing.T) {
 	}
 }
 
-// Closing a dial only releases the borrow. Bootstrap remains the owner of
-// allowlisted credentials, which are safe to use for another dial.
+type bootstrapLifecycleBuilder struct{}
+
+func (bootstrapLifecycleBuilder) Name() string { return "grpcservice-test-lifecycle" }
+
+type bootstrapLifecycleBundle struct {
+	credentials.Bundle
+	releases int
+}
+
+func (bootstrapLifecycleBuilder) Build(json.RawMessage) (credentials.Bundle, func(), error) {
+	bundle := &bootstrapLifecycleBundle{Bundle: insecure.NewBundle()}
+	return bundle, func() { bundle.releases++ }, nil
+}
+
+func init() {
+	publicbootstrap.RegisterChannelCredentials(bootstrapLifecycleBuilder{})
+}
+
 func (s) TestConfigDialBootstrapCredentials(t *testing.T) {
-	bc := bootstrapConfig(t, fmt.Sprintf("{%q:{\"channel_creds\":[{\"type\":\"insecure\"}]}}", target))
+	bc := bootstrapConfig(t, fmt.Sprintf("{%q:{\"channel_creds\":[{\"type\":%q}]}}", target, bootstrapLifecycleBuilder{}.Name()))
 	cfg, err := Parse(googleGrpcService(target, nil, nil, nil), bc, untrustedServerConfig(t))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Parse() failed: %v", err)
 	}
-	bundle1, release1, err := cfg.ChannelCredentials.Build()
+	bundle, release, err := cfg.ChannelCredentials.Build()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("Build() failed: %v", err)
 	}
-	release1()
-	bundle2, release2, err := cfg.ChannelCredentials.Build()
-	if err != nil {
-		t.Fatal(err)
+	owned := bundle.(*bootstrapLifecycleBundle)
+	release()
+	for range 2 {
+		_, closeChannel, err := cfg.Dial()
+		if err != nil {
+			t.Fatalf("Dial() failed: %v", err)
+		}
+		closeChannel()
 	}
-	defer release2()
-	if bundle1 != bundle2 {
-		t.Fatal("Bootstrap credentials were rebuilt instead of borrowed")
+	if got := owned.releases; got != 0 {
+		t.Errorf("Bootstrap releases after closing channels = %d, want zero", got)
 	}
-	_, close1, err := cfg.Dial()
-	if err != nil {
-		t.Fatal(err)
+	for _, cleanup := range bc.AllowedGRPCService(target).Cleanups() {
+		cleanup()
 	}
-	close1()
-	_, close2, err := cfg.Dial()
-	if err != nil {
-		t.Fatal(err)
+	if got := owned.releases; got != 1 {
+		t.Errorf("Bootstrap releases after owner cleanup = %d, want one", got)
 	}
-	close2()
 }

@@ -307,7 +307,7 @@ func (cf *clientFilter) getOrCreateExtProcChannel(server *grpcservice.Config) (*
 	}
 
 	// Create the external processor channel without holding the lock. The
-	// release function closes the channel.
+	// release function closes the channel and releases its credentials.
 	cc, release, err := iextproc.CreateExtProcChannel(server)
 	if err != nil {
 		return nil, fmt.Errorf("extproc: failed to create channel to the external processor server %q: %v", server.TargetURI, err)

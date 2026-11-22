@@ -38,7 +38,7 @@ func (s) TestGoogleDefaultCredsDeferredBuild(t *testing.T) {
 	// The ADC file only exists at build time. Parsing must not load it early.
 	const adcJSON = `{"type":"authorized_user","client_id":"test-client","client_secret":"test-secret","refresh_token":"test-token"}`
 	if err := os.WriteFile(filename, []byte(adcJSON), 0o600); err != nil {
-		t.Fatal(err)
+		t.Fatalf("Google-default credential parser failed: %v", err)
 	}
 	bundle, release, err := parsed.Build()
 	if err != nil {
@@ -75,14 +75,10 @@ func (s) TestCredentialConfigEquality(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			var channels [2]*xdscreds.ChannelCreds
 			var calls [2]*xdscreds.CallCreds
-			var buildableChannels [2]xdscreds.BuildableChannelCreds
-			var buildableCalls [2]xdscreds.BuildableCallCreds
 			for i, identity := range []*xdscreds.Identity{test.a, test.b} {
 				if identity != nil {
-					channels[i] = xdscreds.NewChannelCreds(nil, *identity)
-					calls[i] = xdscreds.NewCallCreds(nil, *identity)
-					buildableChannels[i] = channels[i]
-					buildableCalls[i] = calls[i]
+					channels[i] = xdscreds.NewBorrowedChannelCreds(nil, *identity)
+					calls[i] = xdscreds.NewBorrowedCallCreds(nil, *identity)
 				}
 			}
 			if got := channels[0].Equal(channels[1]); got != test.want {
@@ -90,12 +86,6 @@ func (s) TestCredentialConfigEquality(t *testing.T) {
 			}
 			if got := calls[0].Equal(calls[1]); got != test.want {
 				t.Errorf("CallCreds.Equal() = %v, want %v", got, test.want)
-			}
-			if got := xdscreds.EqualChannelCreds(buildableChannels[0], buildableChannels[1]); got != test.want {
-				t.Errorf("EqualChannelCreds() = %v, want %v", got, test.want)
-			}
-			if got := xdscreds.EqualCallCreds(buildableCalls[0], buildableCalls[1]); got != test.want {
-				t.Errorf("EqualCallCreds() = %v, want %v", got, test.want)
 			}
 		})
 	}

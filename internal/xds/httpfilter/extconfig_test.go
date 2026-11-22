@@ -737,7 +737,7 @@ func (s) TestConstructHeaderMap(t *testing.T) {
 // identities, and ignores the per-RPC timeout and initial metadata.
 func (s) TestSharesChannel(t *testing.T) {
 	insecureCreds := func() *xdscreds.ChannelCreds {
-		return xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)
+		return xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "insecure"})
 	}
 	const target = "dns:///proc-server:443"
 
@@ -761,14 +761,14 @@ func (s) TestSharesChannel(t *testing.T) {
 		{
 			name: "different_channel_creds",
 			a:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds()},
-			b:    &grpcservice.Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "other"}, nil)},
+			b:    &grpcservice.Config{TargetURI: target, ChannelCredentials: xdscreds.NewBorrowedChannelCreds(nil, xdscreds.Identity{Type: "other"})},
 			want: false,
 		},
 		{
 			name: "different_call_creds",
 			a:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds()},
 			b: &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds(), CallCredentials: []*xdscreds.CallCreds{
-				xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token"}, nil),
+				xdscreds.NewBorrowedCallCreds(nil, xdscreds.Identity{Type: "access_token"}),
 			}},
 			want: false,
 		},
