@@ -25,6 +25,12 @@ import (
 	"google.golang.org/grpc/internal/mem"
 )
 
+var (
+	_ BufferPool = NopBufferPool{}
+	_ BufferPool = (*TieredBufferPool)(nil)
+	_ BufferPool = (*BinaryTieredBufferPool)(nil)
+)
+
 // BufferPool is a pool of buffers that can be shared and reused, resulting in
 // decreased memory allocation.
 type BufferPool interface {
@@ -70,8 +76,25 @@ func DefaultBufferPool() BufferPool {
 
 // NewTieredBufferPool returns a BufferPool implementation that uses multiple
 // underlying pools of the given pool sizes.
-func NewTieredBufferPool(poolSizes ...int) BufferPool {
-	return mem.NewTieredBufferPool(poolSizes...)
+func NewTieredBufferPool(poolSizes ...int) *TieredBufferPool {
+	return &TieredBufferPool{pool: mem.NewTieredBufferPool(poolSizes...)}
+}
+
+// TieredBufferPool is a BufferPool implementation that uses multiple tiers of
+// underlying pools for different buffer sizes. It must be created using
+// NewTieredBufferPool; the zero value is not usable.
+type TieredBufferPool struct {
+	pool *mem.TieredBufferPool
+}
+
+// Get implements BufferPool.
+func (p *TieredBufferPool) Get(length int) *[]byte {
+	return p.pool.Get(length)
+}
+
+// Put implements BufferPool.
+func (p *TieredBufferPool) Put(buf *[]byte) {
+	p.pool.Put(buf)
 }
 
 // NewBinaryTieredBufferPool returns a BufferPool backed by multiple sub-pools.
@@ -80,13 +103,38 @@ func NewTieredBufferPool(poolSizes ...int) BufferPool {
 // The arguments provided are the exponents for the buffer capacities (powers
 // of 2), not the raw byte sizes. For example, to create a pool of 16KB buffers
 // (2^14 bytes), pass 14 as the argument.
-func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (BufferPool, error) {
-	return mem.NewBinaryTieredBufferPool(powerOfTwoExponents...)
+func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBufferPool, error) {
+	p, err := mem.NewBinaryTieredBufferPool(powerOfTwoExponents...)
+	if err != nil {
+		return nil, err
+	}
+	return &BinaryTieredBufferPool{pool: p}, nil
+}
+
+// BinaryTieredBufferPool is a BufferPool implementation backed by sub-pools
+// whose buffer capacities are powers of two. It must be created using
+// NewBinaryTieredBufferPool; the zero value is not usable.
+type BinaryTieredBufferPool struct {
+	pool *mem.BinaryTieredBufferPool
+}
+
+// Get implements BufferPool.
+func (p *BinaryTieredBufferPool) Get(length int) *[]byte {
+	return p.pool.Get(length)
+}
+
+// Put implements BufferPool.
+func (p *BinaryTieredBufferPool) Put(buf *[]byte) {
+	p.pool.Put(buf)
 }
 
 // NopBufferPool is a buffer pool that returns new buffers without pooling.
-type NopBufferPool struct {
-	mem.NopBufferPool
+type NopBufferPool struct{}
+
+// Get implements BufferPool.
+func (NopBufferPool) Get(length int) *[]byte {
+	return mem.NopBufferPool{}.Get(length)
 }
 
-var _ BufferPool = NopBufferPool{}
+// Put implements BufferPool.
+func (NopBufferPool) Put(*[]byte) {}
