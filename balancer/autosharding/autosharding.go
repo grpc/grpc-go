@@ -136,9 +136,7 @@ type autoshardingBalancer struct {
 	lastResolverErr          error                     // The latest error received from the resolver. Non-nil value results in the channel moving to TF with an error picker.
 	assignment               *sharding.Assignment      // The latest assignment received from the autosharding client.
 	assignmentErr            error                     // The latest error received from the autosharding client.
-	autoshardingChannel      grpc.ClientConnInterface  // The gRPC channel to the autosharding service.
-	autoshardingChannelClose func()                    // The function to close the gRPC channel to the autosharding service.
-	autoshardingClientClose  func()                    // The function to close the autosharding client. Nil before the first client is created.
+	autoshardingClientClose  func()                    // The function to close the autosharding client (which also releases its gRPC channel). Nil before the first client is created.
 	autoshardingClientGen    int                       // The generation number of the autosharding client. Incremented each time a new client is created.
 	autoshardingTarget       string                    // The autosharding target used to create the autosharding client.
 	endpointMap              map[string]*endpointState // Map of hostname to endpointState for all endpoints received from the resolver.
@@ -280,28 +278,28 @@ func (b *autoshardingBalancer) handleNewEndpointsLocked(endpoints []resolver.End
 // handleNewConfiguration processes the new balancer configuration received from
 // the resolver and updates the autosharding balancer's state accordingly. It
 // handles changes to the channel factory key and autosharding target, creating
-// new gRPC channels and autosharding clients as needed. It also updates the
-// lastResolverErr field to reflect any errors encountered during processing.
+// new autosharding clients as needed. It also updates the lastResolverErr field
+// to reflect any errors encountered during processing.
 func (b *autoshardingBalancer) handleNewConfiguration(state resolver.State, newConfig *LBConfig) error {
-	clientClose, channelClose, err := b.handleNewConfigurationInternal(state, newConfig)
+	clientClose, err := b.handleNewConfigurationInternal(state, newConfig)
 	if clientClose != nil {
 		clientClose()
-	}
-	if channelClose != nil {
-		channelClose()
 	}
 	return err
 }
 
-func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.State, newConfig *LBConfig) (clientClose, channelClose func(), _ error) {
+// handleNewConfigurationInternal does the work of handleNewConfiguration while
+// holding mu. It returns a function to close the previous autosharding client
+// (if one needs to be closed), which must be invoked without holding mu.
+func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.State, newConfig *LBConfig) (clientClose func(), _ error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	// If there is an error processing the configuration that is going to result
 	// in the LB policy moving the channel to TF with an erroring picker, there
-	// is no reason to keep the old gRPC channel and autosharding client open.
-	// So, we set the return values such that they close any existing gRPC
-	// channel and autosharding client.
+	// is no reason to keep the old autosharding client (and the gRPC channel
+	// owned by it) open. So, we set the return value such that it closes any
+	// existing autosharding client.
 	//
 	// We also reset the previous assignment/error because when we later process
 	// the new configuration successfully, we would want to queue RPCs until we
@@ -313,9 +311,6 @@ func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.Sta
 			b.autoshardingClientClose = nil
 			b.autoshardingTarget = ""
 			b.autoshardingClientGen++
-			channelClose = b.autoshardingChannelClose
-			b.autoshardingChannelClose = nil
-			b.autoshardingChannel = nil
 
 			b.assignment = nil
 			b.assignmentErr = nil
@@ -335,76 +330,74 @@ func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.Sta
 	// child policies associated with endpoints that have been removed.
 	if len(b.endpointMap) == 0 {
 		b.lastResolverErr = internal.ErrNoEndpointsFromNR
-		return nil, nil, balancer.ErrBadResolverState
+		return nil, balancer.ErrBadResolverState
 	}
 
 	provider := grpc.ClientConnProviderFromResolverState(state)
 	if provider == nil {
 		b.lastResolverErr = internal.ErrNoChannelFactory
-		return nil, nil, balancer.ErrBadResolverState
-	}
-
-	// Reuse the existing gRPC channel unless channel_factory_key has changed.
-	channel := b.autoshardingChannel
-	var shardingChannelClose func()
-	createNewAutoshardingClient := false
-	newAutoshardingChannelCreated := false
-	if b.autoshardingClientClose == nil || newConfig.ChannelFactoryKey != b.lbCfg.ChannelFactoryKey {
-		if b.logger.V(2) {
-			b.logger.Infof("Creating a new gRPC channel with channel_factory_key: %q", newConfig.ChannelFactoryKey)
-		}
-		var err error
-		channel, shardingChannelClose, err = provider(newConfig.ChannelFactoryKey)
-		if err != nil {
-			if b.logger.V(2) {
-				b.logger.Infof("Failed to create gRPC channel with channel_factory_key: %q, error: %v", newConfig.ChannelFactoryKey, err)
-			}
-			// If channel creation fails, pass a lame channel to the
-			// autosharding client. This results in the client immediately
-			// returning an error to the LB policy. And this will result in RPCs
-			// using fallback (if enabled) or failing.
-			channel = &lameChannel{err: status.Errorf(codes.Unavailable, "autosharding: failed to create gRPC channel to sharding service: %v", err)}
-		}
-
-		newAutoshardingChannelCreated = true
-		createNewAutoshardingClient = true
+		return nil, balancer.ErrBadResolverState
 	}
 
 	// Ensure %s string substitution for "Locality" is taken into account for
 	// the autosharding_target field.
 	locality := locality.FromResolverState(state)
 	newTarget := strings.Replace(newConfig.AutoShardingTarget, "%s", locality, 1)
-	if b.autoshardingClientClose == nil || newTarget != b.autoshardingTarget {
-		createNewAutoshardingClient = true
-	}
+
+	// A new autosharding client is required if this is the first valid
+	// configuration, or if the channel factory key or the autosharding target
+	// has changed.
+	channelFactoryKeyChanged := newConfig.ChannelFactoryKey != b.lbCfg.ChannelFactoryKey
+	authshardingTargetChanged := newTarget != b.autoshardingTarget
+	createNewAutoshardingClient := b.autoshardingClientClose == nil || channelFactoryKeyChanged || authshardingTargetChanged
 	b.lbCfg = *newConfig
-
-	var prevAutoshardingClientClose, prevAutoshardingChannelClose func()
-	if createNewAutoshardingClient {
-		// There is a small window of time when both the old and new
-		// autosharding clients are active. We increment the generation number
-		// to ensure that callbacks from the old client are ignored.
-		b.autoshardingClientGen++
-		curGen := b.autoshardingClientGen
-		cancel := internal.NewAutoshardingClient(sharding.ClientOptions{
-			CC:                       channel,
-			AutoshardingTarget:       newTarget,
-			UUID:                     b.uuid,
-			InitialAssignmentTimeout: time.Duration(newConfig.InitialAssignmentTimeout),
-			OnAssignmentUpdate:       func(assignment *sharding.Assignment) { b.onAssignmentUpdate(curGen, assignment) },
-			OnAssignmentError:        func(err error) { b.onAssignmentError(curGen, err) },
-		})
-		prevAutoshardingClientClose = b.autoshardingClientClose
-		b.autoshardingClientClose = cancel
-		b.autoshardingTarget = newTarget
+	if !createNewAutoshardingClient {
+		return nil, nil
 	}
 
-	if newAutoshardingChannelCreated {
-		prevAutoshardingChannelClose = b.autoshardingChannelClose
-		b.autoshardingChannel = channel
-		b.autoshardingChannelClose = shardingChannelClose
+	// Get a gRPC channel from the channel factory every time a new
+	// autosharding client is created, even if the channel factory key has not
+	// changed. The channel factory is expected to return a reference to an
+	// existing channel for the same key, instead of creating a new one. The
+	// autosharding client takes ownership of the channel, and releases it when
+	// it is closed.
+	if b.logger.V(2) {
+		b.logger.Infof("Getting a gRPC channel with channel_factory_key: %q", newConfig.ChannelFactoryKey)
 	}
-	return prevAutoshardingClientClose, prevAutoshardingChannelClose, nil
+	channel, channelClose, err := provider(newConfig.ChannelFactoryKey)
+	if err != nil {
+		if b.logger.V(2) {
+			b.logger.Infof("Failed to get gRPC channel with channel_factory_key: %q, error: %v", newConfig.ChannelFactoryKey, err)
+		}
+		// If channel creation fails, pass a lame channel to the autosharding
+		// client. This results in the client immediately returning an error to
+		// the LB policy. And this will result in RPCs using fallback (if
+		// enabled) or failing.
+		channel = &lameChannel{err: status.Errorf(codes.Unavailable, "autosharding: failed to create gRPC channel to sharding service: %v", err)}
+		channelClose = nil
+	}
+
+	// There is a small window of time when both the old and new autosharding
+	// clients are active. We increment the generation number to ensure that
+	// callbacks from the old client are ignored.
+	//
+	// The new client is created before the old one is closed (by the caller),
+	// so that a channel shared between the two is not closed in between.
+	b.autoshardingClientGen++
+	curGen := b.autoshardingClientGen
+	newClientClose := internal.NewAutoshardingClient(sharding.ClientOptions{
+		CC:                       channel,
+		CCClose:                  channelClose,
+		AutoshardingTarget:       newTarget,
+		UUID:                     b.uuid,
+		InitialAssignmentTimeout: time.Duration(newConfig.InitialAssignmentTimeout),
+		OnAssignmentUpdate:       func(assignment *sharding.Assignment) { b.onAssignmentUpdate(curGen, assignment) },
+		OnAssignmentError:        func(err error) { b.onAssignmentError(curGen, err) },
+	})
+	prevClientClose := b.autoshardingClientClose
+	b.autoshardingClientClose = newClientClose
+	b.autoshardingTarget = newTarget
+	return prevClientClose, nil
 }
 
 // onAssignmentUpdate is called by the autosharding client when a new assignment
@@ -599,18 +592,14 @@ func (b *autoshardingBalancer) ExitIdle() {
 }
 
 func (b *autoshardingBalancer) Close() {
-	var clientClose, channelClose func()
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return
 	}
 	b.closed = true
-	clientClose = b.autoshardingClientClose
+	clientClose := b.autoshardingClientClose
 	b.autoshardingClientClose = nil
-	channelClose = b.autoshardingChannelClose
-	b.autoshardingChannelClose = nil
-	b.autoshardingChannel = nil
 	b.serializerCancel()
 	b.lastResolverErr = nil
 	b.endpointMap = nil
@@ -621,11 +610,9 @@ func (b *autoshardingBalancer) Close() {
 
 	// Called outside of the lock to avoid deadlocks caused by lock order
 	// inversion between the autosharding balancer and the child balancer.
+	// Closing the autosharding client also releases its gRPC channel.
 	if clientClose != nil {
 		clientClose()
-	}
-	if channelClose != nil {
-		channelClose()
 	}
 	b.child.Close()
 
