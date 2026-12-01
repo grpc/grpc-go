@@ -2072,9 +2072,6 @@ func testMaxMsgSizeServerAPI(t *testing.T, e env) {
 
 func (s) TestTap(t *testing.T) {
 	for _, e := range listTestEnv() {
-		if e.name == "handler-tls" {
-			continue
-		}
 		testTap(t, e)
 	}
 }
