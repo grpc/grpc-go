@@ -48,8 +48,8 @@ var grpclogLogger = grpclog.Component("advancedtls")
 type RevocationOptions struct {
 	// DenyUndetermined controls if certificate chains with RevocationUndetermined
 	// revocation status are allowed to complete. A chain is
-	// RevocationUndetermined when no valid, signed CRL can be found or
-	// verified for a certificate in it. A stale CRL does not make the status
+	// RevocationUndetermined when no valid, signed CRL is found for an issuer
+	// of any certificate in the chain. A stale CRL does not make the status
 	// RevocationUndetermined.
 	DenyUndetermined bool
 	// CRLProvider is an alternative to using RootDir directly for the
