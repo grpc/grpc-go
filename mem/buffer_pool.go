@@ -22,7 +22,7 @@ import (
 	"fmt"
 
 	"google.golang.org/grpc/internal"
-	"google.golang.org/grpc/internal/mem"
+	imem "google.golang.org/grpc/internal/mem"
 )
 
 var (
@@ -74,17 +74,17 @@ func DefaultBufferPool() BufferPool {
 	return defaultBufferPool
 }
 
-// NewTieredBufferPool returns a BufferPool implementation that uses multiple
+// NewTieredBufferPool returns a new [TieredBufferPool] that uses multiple
 // underlying pools of the given pool sizes.
 func NewTieredBufferPool(poolSizes ...int) *TieredBufferPool {
-	return &TieredBufferPool{pool: mem.NewTieredBufferPool(poolSizes...)}
+	return &TieredBufferPool{pool: imem.NewTieredBufferPool(poolSizes...)}
 }
 
 // TieredBufferPool is a BufferPool implementation that uses multiple tiers of
 // underlying pools for different buffer sizes. It must be created using
 // NewTieredBufferPool; the zero value is not usable.
 type TieredBufferPool struct {
-	pool *mem.TieredBufferPool
+	pool *imem.TieredBufferPool
 }
 
 // Get implements BufferPool.
@@ -97,14 +97,19 @@ func (p *TieredBufferPool) Put(buf *[]byte) {
 	p.pool.Put(buf)
 }
 
-// NewBinaryTieredBufferPool returns a BufferPool backed by multiple sub-pools.
-// This structure enables O(1) lookup time for Get and Put operations.
+// NewBinaryTieredBufferPool returns a new [BinaryTieredBufferPool] backed by
+// multiple sub-pools. This structure enables O(1) lookup time for Get and Put
+// operations.
 //
 // The arguments provided are the exponents for the buffer capacities (powers
 // of 2), not the raw byte sizes. For example, to create a pool of 16KB buffers
 // (2^14 bytes), pass 14 as the argument.
+//
+// It returns an error if any exponent is larger than bits.UintSize-2 (62 on
+// 64-bit platforms, 30 on 32-bit platforms), since buffers of that size cannot
+// be allocated.
 func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBufferPool, error) {
-	p, err := mem.NewBinaryTieredBufferPool(powerOfTwoExponents...)
+	p, err := imem.NewBinaryTieredBufferPool(powerOfTwoExponents...)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +120,7 @@ func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBuffe
 // whose buffer capacities are powers of two. It must be created using
 // NewBinaryTieredBufferPool; the zero value is not usable.
 type BinaryTieredBufferPool struct {
-	pool *mem.BinaryTieredBufferPool
+	pool *imem.BinaryTieredBufferPool
 }
 
 // Get implements BufferPool.
@@ -133,7 +138,7 @@ type NopBufferPool struct{}
 
 // Get implements BufferPool.
 func (NopBufferPool) Get(length int) *[]byte {
-	return mem.NopBufferPool{}.Get(length)
+	return imem.NopBufferPool{}.Get(length)
 }
 
 // Put implements BufferPool.

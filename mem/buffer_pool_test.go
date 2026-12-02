@@ -146,3 +146,18 @@ func TestBinaryBufferPool(t *testing.T) {
 		})
 	}
 }
+
+// Tests that NewBinaryTieredBufferPool returns an error and a nil pool when
+// given an exponent that is too large to allocate.
+func (s) TestBinaryBufferPool_ExponentTooLarge(t *testing.T) {
+	// 63 is out of range on both 32-bit and 64-bit platforms, since the
+	// largest supported exponent is bits.UintSize-2.
+	const exponent = 63
+	pool, err := mem.NewBinaryTieredBufferPool(exponent)
+	if err == nil {
+		t.Fatalf("NewBinaryTieredBufferPool(%d) succeeded, want error", exponent)
+	}
+	if pool != nil {
+		t.Errorf("NewBinaryTieredBufferPool(%d) returned pool %p, want nil", exponent, pool)
+	}
+}
