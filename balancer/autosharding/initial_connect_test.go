@@ -464,6 +464,10 @@ func (s) TestInitialConnect_ResolverError(t *testing.T) {
 		t.Fatalf("WaitForConnectivityState(TransientFailure) failed: %v", err)
 	}
 
+	// ExitIdle while in TRANSIENT_FAILURE due to a resolver error must be
+	// ignored (not recorded for the next autosharding client).
+	env.b.ExitIdle()
+
 	// A subsequent valid update creates a new autosharding client. Until it
 	// returns a result, RPCs are queued.
 	tacCh := overrideNewAutoshardingClientForTesting(t)
@@ -498,4 +502,88 @@ func (s) TestInitialConnect_ResolverError(t *testing.T) {
 	}
 	waitForEvent(ctx, t, ft.stopped, "initial connect timer to be stopped")
 	env.cc.verifyNoIdleBefore(t, connectivity.Ready)
+}
+
+// Tests that when existing endpoints are already READY (for example, after a
+// missing channel factory error cleared the assignment without closing child
+// policies) and ExitIdle is called while waiting for the new autosharding
+// client's first result, receiving the first assignment immediately transitions
+// back to READY with the new picker instead of staying stuck on the queueing
+// picker or starting the initial connect timer.
+func (s) TestInitialConnect_ExitIdleWithExistingReadyEndpoints(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	env := setupInitialConnectTest(ctx, t, false)
+	env.tac.onAssignmentUpdate(twoSliceAssignment())
+	ft := waitForTimer(ctx, t, env.timerCh)
+
+	// Connect both endpoints via picks and move them to READY.
+	p := waitForAssignmentPicker(ctx, t, env.cc)
+	if _, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "a")}); !errors.Is(err, balancer.ErrNoSubConnAvailable) {
+		t.Fatalf("Pick(\"a\") error = %v, want %v", err, balancer.ErrNoSubConnAvailable)
+	}
+	scA := waitForSubConnWithAddr(ctx, t, env.cc, "10.0.0.1:8080")
+	waitForEvent(ctx, t, ft.stopped, "initial connect timer to be stopped")
+	scA.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	scA.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	if err := env.cc.WaitForConnectivityState(ctx, connectivity.Ready); err != nil {
+		t.Fatalf("WaitForConnectivityState(Ready) failed: %v", err)
+	}
+
+	p = waitForAssignmentPicker(ctx, t, env.cc)
+	if _, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "m")}); !errors.Is(err, balancer.ErrNoSubConnAvailable) {
+		t.Fatalf("Pick(\"m\") error = %v, want %v", err, balancer.ErrNoSubConnAvailable)
+	}
+	scB := waitForSubConnWithAddr(ctx, t, env.cc, "10.0.0.2:8080")
+	scB.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	scB.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	verifyPickerRoutes(ctx, t, env.cc.BalancerClientConn, map[string]*testutils.TestSubConn{
+		"a": scA,
+		"m": scB,
+	})
+
+	// Send an update with the same endpoints but a missing channel factory.
+	// This clears the assignment and moves the channel to TRANSIENT_FAILURE
+	// while keeping both endpoints READY.
+	missingProviderState := resolverStateWithProviderAndEndpoints(nil, env.state.Endpoints)
+	if err := env.b.UpdateClientConnState(balancer.ClientConnState{ResolverState: missingProviderState, BalancerConfig: env.lbConfig}); err == nil {
+		t.Fatal("UpdateClientConnState() without channel factory succeeded, want error")
+	}
+	if err := env.cc.WaitForConnectivityState(ctx, connectivity.TransientFailure); err != nil {
+		t.Fatalf("WaitForConnectivityState(TransientFailure) failed: %v", err)
+	}
+
+	// Restore a valid provider. A new autosharding client is created and the
+	// balancer reports CONNECTING with a queueing picker while waiting for the
+	// first result.
+	tacCh := overrideNewAutoshardingClientForTesting(t)
+	if err := env.b.UpdateClientConnState(balancer.ClientConnState{ResolverState: env.state, BalancerConfig: env.lbConfig}); err != nil {
+		t.Fatalf("UpdateClientConnState() failed: %v", err)
+	}
+	var tac2 *testAutoshardingClient
+	select {
+	case tac2 = <-tacCh:
+	case <-ctx.Done():
+		t.Fatal("Timeout waiting for creation of autosharding client")
+	}
+	if err := env.cc.WaitForConnectivityState(ctx, connectivity.Connecting); err != nil {
+		t.Fatalf("WaitForConnectivityState(Connecting) failed: %v", err)
+	}
+
+	// Call ExitIdle while waiting for the first result, then deliver the
+	// assignment. Because both endpoints are already READY (none are IDLE),
+	// the balancer must immediately report READY with the new picker and must
+	// not start the initial connect timer.
+	env.b.ExitIdle()
+	tac2.onAssignmentUpdate(twoSliceAssignment())
+	if err := env.cc.WaitForConnectivityState(ctx, connectivity.Ready); err != nil {
+		t.Fatalf("WaitForConnectivityState(Ready) failed: %v", err)
+	}
+	verifyNoTimer(t, env.timerCh)
+	verifyNoSubConn(t, env.cc)
+	verifyPickerRoutes(ctx, t, env.cc.BalancerClientConn, map[string]*testutils.TestSubConn{
+		"a": scA,
+		"m": scB,
+	})
 }
