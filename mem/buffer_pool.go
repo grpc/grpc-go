@@ -70,7 +70,7 @@ func init() {
 	if err != nil {
 		panic(fmt.Sprintf("Failed to create default buffer pool: %v", err))
 	}
-	defaultBufferPool = mem.NewMaxSizeBufferPool(pool, defaultBufferPoolMaxSize)
+	defaultBufferPool = imem.NewMaxSizeBufferPool(pool, defaultBufferPoolMaxSize)
 
 	internal.SetDefaultBufferPool = func(pool BufferPool) {
 		defaultBufferPool = pool
