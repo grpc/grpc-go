@@ -190,12 +190,12 @@ type autoshardingBalancer struct {
 	//
 	// seenExitIdle is set when ExitIdle is called while waiting for the first
 	// result from the autosharding client. When the first usable result is
-	// received, the recorded ExitIdle call is handled (as if ExitIdle was
-	// called while the timer is running) after the picker for that result has
-	// been reported. Handling it before reporting the picker would result in
-	// IDLE being reported, since the connection attempt is triggered
-	// asynchronously, and the endpoint would still be IDLE when the aggregated
-	// state is computed.
+	// received, the initial connect timer is not started, and a connection
+	// attempt is triggered to a random IDLE endpoint right away. The picker is
+	// not updated at that point (since the connection attempt is triggered
+	// asynchronously and the endpoint would still be IDLE, causing IDLE to be
+	// reported); instead, it is updated when the endpoint reports its new
+	// state.
 	initialConnectTimerStop func() bool // Stops the initial connect timer. Nil if the timer is not running.
 	initialConnectTimerGen  int         // Incremented every time the timer is started or stopped, to ignore stale timer callbacks.
 	seenExitIdle            bool
@@ -270,6 +270,7 @@ func (b *autoshardingBalancer) handleNewEndpointsLocked(endpoints []resolver.End
 	filteredEndpoints := make([]resolver.Endpoint, 0, len(endpoints))
 
 	orderOrCountChanged := false
+	pendingStillPresent := false
 	seenEndpoints := resolver.NewEndpointMap[bool]()
 	newEndpointMap := make(map[string]*endpointState)
 	for _, ep := range endpoints {
@@ -305,19 +306,18 @@ func (b *autoshardingBalancer) handleNewEndpointsLocked(endpoints []resolver.End
 			orderOrCountChanged = true
 		}
 
-		newEndpointMap[hostname] = &endpointState{index: idx}
-		// There is no need to preserve the child state from the previous
-		// endpoint map, as the endpointsharding child balancer will report the
-		// new child states in its UpdateState call inline when we call
-		// UpdateClientConnState on it (which happens in our
-		// UpdateClientConnState once we return from this method). This is
-		// simply to decouple the autosharding balancer from the
-		// endpointsharding child's implementation details.
 		if oldEpState != nil {
-			newEndpointMap[hostname].connectivityState = oldEpState.connectivityState
-			newEndpointMap[hostname].picker = oldEpState.picker
-			newEndpointMap[hostname].exitIdle = oldEpState.exitIdle
+			oldEpState.index = idx
+			newEndpointMap[hostname] = oldEpState
+			if oldEpState == b.pendingConnectEndpoint {
+				pendingStillPresent = true
+			}
+		} else {
+			newEndpointMap[hostname] = &endpointState{index: idx}
 		}
+	}
+	if !pendingStillPresent {
+		b.pendingConnectEndpoint = nil
 	}
 	if len(newEndpointMap) != len(b.endpointMap) {
 		// The count of endpoints has changed.
@@ -507,21 +507,23 @@ func (b *autoshardingBalancer) onAssignmentError(gen int, err error) {
 // client has been stored, and updates the picker. firstResult is true if this
 // is the first result received from the autosharding client.
 //
-// If this is the first result and it can be used to route RPCs, the initial
-// connect timer is started before the picker is updated. An ExitIdle call
-// recorded while waiting for this result is handled only after the picker has
-// been updated. See the comment on seenExitIdle for details.
+// If this is the first usable result and ExitIdle was called while waiting for
+// it, the initial connect timer is not started, a connection attempt is
+// triggered to a random IDLE endpoint right away, and the picker update is
+// deferred until the endpoint reports its new state. Otherwise, if this is the
+// first usable result, the initial connect timer is started before the picker
+// is updated. See the comment on seenExitIdle for details.
 func (b *autoshardingBalancer) handleAutoshardingResultLocked(firstResult bool) {
 	usable := b.assignment != nil || b.lbCfg.EnableFallback
-	startInitialConnect := firstResult && usable
-	if startInitialConnect {
+	if firstResult && usable {
+		if b.seenExitIdle {
+			b.seenExitIdle = false
+			b.connectToRandomIdleEndpointLocked()
+			return
+		}
 		b.startInitialConnectTimerLocked()
 	}
 	b.updateStateAndPickerLocked()
-	if startInitialConnect && b.seenExitIdle {
-		b.seenExitIdle = false
-		b.exitIdleLocked()
-	}
 }
 
 // startInitialConnectTimerLocked starts the initial connect timer, unless it is
@@ -581,7 +583,7 @@ func (b *autoshardingBalancer) clearInitialConnectLocked() {
 // runs ExitIdle in a goroutine), so this may be invoked again before the
 // chosen endpoint reports that it has moved out of IDLE. To avoid triggering
 // connection attempts to multiple endpoints in that case, the chosen endpoint
-// is remembered, and is reused as long as it is still IDLE.
+// is remembered, and subsequent calls do nothing as long as it is still IDLE.
 func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() {
 	idle := make([]*endpointState, 0, len(b.endpointMap))
 	for _, es := range b.endpointMap {
@@ -596,7 +598,6 @@ func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() {
 		return
 	}
 	if p := b.pendingConnectEndpoint; p != nil && slices.Contains(idle, p) {
-		p.exitIdle()
 		return
 	}
 	// Sort by index so that the choice is a deterministic function of the

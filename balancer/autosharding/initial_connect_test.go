@@ -332,11 +332,10 @@ func (s) TestInitialConnect_TimerFiresWithoutPick(t *testing.T) {
 
 // Tests that when ExitIdle is called before the first result is received from
 // the autosharding client, a connection attempt is triggered to a random
-// endpoint as soon as the first result is received, without waiting for the
-// initial connect timer to fire. The timer is started when the first result is
-// received, and is stopped when the recorded ExitIdle call is handled, after
-// the picker for that result has been reported. Verifies that IDLE is never
-// reported, even though the connection attempt is triggered asynchronously.
+// endpoint as soon as the first result is received, without starting the
+// initial connect timer. The picker update is deferred until the endpoint
+// reports its new state, ensuring that IDLE is never reported even though the
+// connection attempt is triggered asynchronously.
 func (s) TestInitialConnect_ExitIdleBeforeFirstResult(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -352,8 +351,8 @@ func (s) TestInitialConnect_ExitIdleBeforeFirstResult(t *testing.T) {
 
 	env.tac.onAssignmentUpdate(twoSliceAssignment())
 	_ = waitForSubConnWithAddr(ctx, t, env.cc, "10.0.0.1:8080")
-	ft := waitForTimer(ctx, t, env.timerCh)
-	waitForEvent(ctx, t, ft.stopped, "initial connect timer to be stopped")
+	verifyNoTimer(t, env.timerCh)
+	_ = waitForAssignmentPicker(ctx, t, env.cc)
 
 	if err := env.cc.WaitForConnectivityState(ctx, connectivity.Connecting); err != nil {
 		t.Fatalf("WaitForConnectivityState(Connecting) failed: %v", err)
