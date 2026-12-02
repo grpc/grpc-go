@@ -114,6 +114,34 @@ type endpointState struct {
 	exitIdle          func()             // Function to exit the child balancer from IDLE state.
 }
 
+// initialConnectState tracks the LB policy's progress through the initial
+// connection phase described in gRFC A119. Reporting IDLE after reporting
+// CONNECTING would reset the failover timer in the priority LB policy (if that
+// is our parent), and moving back to CONNECTING when a pick triggers a
+// connection attempt would start a new failover timer, thereby delaying
+// failover.
+type initialConnectState int
+
+const (
+	// initialConnectWaitingForResult means the balancer is waiting for the
+	// first result from the autosharding client.
+	initialConnectWaitingForResult initialConnectState = iota
+	// initialConnectTimerRunning means the first usable result arrived and the
+	// initial connect timer is running to give queued RPCs a chance to trigger
+	// a connection attempt before connecting to a random IDLE endpoint.
+	initialConnectTimerRunning
+	// initialConnectPending means a connection attempt to a random IDLE
+	// endpoint is pending (either ExitIdle was called before the first result,
+	// or ExitIdle / the initial connect timer triggered while waiting to
+	// reconcile). It transitions to initialConnectDone as soon as the attempt
+	// is triggered.
+	initialConnectPending
+	// initialConnectDone means a connection attempt has been triggered, an
+	// endpoint has moved out of IDLE, or TRANSIENT_FAILURE was reported; normal
+	// connectivity state aggregation rules apply.
+	initialConnectDone
+)
+
 type autoshardingBalancer struct {
 	// The following fields are initialized at build time and never modified
 	// afterwards.
@@ -156,50 +184,13 @@ type autoshardingBalancer struct {
 	// connectToRandomIdleEndpointLocked for details.
 	pendingConnectEndpoint *endpointState
 
-	// The following fields are used to avoid reporting IDLE before the first
-	// connection attempt is made. Reporting IDLE after reporting CONNECTING
-	// would reset the failover timer in the priority LB policy (if that is our
-	// parent), and moving back to CONNECTING when a pick triggers a connection
-	// attempt would start a new failover timer, thereby delaying failover.
-	//
-	// While waiting for the first result from the autosharding client (i.e.,
-	// both assignment and assignmentErr are nil), CONNECTING is reported and
-	// RPCs are queued. When the first usable result (a valid assignment, or an
-	// error with fallback enabled) is received, the initial connect timer is
-	// started, to give queued RPCs a chance to trigger a connection attempt to
-	// the endpoint they are routed to. While the timer is running, CONNECTING
-	// is reported instead of IDLE (which is the state computed by the
-	// aggregation rules while all endpoints are IDLE), and the rules for
-	// proactively triggering connection attempts are not applied. The timer is
-	// stopped when any of the following happens:
-	// - The timer fires. A connection attempt is triggered to a random IDLE
-	//   endpoint.
-	// - ExitIdle is called. A connection attempt is triggered to a random IDLE
-	//   endpoint.
-	// - An endpoint moves out of IDLE, for example because a pick triggered a
-	//   connection attempt.
-	// - TRANSIENT_FAILURE is reported because of a resolver error, or because
-	//   of an error from the autosharding client with fallback disabled. After
-	//   that, the priority LB policy (if that is our parent) would have
-	//   cancelled its failover timer, and reporting IDLE is harmless.
-	//
-	// Once a connection attempt has been triggered, the aggregated state is
-	// reported as usual. In rare cases (for example, if the endpoint is removed
-	// by a resolver update before it reports CONNECTING), this may result in
-	// IDLE being reported, which is acceptable.
-	//
-	// seenExitIdle is set when ExitIdle is called while waiting for the first
-	// result from the autosharding client. When the first usable result is
-	// received, the initial connect timer is not started, and a connection
-	// attempt is triggered to a random IDLE endpoint right away. The picker is
-	// not updated at that point (since the connection attempt is triggered
-	// asynchronously and the endpoint would still be IDLE, causing IDLE to be
-	// reported); instead, it is updated when the endpoint reports its new
-	// state.
+	// The following fields manage the initial connection phase (see
+	// initialConnectState) so IDLE is not reported before the first connection
+	// attempt is made. All state transitions are reconciled in
+	// updateStateAndPickerLocked.
+	initialConnectState     initialConnectState
 	initialConnectTimerStop func() bool // Stops the initial connect timer. Nil if the timer is not running.
 	initialConnectTimerGen  int         // Incremented every time the timer is started or stopped, to ignore stale timer callbacks.
-	seenExitIdle            bool
-	pendingRandomConnect    bool // Set if connectToRandomIdleEndpointLocked is called while inhibitChildUpdates is true.
 }
 
 func (b *autoshardingBalancer) UpdateClientConnState(ccs balancer.ClientConnState) error {
@@ -217,15 +208,6 @@ func (b *autoshardingBalancer) UpdateClientConnState(ccs balancer.ClientConnStat
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.inhibitChildUpdates = false
-		if b.pendingRandomConnect {
-			b.pendingRandomConnect = false
-			usable := b.assignment != nil || (b.assignmentErr != nil && b.lbCfg.EnableFallback)
-			if b.lastResolverErr == nil && usable &&
-				b.computeAggregatedConnectivityStateLocked() == connectivity.Idle &&
-				b.connectToRandomIdleEndpointLocked() {
-				return
-			}
-		}
 		b.updateStateAndPickerLocked()
 	}()
 
@@ -483,11 +465,10 @@ func (b *autoshardingBalancer) onAssignmentUpdate(gen int, assignment *sharding.
 			return
 		}
 
-		firstResult := b.assignment == nil && b.assignmentErr == nil
 		b.assignment = assignment
 		b.assignmentErr = nil
 		b.shouldRegenerateSliceMap = true
-		b.handleAutoshardingResultLocked(firstResult)
+		b.updateStateAndPickerLocked()
 	})
 }
 
@@ -505,35 +486,11 @@ func (b *autoshardingBalancer) onAssignmentError(gen int, err error) {
 			return
 		}
 
-		firstResult := b.assignment == nil && b.assignmentErr == nil
 		b.assignment = nil
 		b.assignmentErr = err
 		b.shouldRegenerateSliceMap = true
-		b.handleAutoshardingResultLocked(firstResult)
+		b.updateStateAndPickerLocked()
 	})
-}
-
-// handleAutoshardingResultLocked is called after a result from the autosharding
-// client has been stored, and updates the picker. firstResult is true if this
-// is the first result received from the autosharding client.
-//
-// If this is the first usable result and ExitIdle was called while waiting for
-// it, the initial connect timer is not started, a connection attempt is
-// triggered to a random IDLE endpoint right away, and the picker update is
-// deferred until the endpoint reports its new state. Otherwise, if this is the
-// first usable result, the initial connect timer is started before the picker
-// is updated. See the comment on seenExitIdle for details.
-func (b *autoshardingBalancer) handleAutoshardingResultLocked(firstResult bool) {
-	usable := b.assignment != nil || b.lbCfg.EnableFallback
-	if firstResult && usable {
-		if b.seenExitIdle {
-			b.seenExitIdle = false
-			b.connectToRandomIdleEndpointLocked()
-			return
-		}
-		b.startInitialConnectTimerLocked()
-	}
-	b.updateStateAndPickerLocked()
 }
 
 // startInitialConnectTimerLocked starts the initial connect timer, unless it is
@@ -560,10 +517,8 @@ func (b *autoshardingBalancer) stopInitialConnectTimerLocked() {
 }
 
 // onInitialConnectTimer is invoked when the initial connect timer fires. It
-// triggers a connection attempt to a random IDLE endpoint.
-//
-// The timer is stopped as soon as an endpoint moves out of IDLE, so all
-// endpoints are IDLE when it fires.
+// transitions the initial connect state to pending and reconciles state in
+// updateStateAndPickerLocked (respecting inhibitChildUpdates).
 func (b *autoshardingBalancer) onInitialConnectTimer(gen int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -575,16 +530,15 @@ func (b *autoshardingBalancer) onInitialConnectTimer(gen int) {
 	if b.logger.V(2) {
 		b.logger.Infof("Initial connect timer fired, triggering connection attempt to a random endpoint")
 	}
-	b.connectToRandomIdleEndpointLocked()
+	b.initialConnectState = initialConnectPending
+	b.updateStateAndPickerLocked()
 }
 
-// clearInitialConnectLocked stops the initial connect timer, and discards any
-// ExitIdle call or deferred random connection attempt recorded while waiting
-// for the first result or during a resolver update.
-func (b *autoshardingBalancer) clearInitialConnectLocked() {
-	b.seenExitIdle = false
-	b.pendingRandomConnect = false
+// resetInitialConnectLocked stops the initial connect timer and sets the
+// initial connect state to nextState.
+func (b *autoshardingBalancer) resetInitialConnectLocked(nextState initialConnectState) {
 	b.stopInitialConnectTimerLocked()
+	b.initialConnectState = nextState
 }
 
 // connectToRandomIdleEndpointLocked triggers a connection attempt to an IDLE
@@ -592,21 +546,12 @@ func (b *autoshardingBalancer) clearInitialConnectLocked() {
 // returns true if a connection attempt was triggered (or is already pending on
 // an IDLE endpoint).
 //
-// If child updates are currently inhibited (i.e., UpdateClientConnState is in
-// progress), it records the request in pendingRandomConnect instead of
-// connecting immediately, so that UpdateClientConnState's defer handles it
-// once the updated endpoints have their exitIdle callbacks populated.
-//
 // Connection attempts are triggered asynchronously (the endpointsharding child
 // runs ExitIdle in a goroutine), so this may be invoked again before the
 // chosen endpoint reports that it has moved out of IDLE. To avoid triggering
 // connection attempts to multiple endpoints in that case, the chosen endpoint
 // is remembered, and subsequent calls do nothing as long as it is still IDLE.
 func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() bool {
-	if b.inhibitChildUpdates {
-		b.pendingRandomConnect = true
-		return false
-	}
 	idle := make([]*endpointState, 0, len(b.endpointMap))
 	for _, es := range b.endpointMap {
 		if es.connectivityState == connectivity.Connecting {
@@ -653,7 +598,9 @@ func (b *autoshardingBalancer) updateStateAndPickerLocked() {
 	// contained no endpoints), report TRANSIENT_FAILURE and surface the error
 	// in failing RPCs.
 	if b.lastResolverErr != nil {
-		b.clearInitialConnectLocked()
+		// Resolver error or invalid config also cleared assignment/assignmentErr,
+		// so a subsequent valid config will start a fresh initial connect phase.
+		b.resetInitialConnectLocked(initialConnectWaitingForResult)
 		b.updateStateLocked(connectivity.TransientFailure, base.NewErrPicker(b.lastResolverErr))
 		return
 	}
@@ -670,7 +617,7 @@ func (b *autoshardingBalancer) updateStateAndPickerLocked() {
 	// report TRANSIENT_FAILURE and surface the error in failing RPCs. If
 	// fallback is enabled, we will continue to use the fallback pool for picks.
 	if b.assignmentErr != nil && !b.lbCfg.EnableFallback {
-		b.clearInitialConnectLocked()
+		b.resetInitialConnectLocked(initialConnectDone)
 		b.updateStateLocked(connectivity.TransientFailure, base.NewErrPicker(b.assignmentErr))
 		return
 	}
@@ -686,17 +633,27 @@ func (b *autoshardingBalancer) updateStateAndPickerLocked() {
 		b.shouldRegenerateSliceMap = false
 	}
 
-	// While the initial connect timer is running, report CONNECTING instead of
-	// IDLE, and do not proactively trigger connection attempts. Once an
-	// endpoint has moved out of IDLE (for example, because a pick triggered a
-	// connection attempt), the timer is no longer needed. See the comment on
-	// initialConnectTimerStop for details.
-	if b.initialConnectTimerStop != nil {
-		if aggState == connectivity.Idle {
+	// Reconcile the initial connection phase (gRFC A119). Once any endpoint
+	// moves out of IDLE, the initial connection phase ends and normal
+	// aggregation rules apply.
+	if aggState != connectivity.Idle {
+		b.resetInitialConnectLocked(initialConnectDone)
+	} else {
+		switch b.initialConnectState {
+		case initialConnectWaitingForResult:
+			b.startInitialConnectTimerLocked()
+			b.initialConnectState = initialConnectTimerRunning
 			b.updateStateLocked(connectivity.Connecting, newPicker(b.endpointMap, b.sliceMap, &b.lbCfg))
 			return
+		case initialConnectTimerRunning:
+			b.updateStateLocked(connectivity.Connecting, newPicker(b.endpointMap, b.sliceMap, &b.lbCfg))
+			return
+		case initialConnectPending:
+			b.initialConnectState = initialConnectDone
+			if b.connectToRandomIdleEndpointLocked() {
+				return
+			}
 		}
-		b.stopInitialConnectTimerLocked()
 	}
 
 	// The specific behavior that will enable this LB policy to stop reporting
@@ -783,24 +740,22 @@ func (b *autoshardingBalancer) ExitIdle() {
 	if b.closed {
 		return
 	}
-	b.exitIdleLocked()
-}
-
-// exitIdleLocked handles a request to exit IDLE. See the comment on
-// initialConnectTimerStop for details.
-func (b *autoshardingBalancer) exitIdleLocked() {
-	switch {
-	case b.assignment == nil && b.assignmentErr == nil:
-		// No result has been received from the autosharding client yet.
-		// Record the request, so that it can be handled once the first usable
-		// result is received.
-		b.seenExitIdle = true
-	case b.initialConnectTimerStop != nil:
+	switch b.initialConnectState {
+	case initialConnectWaitingForResult:
+		// Only record ExitIdle when actively waiting for the first result
+		// (not when in TRANSIENT_FAILURE due to a resolver error).
+		if b.lastResolverErr == nil {
+			b.initialConnectState = initialConnectPending
+		}
+	case initialConnectTimerRunning:
 		// The initial connect timer is running. Don't wait for it to fire.
 		b.stopInitialConnectTimerLocked()
-		b.connectToRandomIdleEndpointLocked()
-	case b.state == connectivity.Idle:
-		b.connectToRandomIdleEndpointLocked()
+		b.initialConnectState = initialConnectPending
+		b.updateStateAndPickerLocked()
+	case initialConnectDone:
+		if b.state == connectivity.Idle {
+			b.connectToRandomIdleEndpointLocked()
+		}
 	}
 }
 
@@ -812,7 +767,7 @@ func (b *autoshardingBalancer) Close() {
 		return
 	}
 	b.closed = true
-	b.clearInitialConnectLocked()
+	b.resetInitialConnectLocked(initialConnectDone)
 	clientClose = b.autoshardingClientClose
 	b.autoshardingClientClose = nil
 	channelClose = b.autoshardingChannelClose
