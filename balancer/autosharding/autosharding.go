@@ -528,10 +528,12 @@ func (b *autoshardingBalancer) handleAutoshardingResultLocked(firstResult bool) 
 	if firstResult && usable {
 		if b.seenExitIdle {
 			b.seenExitIdle = false
-			b.connectToRandomIdleEndpointLocked()
-			return
+			if b.connectToRandomIdleEndpointLocked() {
+				return
+			}
+		} else {
+			b.startInitialConnectTimerLocked()
 		}
-		b.startInitialConnectTimerLocked()
 	}
 	b.updateStateAndPickerLocked()
 }
