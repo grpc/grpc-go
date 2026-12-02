@@ -22,7 +22,13 @@ import (
 	"fmt"
 
 	"google.golang.org/grpc/internal"
-	"google.golang.org/grpc/internal/mem"
+	imem "google.golang.org/grpc/internal/mem"
+)
+
+var (
+	_ BufferPool = NopBufferPool{}
+	_ BufferPool = (*TieredBufferPool)(nil)
+	_ BufferPool = (*BinaryTieredBufferPool)(nil)
 )
 
 // BufferPool is a pool of buffers that can be shared and reused, resulting in
@@ -64,7 +70,7 @@ func init() {
 	if err != nil {
 		panic(fmt.Sprintf("Failed to create default buffer pool: %v", err))
 	}
-	defaultBufferPool = mem.NewMaxSizeBufferPool(pool, defaultBufferPoolMaxSize)
+	defaultBufferPool = imem.NewMaxSizeBufferPool(pool, defaultBufferPoolMaxSize)
 
 	internal.SetDefaultBufferPool = func(pool BufferPool) {
 		defaultBufferPool = pool
@@ -80,25 +86,72 @@ func DefaultBufferPool() BufferPool {
 	return defaultBufferPool
 }
 
-// NewTieredBufferPool returns a BufferPool implementation that uses multiple
+// NewTieredBufferPool returns a new [TieredBufferPool] that uses multiple
 // underlying pools of the given pool sizes.
-func NewTieredBufferPool(poolSizes ...int) BufferPool {
-	return mem.NewTieredBufferPool(poolSizes...)
+func NewTieredBufferPool(poolSizes ...int) *TieredBufferPool {
+	return &TieredBufferPool{pool: imem.NewTieredBufferPool(poolSizes...)}
 }
 
-// NewBinaryTieredBufferPool returns a BufferPool backed by multiple sub-pools.
-// This structure enables O(1) lookup time for Get and Put operations.
+// TieredBufferPool is a BufferPool implementation that uses multiple tiers of
+// underlying pools for different buffer sizes. It must be created using
+// NewTieredBufferPool; the zero value is not usable.
+type TieredBufferPool struct {
+	pool *imem.TieredBufferPool
+}
+
+// Get implements BufferPool.
+func (p *TieredBufferPool) Get(length int) *[]byte {
+	return p.pool.Get(length)
+}
+
+// Put implements BufferPool.
+func (p *TieredBufferPool) Put(buf *[]byte) {
+	p.pool.Put(buf)
+}
+
+// NewBinaryTieredBufferPool returns a new [BinaryTieredBufferPool] backed by
+// multiple sub-pools. This structure enables O(1) lookup time for Get and Put
+// operations.
 //
 // The arguments provided are the exponents for the buffer capacities (powers
 // of 2), not the raw byte sizes. For example, to create a pool of 16KB buffers
 // (2^14 bytes), pass 14 as the argument.
-func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (BufferPool, error) {
-	return mem.NewBinaryTieredBufferPool(powerOfTwoExponents...)
+//
+// It returns an error if any exponent is larger than bits.UintSize-2 (62 on
+// 64-bit platforms, 30 on 32-bit platforms), since buffers of that size cannot
+// be allocated.
+func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBufferPool, error) {
+	p, err := imem.NewBinaryTieredBufferPool(powerOfTwoExponents...)
+	if err != nil {
+		return nil, err
+	}
+	return &BinaryTieredBufferPool{pool: p}, nil
+}
+
+// BinaryTieredBufferPool is a BufferPool implementation backed by sub-pools
+// whose buffer capacities are powers of two. It must be created using
+// NewBinaryTieredBufferPool; the zero value is not usable.
+type BinaryTieredBufferPool struct {
+	pool *imem.BinaryTieredBufferPool
+}
+
+// Get implements BufferPool.
+func (p *BinaryTieredBufferPool) Get(length int) *[]byte {
+	return p.pool.Get(length)
+}
+
+// Put implements BufferPool.
+func (p *BinaryTieredBufferPool) Put(buf *[]byte) {
+	p.pool.Put(buf)
 }
 
 // NopBufferPool is a buffer pool that returns new buffers without pooling.
-type NopBufferPool struct {
-	mem.NopBufferPool
+type NopBufferPool struct{}
+
+// Get implements BufferPool.
+func (NopBufferPool) Get(length int) *[]byte {
+	return imem.NopBufferPool{}.Get(length)
 }
 
-var _ BufferPool = NopBufferPool{}
+// Put implements BufferPool.
+func (NopBufferPool) Put(*[]byte) {}
