@@ -199,6 +199,7 @@ type autoshardingBalancer struct {
 	initialConnectTimerStop func() bool // Stops the initial connect timer. Nil if the timer is not running.
 	initialConnectTimerGen  int         // Incremented every time the timer is started or stopped, to ignore stale timer callbacks.
 	seenExitIdle            bool
+	pendingRandomConnect    bool // Set if connectToRandomIdleEndpointLocked is called while inhibitChildUpdates is true.
 }
 
 func (b *autoshardingBalancer) UpdateClientConnState(ccs balancer.ClientConnState) error {
@@ -214,9 +215,18 @@ func (b *autoshardingBalancer) UpdateClientConnState(ccs balancer.ClientConnStat
 	// endpoints and/or configuration.
 	defer func() {
 		b.mu.Lock()
+		defer b.mu.Unlock()
 		b.inhibitChildUpdates = false
+		if b.pendingRandomConnect {
+			b.pendingRandomConnect = false
+			usable := b.assignment != nil || (b.assignmentErr != nil && b.lbCfg.EnableFallback)
+			if b.lastResolverErr == nil && usable &&
+				b.computeAggregatedConnectivityStateLocked() == connectivity.Idle &&
+				b.connectToRandomIdleEndpointLocked() {
+				return
+			}
+		}
 		b.updateStateAndPickerLocked()
-		b.mu.Unlock()
 	}()
 
 	b.mu.Lock()
@@ -569,36 +579,48 @@ func (b *autoshardingBalancer) onInitialConnectTimer(gen int) {
 }
 
 // clearInitialConnectLocked stops the initial connect timer, and discards any
-// ExitIdle call recorded while waiting for the first result from the
-// autosharding client.
+// ExitIdle call or deferred random connection attempt recorded while waiting
+// for the first result or during a resolver update.
 func (b *autoshardingBalancer) clearInitialConnectLocked() {
 	b.seenExitIdle = false
+	b.pendingRandomConnect = false
 	b.stopInitialConnectTimerLocked()
 }
 
 // connectToRandomIdleEndpointLocked triggers a connection attempt to an IDLE
-// endpoint chosen at random, unless an endpoint is already CONNECTING.
+// endpoint chosen at random, unless an endpoint is already CONNECTING. It
+// returns true if a connection attempt was triggered (or is already pending on
+// an IDLE endpoint).
+//
+// If child updates are currently inhibited (i.e., UpdateClientConnState is in
+// progress), it records the request in pendingRandomConnect instead of
+// connecting immediately, so that UpdateClientConnState's defer handles it
+// once the updated endpoints have their exitIdle callbacks populated.
 //
 // Connection attempts are triggered asynchronously (the endpointsharding child
 // runs ExitIdle in a goroutine), so this may be invoked again before the
 // chosen endpoint reports that it has moved out of IDLE. To avoid triggering
 // connection attempts to multiple endpoints in that case, the chosen endpoint
 // is remembered, and subsequent calls do nothing as long as it is still IDLE.
-func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() {
+func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() bool {
+	if b.inhibitChildUpdates {
+		b.pendingRandomConnect = true
+		return false
+	}
 	idle := make([]*endpointState, 0, len(b.endpointMap))
 	for _, es := range b.endpointMap {
 		if es.connectivityState == connectivity.Connecting {
-			return
+			return false
 		}
 		if es.connectivityState == connectivity.Idle && es.exitIdle != nil {
 			idle = append(idle, es)
 		}
 	}
 	if len(idle) == 0 {
-		return
+		return false
 	}
 	if p := b.pendingConnectEndpoint; p != nil && slices.Contains(idle, p) {
-		return
+		return true
 	}
 	// Sort by index so that the choice is a deterministic function of the
 	// random number, since map iteration order is random.
@@ -606,6 +628,7 @@ func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() {
 	es := idle[internal.RandIntN(len(idle))]
 	b.pendingConnectEndpoint = es
 	es.exitIdle()
+	return true
 }
 
 // updateStateLocked records the given state as the most recently reported
