@@ -147,6 +147,30 @@ func TestBinaryBufferPool(t *testing.T) {
 	}
 }
 
+// Tests that the default buffer pool serves requests between 32KiB and 1MiB
+// with a buffer that is at most twice the requested size. The check is on the
+// ratio of capacity to requested size rather than on exact tier sizes, so that
+// adding or adjusting tiers does not require changing this test.
+func (s) TestDefaultBufferPool_CapacityAtMostTwiceRequestSize(t *testing.T) {
+	pool := mem.DefaultBufferPool()
+
+	// Sizes just above a power of 2 are the worst case for a pool with
+	// power-of-2 tiers, since they are rounded up to the next tier.
+	for exp := 15; exp < 20; exp++ {
+		requestSize := 1<<exp + 1
+		t.Run(fmt.Sprintf("requestSize=%d", requestSize), func(t *testing.T) {
+			buf := pool.Get(requestSize)
+			defer pool.Put(buf)
+			if got := len(*buf); got != requestSize {
+				t.Errorf("Get(%d) returned buffer with length %d, want %d", requestSize, got, requestSize)
+			}
+			if got, maxCap := cap(*buf), 2*requestSize; got > maxCap {
+				t.Errorf("Get(%d) returned buffer with capacity %d, want <= %d", requestSize, got, maxCap)
+			}
+		})
+	}
+}
+
 // Tests that the default buffer pool does not pool very large buffers. The
 // size used is well above the default pool's limit so that small adjustments
 // to the limit do not require changing this test.
