@@ -31,6 +31,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -415,6 +416,57 @@ func (s) TestKeepaliveClientStaysHealthyWithResponsiveServer(t *testing.T) {
 	// Give keepalive some time.
 	time.Sleep(500 * time.Millisecond)
 
+	if err := checkForHealthyStream(client); err != nil {
+		t.Fatalf("Stream creation failed: %v", err)
+	}
+}
+
+// TestKeepaliveClientLastReadUsesMonotonicClock verifies that the client's
+// keepalive activity tracking is based on the monotonic clock rather than
+// the wall clock (see https://github.com/grpc/grpc-go/issues/9675). lastRead
+// holds nanoseconds since the transport was created, so it must be a small,
+// non-decreasing value. With wall-clock UnixNano timestamps it would be on
+// the order of 1e18, and a backwards jump of the system clock would make
+// keepalive stop observing read activity and tear the connection down.
+func (s) TestKeepaliveClientLastReadUsesMonotonicClock(t *testing.T) {
+	server, client, cancel := setUpWithOptions(t, 0,
+		&ServerConfig{
+			BufferPool: mem.DefaultBufferPool(),
+			KeepalivePolicy: keepalive.EnforcementPolicy{
+				MinTime:             50 * time.Millisecond,
+				PermitWithoutStream: true,
+			},
+		},
+		normal,
+		ConnectOptions{
+			BufferPool: mem.DefaultBufferPool(),
+			KeepaliveParams: keepalive.ClientParameters{
+				Time:                50 * time.Millisecond,
+				Timeout:             time.Second,
+				PermitWithoutStream: true,
+			}})
+	defer func() {
+		client.Close(fmt.Errorf("closed manually by test"))
+		server.stop()
+		cancel()
+	}()
+
+	// Wait for keepalive ping/ack exchanges so reader() stamps lastRead.
+	time.Sleep(300 * time.Millisecond)
+	first := atomic.LoadInt64(&client.lastRead)
+	time.Sleep(100 * time.Millisecond)
+	second := atomic.LoadInt64(&client.lastRead)
+	if first <= 0 {
+		t.Fatalf("lastRead was never stamped: got %d", first)
+	}
+	if second < first {
+		t.Fatalf("lastRead went backwards: first %d, second %d", first, second)
+	}
+	// Monotonic nanoseconds since the transport was created: must be well
+	// under an hour. Wall-clock UnixNano values would be ~1.7e18.
+	if second > int64(time.Hour) {
+		t.Fatalf("lastRead looks like a wall-clock timestamp, not monotonic nanoseconds since creation: got %d", second)
+	}
 	if err := checkForHealthyStream(client); err != nil {
 		t.Fatalf("Stream creation failed: %v", err)
 	}
