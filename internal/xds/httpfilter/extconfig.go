@@ -19,6 +19,7 @@
 package httpfilter
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"regexp"
@@ -26,9 +27,11 @@ import (
 	"strings"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/internal/xds/grpcservice"
 	"google.golang.org/grpc/internal/xds/matcher"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 
 	imetadata "google.golang.org/grpc/internal/metadata"
 	xdscreds "google.golang.org/grpc/internal/xds/credentials"
@@ -360,12 +363,32 @@ func SharesChannel(a, b *grpcservice.Config) bool {
 	return targetEqual && channelCredsEqual && callCredsEqual
 }
 
-// DialGRPCService creates a channel to the side-channel server described by
-// the given config. The returned function closes the channel.
+// DialGRPCService creates a channel to the configured side-channel server.
+// The returned function closes the channel and releases its credentials.
+// If channel creation fails, the returned channel reports the failure on each
+// RPC, allowing each filter to apply its own failure policy.
 func DialGRPCService(server *grpcservice.Config) (grpc.ClientConnInterface, func(), error) {
-	conn, err := server.Dial()
+	cc, release, err := server.Dial()
 	if err != nil {
-		return nil, nil, err
+		return &lameChannel{err: status.Errorf(codes.Unavailable, "failed to create channel to %q: %v", server.TargetURI, err)}, func() {}, nil
 	}
-	return conn, func() { conn.Close() }, nil
+	return cc, release, nil
+}
+
+type lameChannel struct {
+	err error
+}
+
+func (c *lameChannel) Invoke(context.Context, string, any, any, ...grpc.CallOption) error {
+	return c.err
+}
+
+func (c *lameChannel) NewStream(_ context.Context, _ *grpc.StreamDesc, _ string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	// Streaming callers can use OnFinish to release their in-flight reference.
+	for _, opt := range opts {
+		if finish, ok := opt.(grpc.OnFinishCallOption); ok && finish.OnFinish != nil {
+			finish.OnFinish(c.err)
+		}
+	}
+	return nil, c.err
 }
