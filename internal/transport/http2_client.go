@@ -76,7 +76,7 @@ var metadataFromOutgoingContextRaw = internal.FromOutgoingContextRaw.(func(conte
 
 // http2Client implements the ClientTransport interface with HTTP2.
 type http2Client struct {
-	lastRead  int64 // Keep this field 64-bit aligned. Accessed atomically.
+	lastRead  int64 // monotonicNanos() at the last read. Keep this field 64-bit aligned. Accessed atomically.
 	ctx       context.Context
 	cancel    context.CancelFunc
 	ctxDone   <-chan struct{} // Cache the ctx.Done() chan.
@@ -1738,7 +1738,7 @@ func (t *http2Client) reader(errCh chan<- error) {
 	}
 	close(errCh)
 	if t.keepaliveEnabled {
-		atomic.StoreInt64(&t.lastRead, time.Now().UnixNano())
+		atomic.StoreInt64(&t.lastRead, monotonicNanos())
 	}
 
 	// Loop to keep reading incoming messages on this transport.
@@ -1756,7 +1756,7 @@ func (t *http2Client) reader(errCh chan<- error) {
 		}
 		frame, err := t.framer.readFrame()
 		if t.keepaliveEnabled {
-			atomic.StoreInt64(&t.lastRead, time.Now().UnixNano())
+			atomic.StoreInt64(&t.lastRead, monotonicNanos())
 		}
 		if err != nil {
 			// Abort an active stream if the http2.Framer returns a
@@ -1825,7 +1825,7 @@ func (t *http2Client) keepalive() {
 	timeoutLeft := time.Duration(0)
 	// Records the last value of t.lastRead before we go block on the timer.
 	// This is required to check for read activity since then.
-	prevNano := time.Now().UnixNano()
+	prevNano := monotonicNanos()
 	timer := time.NewTimer(t.kp.Time)
 	for {
 		select {
@@ -1835,7 +1835,7 @@ func (t *http2Client) keepalive() {
 				// There has been read activity since the last time we were here.
 				outstandingPing = false
 				// Next timer should fire at kp.Time seconds from lastRead time.
-				timer.Reset(time.Duration(lastRead) + t.kp.Time - time.Duration(time.Now().UnixNano()))
+				timer.Reset(time.Duration(lastRead) + t.kp.Time - time.Duration(monotonicNanos()))
 				prevNano = lastRead
 				continue
 			}
