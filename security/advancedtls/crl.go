@@ -36,14 +36,26 @@ import (
 var grpclogLogger = grpclog.Component("advancedtls")
 
 // RevocationOptions allows a user to configure certificate revocation behavior.
+//
+// CRL freshness is not checked: a CRL whose NextUpdate is in the past, or
+// whose ThisUpdate is in the future, is still used to check revocation. This
+// is intended (see [gRFC A69]), since an older CRL still enforces the
+// revocations it lists. Freshness policy is left to the CRLProvider; a
+// provider that wants to enforce a CRL validity window should return nil or
+// an error for an out-of-window CRL.
+//
+// [gRFC A69]: https://github.com/grpc/proposal/blob/master/A69-crl-enhancements.md
 type RevocationOptions struct {
 	// DenyUndetermined controls if certificate chains with RevocationUndetermined
-	// revocation status are allowed to complete.
+	// revocation status are allowed to complete. A chain is
+	// RevocationUndetermined when no valid, signed CRL is found for an issuer
+	// of any certificate in the chain. A stale CRL does not make the status
+	// RevocationUndetermined.
 	DenyUndetermined bool
 	// CRLProvider is an alternative to using RootDir directly for the
 	// X509_LOOKUP_hash_dir approach to CRL files. If set, the CRLProvider's CRL
 	// function will be called when looking up and fetching CRLs during the
-	// handshake.
+	// handshake. The CRLProvider is responsible for any CRL freshness policy.
 	CRLProvider CRLProvider
 }
 
