@@ -54,6 +54,12 @@ var (
 		12, // Go page size, 4KB
 		14, // 16KB (max HTTP/2 frame size used by gRPC)
 		15, // 32KB (default buffer size for io.Copy)
+		// A tier at every power of 2 between 32KB and 1MB ensures that requests
+		// in this range get a buffer that is at most twice the requested size.
+		16, // 64KB
+		17, // 128KB
+		18, // 256KB
+		19, // 512KB
 		20, // 1MB
 	}
 	defaultBufferPool BufferPool
