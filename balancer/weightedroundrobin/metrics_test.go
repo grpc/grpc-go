@@ -19,12 +19,16 @@
 package weightedroundrobin
 
 import (
+	"math"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/internal/grpctest"
+	internalgrpclog "google.golang.org/grpc/internal/grpclog"
 	iserviceconfig "google.golang.org/grpc/internal/serviceconfig"
 	"google.golang.org/grpc/internal/testutils/stats"
+
+	v3orcapb "github.com/cncf/xds/go/xds/data/orca/v3"
 )
 
 type s struct {
@@ -169,5 +173,100 @@ func (s) TestWRR_Metrics_Scheduler_RR_Fallback(t *testing.T) {
 	p.regenerateScheduler()
 	if got, _ := tmr.Metric("grpc.lb.wrr.rr_fallback"); got != 1 {
 		t.Fatalf("Unexpected data for metric %v, got: %v, want: %v", "grpc.lb.wrr.rr_fallback", got, 1)
+	}
+}
+
+// TestWRR_OnLoadReport_InvalidReports tests that OnLoadReport ignores load
+// reports with NaN, zero or negative utilization or QPS, and that a
+// negative (or NaN) eps adds no error penalty, matching the C++ and Java
+// implementations of the weighted round robin policy. Ignored reports must
+// leave the endpoint weight and lastUpdated untouched.
+func (s) TestWRR_OnLoadReport_InvalidReports(t *testing.T) {
+	tests := []struct {
+		name       string
+		load       *v3orcapb.OrcaLoadReport
+		wantWeight float64 // ignored reports keep the sentinel weight
+		ignored    bool
+	}{
+		{
+			name:       "valid report",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: 10},
+			wantWeight: 20,
+		},
+		{
+			name:       "valid report with error penalty",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: 10, Eps: 2},
+			wantWeight: 10 / 0.7,
+		},
+		{
+			name:       "NaN application utilization falls back to CPU utilization",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: math.NaN(), CpuUtilization: 0.5, RpsFractional: 10},
+			wantWeight: 20,
+		},
+		{
+			name:       "negative application utilization falls back to CPU utilization",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: -0.5, CpuUtilization: 0.5, RpsFractional: 10},
+			wantWeight: 20,
+		},
+		{
+			name:       "NaN CPU utilization with no application utilization is ignored",
+			load:       &v3orcapb.OrcaLoadReport{CpuUtilization: math.NaN(), RpsFractional: 10},
+			wantWeight: 7,
+			ignored:    true,
+		},
+		{
+			name:       "negative utilization is ignored",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: -0.5, CpuUtilization: -0.2, RpsFractional: 10},
+			wantWeight: 7,
+			ignored:    true,
+		},
+		{
+			name:       "NaN QPS is ignored",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: math.NaN()},
+			wantWeight: 7,
+			ignored:    true,
+		},
+		{
+			name:       "negative QPS is ignored",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: -10},
+			wantWeight: 7,
+			ignored:    true,
+		},
+		{
+			name:       "zero QPS is ignored",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: 0},
+			wantWeight: 7,
+			ignored:    true,
+		},
+		{
+			name:       "negative eps adds no error penalty",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: 10, Eps: -5},
+			wantWeight: 20,
+		},
+		{
+			name:       "NaN eps adds no error penalty",
+			load:       &v3orcapb.OrcaLoadReport{ApplicationUtilization: 0.5, RpsFractional: 10, Eps: math.NaN()},
+			wantWeight: 20,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ew := &endpointWeight{
+				logger:    internalgrpclog.NewPrefixLogger(logger, "test: "),
+				weightVal: 7,
+				cfg:       &lbConfig{ErrorUtilizationPenalty: 1},
+			}
+			ew.OnLoadReport(test.load)
+			if got := ew.weightVal; math.Abs(got-test.wantWeight) > 1e-9 {
+				t.Fatalf("OnLoadReport() weight = %v, want %v", got, test.wantWeight)
+			}
+			if test.ignored && !ew.lastUpdated.IsZero() {
+				t.Fatalf("OnLoadReport() updated lastUpdated for an ignored report: %v", ew.lastUpdated)
+			}
+			if !test.ignored && ew.lastUpdated.IsZero() {
+				t.Fatalf("OnLoadReport() did not update lastUpdated for an accepted report")
+			}
+		})
 	}
 }

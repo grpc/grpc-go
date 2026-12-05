@@ -548,11 +548,14 @@ func (w *endpointWeight) OnLoadReport(load *v3orcapb.OrcaLoadReport) {
 		w.logger.Infof("Received load report for subchannel %v: %v", w.pickedSC, load)
 	}
 	// Update weights of this endpoint according to the reported load.
+	// Ignore the report when utilization or QPS is not above 0, matching
+	// the C++ and Java implementations. NaN values are ignored as well,
+	// since every comparison with NaN is false.
 	utilization := load.ApplicationUtilization
-	if utilization == 0 {
+	if !(utilization > 0) {
 		utilization = load.CpuUtilization
 	}
-	if utilization == 0 || load.RpsFractional == 0 {
+	if !(utilization > 0) || !(load.RpsFractional > 0) {
 		if w.logger.V(2) {
 			w.logger.Infof("Ignoring empty load report for subchannel %v", w.pickedSC)
 		}
@@ -562,8 +565,13 @@ func (w *endpointWeight) OnLoadReport(load *v3orcapb.OrcaLoadReport) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	errorRate := load.Eps / load.RpsFractional
-	w.weightVal = load.RpsFractional / (utilization + errorRate*w.cfg.ErrorUtilizationPenalty)
+	// Only add the error penalty when eps is above 0; a negative eps
+	// must not reduce the denominator (or make it zero/negative).
+	penalty := 0.0
+	if load.Eps > 0 && w.cfg.ErrorUtilizationPenalty > 0 {
+		penalty = load.Eps / load.RpsFractional * w.cfg.ErrorUtilizationPenalty
+	}
+	w.weightVal = load.RpsFractional / (utilization + penalty)
 	if w.logger.V(2) {
 		w.logger.Infof("New weight for subchannel %v: %v", w.pickedSC, w.weightVal)
 	}
