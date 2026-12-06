@@ -160,6 +160,10 @@ func (s) TestDecodeDoesntPanicOnServer(t *testing.T) {
 	// Start a server with the above codec and a channel to the server.
 	backend1 := stubserver.StubServer{
 		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) { return &testpb.Empty{}, nil },
+		StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+			_, err := stream.Recv()
+			return err
+		},
 	}
 	if err := backend1.Start([]grpc.ServerOption{grpc.ForceServerCodecV2(ec)}, grpc.WithTransportCredentials(insecure.NewCredentials())); err != nil {
 		t.Fatal(err)
@@ -171,8 +175,22 @@ func (s) TestDecodeDoesntPanicOnServer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 	_, err := backend1.Client.EmptyCall(ctx, &testpb.Empty{})
+	if got := status.Code(err); got != codes.InvalidArgument {
+		t.Errorf("EmptyCall() code = %v, want %v", got, codes.InvalidArgument)
+	}
 	if err == nil || !strings.Contains(err.Error(), decodingErr.Error()) || !strings.Contains(err.Error(), "grpc: failed to unmarshal the received message") {
 		t.Fatalf("RPC failed with error: %v, want: %v", err, decodingErr)
+	}
+
+	stream, err := backend1.Client.StreamingInputCall(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Send(&testpb.StreamingInputCallRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stream.CloseAndRecv(); status.Code(err) != codes.InvalidArgument {
+		t.Errorf("CloseAndRecv() error = %v, want code %v", err, codes.InvalidArgument)
 	}
 
 	// Configure the codec on the server to not return errors anymore and expect
@@ -251,6 +269,9 @@ func (s) TestDecodeDoesntPanicOnClient(t *testing.T) {
 	defer cancel()
 	client := testgrpc.NewTestServiceClient(cc)
 	_, err = client.EmptyCall(ctx, &testpb.Empty{}, grpc.ForceCodecV2(ec))
+	if got := status.Code(err); got != codes.Internal {
+		t.Errorf("EmptyCall() code = %v, want %v", got, codes.Internal)
+	}
 	if err == nil || !strings.Contains(err.Error(), decodingErr.Error()) {
 		t.Fatalf("RPC failed with error: %v, want: %v", err, decodingErr)
 	}

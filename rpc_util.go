@@ -1059,7 +1059,11 @@ func recv(p *parser, c baseCodec, s recvCompressor, dc Decompressor, m any, maxR
 	defer data.Free()
 
 	if err := c.Unmarshal(data, m); err != nil {
-		return status.Errorf(codes.Internal, "grpc: failed to unmarshal the received message: %v", err)
+		code := codes.Internal
+		if isServer {
+			code = codes.InvalidArgument
+		}
+		return status.Errorf(code, "grpc: failed to unmarshal the received message: %v", err)
 	}
 
 	return nil
