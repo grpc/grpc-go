@@ -27,6 +27,10 @@ var defaultBufferPoolSizeExponents = []uint8{
 	12,
 	14, // 16KB (max HTTP/2 frame size used by gRPC)
 	15, // 32KB (default buffer size for io.Copy)
+	16, // 64KB
+	17, // 128KB
+	18, // 256KB
+	19, // 512KB
 	20, // 1MB
 }
 
