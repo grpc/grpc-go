@@ -363,10 +363,8 @@ func (h *altsHandshaker) processUntilDone(resp *altspb.HandshakerResp, extra []b
 		// case the response carries no out_frames and no result, so without
 		// this check the loop would block reading from a peer that is itself
 		// waiting for our final frame.
-		if resp.GetStatus() != nil {
-			if got, want := resp.GetStatus().Code, uint32(codes.OK); got != want {
-				return nil, nil, fmt.Errorf("%v", resp.GetStatus().Details)
-			}
+		if st := resp.GetStatus(); st.GetCode() != uint32(codes.OK) {
+			return nil, nil, fmt.Errorf("%v", st.GetDetails())
 		}
 		// Set extra based on handshaker service response.
 		if resp.GetBytesConsumed() > uint32(len(p)) {
