@@ -357,6 +357,15 @@ func (h *altsHandshaker) processUntilDone(resp *altspb.HandshakerResp, extra []b
 		if err != nil {
 			return nil, nil, err
 		}
+		// Check if the returned status is an error. The handshaker service
+		// may fail the handshake on any response, e.g. when the peer fails
+		// authorization after the peer's final frame is processed. In that
+		// case the response carries no out_frames and no result, so without
+		// this check the loop would block reading from a peer that is itself
+		// waiting for our final frame.
+		if st := resp.GetStatus(); st.GetCode() != uint32(codes.OK) {
+			return nil, nil, fmt.Errorf("%v", st.GetDetails())
+		}
 		// Set extra based on handshaker service response.
 		if resp.GetBytesConsumed() > uint32(len(p)) {
 			return nil, nil, errOutOfBound
