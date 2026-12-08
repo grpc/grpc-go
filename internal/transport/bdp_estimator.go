@@ -113,7 +113,7 @@ func (b *bdpEstimator) calculate(d [8]byte) {
 	// one. Before the first ping sampleCount is 0. The rtt update would divide
 	// by it and make rtt +Inf and then NaN causing the estimate to never grow
 	// again.
-	if !b.isSent {
+    if !b.isSent || b.sentAt.IsZero() {
 		b.mu.Unlock()
 		return
 	}
