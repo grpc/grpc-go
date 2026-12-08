@@ -549,11 +549,6 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 			return
 		}
 	}
-	if ctx.Err() != nil {
-		ht.writeEarlyAbortStatus(status.New(codes.DeadlineExceeded, context.DeadlineExceeded.Error()))
-		close(requestOver)
-		return
-	}
 
 	s := &ServerStream{
 		Stream: Stream{
