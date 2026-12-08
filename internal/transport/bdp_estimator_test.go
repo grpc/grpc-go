@@ -76,3 +76,32 @@ func (s) TestBDPEstimator_AckBeforeFirstPing(t *testing.T) {
 		t.Fatalf("Estimate = %d with update %d, want %d", b.bdp, gotUpdate, wantBDP)
 	}
 }
+
+// TestBDPEstimator_AckBeforePingWritten checks that an ack for a BDP ping that
+// has not been written yet is ignored. The ping stays outstanding and its real
+// ack then still grows the estimate.
+func (s) TestBDPEstimator_AckBeforePingWritten(t *testing.T) {
+	var gotUpdate uint32
+	b := &bdpEstimator{
+		bdp:               initialWindowSize,
+		updateFlowControl: func(n uint32) { gotUpdate = n },
+	}
+
+	const frameSize = 16 * 1024
+	const frames = 4
+	for i := range frames {
+		if got, want := b.add(frameSize), i == 0; got != want {
+			t.Fatalf("add() on frame %d = %v, want %v", i, got, want)
+		}
+	}
+	b.calculate(bdpPing.data)
+	if b.rtt != 0 || !b.isSent {
+		t.Fatalf("rtt = %v and isSent = %v after an ack before the ping was written, want 0 and true", b.rtt, b.isSent)
+	}
+
+	b.timesnap(bdpPing.data)
+	b.calculate(bdpPing.data)
+	if wantBDP := uint32(gamma * frames * frameSize); gotUpdate != wantBDP || b.bdp != wantBDP {
+		t.Fatalf("Estimate = %d with update %d, want %d", b.bdp, gotUpdate, wantBDP)
+	}
+}
