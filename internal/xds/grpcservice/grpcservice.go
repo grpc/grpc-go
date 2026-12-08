@@ -21,6 +21,8 @@
 package grpcservice
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/url"
@@ -61,6 +63,53 @@ type Config struct {
 	// side channel, paired with the identities of their source
 	// configurations, preserving order.
 	CallCredentials []*xdscreds.CallCreds
+}
+
+// Key returns a string that uniquely identifies the config , suitable for use
+// as a map key. Two configs return the same value from Key if and only if they
+// are Equal.
+func (c *Config) Key() string {
+	// identityKey mirrors xdscreds.Identity. omitempty makes nil and empty
+	// Data encode the same way.
+	type identityKey struct {
+		Type string
+		Data []byte `json:",omitempty"`
+	}
+	toKey := func(id xdscreds.Identity) identityKey {
+		return identityKey{Type: id.Type, Data: id.Data}
+	}
+	// Metadata values are encoded as []byte, which encoding/json renders as
+	// base64. Encoding them as strings would coerce invalid UTF-8 (allowed in
+	// "-bin" values) to U+FFFD, mapping distinct values to the same key.
+	md := make(map[string][][]byte, len(c.InitialMetadata))
+	for k, vs := range c.InitialMetadata {
+		bs := make([][]byte, len(vs))
+		for i, v := range vs {
+			bs[i] = []byte(v)
+		}
+		md[k] = bs
+	}
+	callCreds := make([]identityKey, len(c.CallCredentials))
+	for i, cc := range c.CallCredentials {
+		callCreds[i] = toKey(cc.Identity())
+	}
+	key := &struct {
+		TargetURI       string              `json:"TargetURI"`
+		Timeout         time.Duration       `json:"Timeout,omitempty"`
+		InitialMetadata map[string][][]byte `json:"InitialMetadata,omitempty"`
+		ChannelCreds    identityKey         `json:"ChannelCreds"`
+		CallCreds       []identityKey       `json:"CallCreds,omitempty"`
+	}{
+		TargetURI:       c.TargetURI,
+		Timeout:         c.Timeout,
+		InitialMetadata: md,
+		ChannelCreds:    toKey(c.ChannelCredentials.Identity()),
+		CallCreds:       callCreds,
+	}
+	// Marshal cannot fail: the key contains only strings, integers, and byte
+	// slices, and maps and slices of those.
+	res, _ := json.Marshal(key)
+	return string(res)
 }
 
 // Equal reports whether c and other are equal.
@@ -256,7 +305,8 @@ func parseTimeout(gs *v3corepb.GrpcService) (time.Duration, error) {
 }
 
 // parseInitialMetadata validates the HeaderValue protos and returns them as
-// metadata.MD, preserving the control-plane order for each key.
+// metadata.MD, preserving the control-plane order for each key. Values of
+// binary ("-bin") headers are base64-decoded.
 func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) {
 	if len(headers) == 0 {
 		return nil, nil
@@ -264,16 +314,30 @@ func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) 
 	md := metadata.MD{}
 	for _, h := range headers {
 		key := h.GetKey()
-		// raw_value takes precedence over the legacy value field.
+		// Per gRFC A102, raw_value takes precedence over the legacy value
+		// field.
 		val := h.GetValue()
-		if len(h.GetRawValue()) > 0 {
-			val = string(h.GetRawValue())
+		if raw := h.GetRawValue(); len(raw) > 0 {
+			val = string(raw)
 		}
 		if err := validateHeaderKey(key); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid header key %q: %v", key, err)
 		}
+		if val == "" {
+			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: either value or raw_value must be set", key)
+		}
 		if err := validateHeaderValue(key, val); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: %v", key, err)
+		}
+		if strings.HasSuffix(key, "-bin") {
+			// Per gRFC A102, binary header values are base64-encoded. Decode
+			// them, since metadata.MD holds the raw bytes of binary headers,
+			// and the transport base64-encodes them when sending.
+			b, err := decodeBinHeader(val)
+			if err != nil {
+				return nil, fmt.Errorf("grpcservice: invalid base64 value for binary header key %q: %v", key, err)
+			}
+			val = string(b)
 		}
 		md.Append(key, val)
 	}
@@ -300,7 +364,19 @@ func validateHeaderValue(key, val string) error {
 	if len(val) > maxHeaderValueLen {
 		return fmt.Errorf("header value exceeds maximum allowed length of %d", maxHeaderValueLen)
 	}
-	// ValidatePair skips value validation for "-bin" keys, which may carry
-	// arbitrary bytes.
+	// ValidatePair skips value validation for "-bin" keys. Their values are
+	// base64-encoded here, and are validated by decoding them in
+	// parseInitialMetadata. The length limit above applies to the value as it
+	// appears in the proto, i.e. before base64 decoding.
 	return imetadata.ValidatePair(key, val)
+}
+
+// decodeBinHeader decodes a base64-encoded binary header value, tolerating
+// both padded and unpadded encodings.
+func decodeBinHeader(v string) ([]byte, error) {
+	if len(v)%4 == 0 {
+		// Input was padded, or padding was not necessary.
+		return base64.StdEncoding.DecodeString(v)
+	}
+	return base64.RawStdEncoding.DecodeString(v)
 }

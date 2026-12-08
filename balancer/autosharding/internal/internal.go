@@ -22,8 +22,12 @@ package internal
 
 import (
 	"errors"
+	rand "math/rand/v2"
+	"time"
 
 	"google.golang.org/grpc/balancer/autosharding/internal/sharding"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/internal/status"
 )
 
 var (
@@ -33,6 +37,24 @@ var (
 	// longer need the autosharding client. This will be overridden in tests to stub
 	// out the real autosharding client.
 	NewAutoshardingClient func(sharding.ClientOptions) func()
+
+	// InitialConnectDelay is the amount of time the LB policy waits, after
+	// receiving the first usable result from the autosharding client, for a
+	// pick to trigger a connection attempt before it triggers a connection
+	// attempt to a random endpoint on its own.
+	InitialConnectDelay = 500 * time.Millisecond
+
+	// AfterFunc schedules f to be called after d has elapsed, and returns a
+	// function that stops the timer. It is a variable to allow tests to control
+	// when the initial connect timer fires.
+	AfterFunc = func(d time.Duration, f func()) (stop func() bool) {
+		return time.AfterFunc(d, f).Stop
+	}
+
+	// RandIntN returns a random integer in [0, n). It is used to pick a random
+	// endpoint to connect to, and is a variable to allow tests to make that
+	// choice deterministic.
+	RandIntN = rand.IntN
 
 	// ErrNoEndpointsFromNR is the error returned by the balancer when the
 	// resolver returns an empty list of endpoints.
@@ -46,7 +68,15 @@ var (
 	// from the sharding service is available and fallback is disabled.
 	ErrNoAssignment = errors.New("autosharding: no assignment available and fallback is disabled")
 
-	// ErrNoEndpointsInSlice is the error returned by the balancer when the
-	// matching slice has no available endpoints.
-	ErrNoEndpointsInSlice = errors.New("autosharding: matching slice has no available endpoints")
+	// ErrNoAvailableEndpointsForSlice is the error returned by the balancer
+	// when fallback is disabled in the LB config and the matching slice has no
+	// endpoints present in the resolver update (either because the slice is a
+	// synthesized gap or because none of its assigned endpoints were returned
+	// by the resolver).
+	ErrNoAvailableEndpointsForSlice = errors.New("autosharding: matching slice has no known resolver endpoints and fallback is disabled")
+
+	// ErrFallbackDisabledForSlice is the error returned by the balancer when
+	// the sharding server explicitly assigns zero endpoints to the matching
+	// slice, disabling fallback for that slice regardless of the LB config.
+	ErrFallbackDisabledForSlice = status.Err(codes.Unavailable, "autosharding: matching slice has fallback disabled by sharding server (no endpoints assigned)")
 )

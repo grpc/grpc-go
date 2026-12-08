@@ -43,7 +43,10 @@ type WatchShardingAssignmentRequest struct {
 	// The client's acknowledgment of the last received assignment.
 	//
 	// The client MUST respond with this message to every received
-	// `AssignmentMetadata` message from the server.
+	// `AssignmentMetadata` message from the server. An implementation of the
+	// Autosharding service may wait for this acknowledgment before sending a
+	// subsequent assignment, and may terminate the stream with an error if the
+	// client does not send `AssignmentAck` within a server-defined timeout.
 	AssignmentAck *AssignmentAck `protobuf:"bytes,3,opt,name=assignment_ack,json=assignmentAck,proto3" json:"assignment_ack,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -101,6 +104,10 @@ func (x *WatchShardingAssignmentRequest) GetAssignmentAck() *AssignmentAck {
 }
 
 // In each instance of this message, the server will set exactly one field.
+//
+// An implementation of the Autosharding service may terminate the stream with
+// an error if the client does not read a response message within a
+// server-defined timeout.
 type WatchShardingAssignmentResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Configuration dictating how the client should aggregate and send load
@@ -119,9 +126,17 @@ type WatchShardingAssignmentResponse struct {
 	// Metadata associated with the most recent chunked assignment. Acts as a
 	// trailer indicating that the server has finished delivering all chunks for
 	// that assignment.
-	Metadata      *AssignmentMetadata `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Metadata *AssignmentMetadata `protobuf:"bytes,3,opt,name=metadata,proto3" json:"metadata,omitempty"`
+	// Indicates that the server currently does not have a new assignment to send
+	// to the client.
+	//
+	// Sent at most once per stream, immediately after `InitialClientConfig`, when
+	// either the server has no cached assignment yet or the client is already
+	// up-to-date given `InitialClientConfig.latest_generation`. Clients MUST NOT
+	// respond to this message.
+	NoAssignmentUpdate *NoAssignmentUpdate `protobuf:"bytes,4,opt,name=no_assignment_update,json=noAssignmentUpdate,proto3" json:"no_assignment_update,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *WatchShardingAssignmentResponse) Reset() {
@@ -171,6 +186,13 @@ func (x *WatchShardingAssignmentResponse) GetChunk() *AssignmentChunk {
 func (x *WatchShardingAssignmentResponse) GetMetadata() *AssignmentMetadata {
 	if x != nil {
 		return x.Metadata
+	}
+	return nil
+}
+
+func (x *WatchShardingAssignmentResponse) GetNoAssignmentUpdate() *NoAssignmentUpdate {
+	if x != nil {
+		return x.NoAssignmentUpdate
 	}
 	return nil
 }
@@ -648,6 +670,7 @@ func (x *AssignmentAck) GetErrorMessage() string {
 type AssignmentMetadata struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The assignment's unique and monotonically-increasing version number.
+	// Only positive values are allowed.
 	Generation    int64 `protobuf:"varint,1,opt,name=generation,proto3" json:"generation,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -690,6 +713,55 @@ func (x *AssignmentMetadata) GetGeneration() int64 {
 	return 0
 }
 
+// Indicates that the server currently does not have a new assignment to send
+// to the client.
+type NoAssignmentUpdate struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The latest assignment generation currently cached by the server, or 0 if
+	// the server does not have a cached assignment yet. Always less than or equal
+	// to `InitialClientConfig.latest_generation`.
+	CurrentGeneration int64 `protobuf:"varint,1,opt,name=current_generation,json=currentGeneration,proto3" json:"current_generation,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *NoAssignmentUpdate) Reset() {
+	*x = NoAssignmentUpdate{}
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NoAssignmentUpdate) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NoAssignmentUpdate) ProtoMessage() {}
+
+func (x *NoAssignmentUpdate) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NoAssignmentUpdate.ProtoReflect.Descriptor instead.
+func (*NoAssignmentUpdate) Descriptor() ([]byte, []int) {
+	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *NoAssignmentUpdate) GetCurrentGeneration() int64 {
+	if x != nil {
+		return x.CurrentGeneration
+	}
+	return 0
+}
+
 // A portion of an assignment of slices to endpoints. The individual fields'
 // documentation describes how to reassemble a set of chunks into a complete
 // assignment.
@@ -711,7 +783,7 @@ type AssignmentChunk struct {
 
 func (x *AssignmentChunk) Reset() {
 	*x = AssignmentChunk{}
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[9]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -723,7 +795,7 @@ func (x *AssignmentChunk) String() string {
 func (*AssignmentChunk) ProtoMessage() {}
 
 func (x *AssignmentChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[9]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -736,7 +808,7 @@ func (x *AssignmentChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AssignmentChunk.ProtoReflect.Descriptor instead.
 func (*AssignmentChunk) Descriptor() ([]byte, []int) {
-	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{9}
+	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *AssignmentChunk) GetSliceAssignments() []*SliceAssignment {
@@ -764,7 +836,7 @@ type EndpointState struct {
 
 func (x *EndpointState) Reset() {
 	*x = EndpointState{}
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[10]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -776,7 +848,7 @@ func (x *EndpointState) String() string {
 func (*EndpointState) ProtoMessage() {}
 
 func (x *EndpointState) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[10]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -789,7 +861,7 @@ func (x *EndpointState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EndpointState.ProtoReflect.Descriptor instead.
 func (*EndpointState) Descriptor() ([]byte, []int) {
-	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{10}
+	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *EndpointState) GetEndpoint() string {
@@ -812,7 +884,7 @@ type SliceAssignment struct {
 
 func (x *SliceAssignment) Reset() {
 	*x = SliceAssignment{}
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[11]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -824,7 +896,7 @@ func (x *SliceAssignment) String() string {
 func (*SliceAssignment) ProtoMessage() {}
 
 func (x *SliceAssignment) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[11]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -837,7 +909,7 @@ func (x *SliceAssignment) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SliceAssignment.ProtoReflect.Descriptor instead.
 func (*SliceAssignment) Descriptor() ([]byte, []int) {
-	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{11}
+	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SliceAssignment) GetSlice() *Slice {
@@ -869,7 +941,7 @@ type Slice struct {
 
 func (x *Slice) Reset() {
 	*x = Slice{}
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[12]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -881,7 +953,7 @@ func (x *Slice) String() string {
 func (*Slice) ProtoMessage() {}
 
 func (x *Slice) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[12]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -894,7 +966,7 @@ func (x *Slice) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Slice.ProtoReflect.Descriptor instead.
 func (*Slice) Descriptor() ([]byte, []int) {
-	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{12}
+	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *Slice) GetStartKey() []byte {
@@ -924,7 +996,7 @@ type PerSliceEndpointState struct {
 
 func (x *PerSliceEndpointState) Reset() {
 	*x = PerSliceEndpointState{}
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[13]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -936,7 +1008,7 @@ func (x *PerSliceEndpointState) String() string {
 func (*PerSliceEndpointState) ProtoMessage() {}
 
 func (x *PerSliceEndpointState) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[13]
+	mi := &file_proto_autosharding_v1_autosharding_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -949,7 +1021,7 @@ func (x *PerSliceEndpointState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PerSliceEndpointState.ProtoReflect.Descriptor instead.
 func (*PerSliceEndpointState) Descriptor() ([]byte, []int) {
-	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{13}
+	return file_proto_autosharding_v1_autosharding_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *PerSliceEndpointState) GetEndpointIndex() int32 {
@@ -963,32 +1035,33 @@ var File_proto_autosharding_v1_autosharding_proto protoreflect.FileDescriptor
 
 const file_proto_autosharding_v1_autosharding_proto_rawDesc = "" +
 	"\n" +
-	"(proto/autosharding/v1/autosharding.proto\x12\x1cgoogle.cloud.autosharding.v1\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb5\x02\n" +
-	"\x1eWatchShardingAssignmentRequest\x12j\n" +
-	"\x15initial_client_config\x18\x01 \x01(\v21.google.cloud.autosharding.v1.InitialClientConfigB\x03\xe0A\x01R\x13initialClientConfig\x12N\n" +
-	"\vload_report\x18\x02 \x01(\v2(.google.cloud.autosharding.v1.LoadReportB\x03\xe0A\x01R\n" +
-	"loadReport\x12W\n" +
-	"\x0eassignment_ack\x18\x03 \x01(\v2+.google.cloud.autosharding.v1.AssignmentAckB\x03\xe0A\x01R\rassignmentAck\"\xff\x01\n" +
+	"(proto/autosharding/v1/autosharding.proto\x12\x1cgoogle.cloud.autosharding.v1\x1a\x1fgoogle/api/field_behavior.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\xb8\x02\n" +
+	"\x1eWatchShardingAssignmentRequest\x12k\n" +
+	"\x15initial_client_config\x18\x01 \x01(\v21.google.cloud.autosharding.v1.InitialClientConfigB\x04\xe2A\x01\x01R\x13initialClientConfig\x12O\n" +
+	"\vload_report\x18\x02 \x01(\v2(.google.cloud.autosharding.v1.LoadReportB\x04\xe2A\x01\x01R\n" +
+	"loadReport\x12X\n" +
+	"\x0eassignment_ack\x18\x03 \x01(\v2+.google.cloud.autosharding.v1.AssignmentAckB\x04\xe2A\x01\x01R\rassignmentAck\"\xe3\x02\n" +
 	"\x1fWatchShardingAssignmentResponse\x12I\n" +
 	"\x06config\x18\x01 \x01(\v21.google.cloud.autosharding.v1.LoadReportingConfigR\x06config\x12C\n" +
 	"\x05chunk\x18\x02 \x01(\v2-.google.cloud.autosharding.v1.AssignmentChunkR\x05chunk\x12L\n" +
-	"\bmetadata\x18\x03 \x01(\v20.google.cloud.autosharding.v1.AssignmentMetadataR\bmetadata\"\x8a\x01\n" +
-	"\x13InitialClientConfig\x12\x1b\n" +
-	"\x06target\x18\x01 \x01(\tB\x03\xe0A\x02R\x06target\x12$\n" +
-	"\vclient_uuid\x18\x02 \x01(\tB\x03\xe0A\x02R\n" +
-	"clientUuid\x120\n" +
-	"\x11latest_generation\x18\x03 \x01(\x03B\x03\xe0A\x01R\x10latestGeneration\"\xc4\x02\n" +
+	"\bmetadata\x18\x03 \x01(\v20.google.cloud.autosharding.v1.AssignmentMetadataR\bmetadata\x12b\n" +
+	"\x14no_assignment_update\x18\x04 \x01(\v20.google.cloud.autosharding.v1.NoAssignmentUpdateR\x12noAssignmentUpdate\"\x8d\x01\n" +
+	"\x13InitialClientConfig\x12\x1c\n" +
+	"\x06target\x18\x01 \x01(\tB\x04\xe2A\x01\x02R\x06target\x12%\n" +
+	"\vclient_uuid\x18\x02 \x01(\tB\x04\xe2A\x01\x02R\n" +
+	"clientUuid\x121\n" +
+	"\x11latest_generation\x18\x03 \x01(\x03B\x04\xe2A\x01\x01R\x10latestGeneration\"\xc4\x02\n" +
 	"\x13LoadReportingConfig\x122\n" +
 	"\x15load_quantum_fraction\x18\x01 \x01(\x01R\x13loadQuantumFraction\x12L\n" +
 	"#max_load_balancing_resolution_bytes\x18\x02 \x01(\x05R\x1fmaxLoadBalancingResolutionBytes\x12Q\n" +
 	"\x17load_reporting_interval\x18\x03 \x01(\v2\x19.google.protobuf.DurationR\x15loadReportingInterval\x12X\n" +
-	"\x1bload_report_start_threshold\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\x18loadReportStartThreshold\"\xcf\x02\n" +
+	"\x1bload_report_start_threshold\x18\x04 \x01(\v2\x19.google.protobuf.DurationR\x18loadReportStartThreshold\"\xd2\x02\n" +
 	"\n" +
-	"LoadReport\x12a\n" +
-	"\fmetric_loads\x18\x01 \x03(\v29.google.cloud.autosharding.v1.LoadReport.MetricLoadsEntryB\x03\xe0A\x02R\vmetricLoads\x12>\n" +
+	"LoadReport\x12b\n" +
+	"\fmetric_loads\x18\x01 \x03(\v29.google.cloud.autosharding.v1.LoadReport.MetricLoadsEntryB\x04\xe2A\x01\x02R\vmetricLoads\x12?\n" +
 	"\n" +
-	"start_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x02R\tstartTime\x12:\n" +
-	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampB\x03\xe0A\x02R\aendTime\x1ab\n" +
+	"start_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampB\x04\xe2A\x01\x02R\tstartTime\x12;\n" +
+	"\bend_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampB\x04\xe2A\x01\x02R\aendTime\x1ab\n" +
 	"\x10MetricLoadsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x128\n" +
 	"\x05value\x18\x02 \x01(\v2\".google.cloud.autosharding.v1.LoadR\x05value:\x028\x01\"P\n" +
@@ -997,17 +1070,19 @@ const file_proto_autosharding_v1_autosharding_proto_rawDesc = "" +
 	"rangeLoads\"<\n" +
 	"\tRangeLoad\x12\x1b\n" +
 	"\tstart_key\x18\x01 \x01(\fR\bstartKey\x12\x12\n" +
-	"\x04load\x18\x02 \x01(\x01R\x04load\"\x7f\n" +
-	"\rAssignmentAck\x12#\n" +
+	"\x04load\x18\x02 \x01(\x01R\x04load\"\x82\x01\n" +
+	"\rAssignmentAck\x12$\n" +
 	"\n" +
-	"generation\x18\x01 \x01(\x03B\x03\xe0A\x02R\n" +
-	"generation\x12\x1f\n" +
-	"\baccepted\x18\x02 \x01(\bB\x03\xe0A\x02R\baccepted\x12(\n" +
-	"\rerror_message\x18\x03 \x01(\tB\x03\xe0A\x01R\ferrorMessage\"4\n" +
-	"\x12AssignmentMetadata\x12\x1e\n" +
+	"generation\x18\x01 \x01(\x03B\x04\xe2A\x01\x02R\n" +
+	"generation\x12 \n" +
+	"\baccepted\x18\x02 \x01(\bB\x04\xe2A\x01\x02R\baccepted\x12)\n" +
+	"\rerror_message\x18\x03 \x01(\tB\x04\xe2A\x01\x01R\ferrorMessage\":\n" +
+	"\x12AssignmentMetadata\x12$\n" +
 	"\n" +
-	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\"\xb8\x01\n" +
+	"generation\x18\x01 \x01(\x03B\x04\xe2A\x01\x02R\n" +
+	"generation\"C\n" +
+	"\x12NoAssignmentUpdate\x12-\n" +
+	"\x12current_generation\x18\x01 \x01(\x03R\x11currentGeneration\"\xb8\x01\n" +
 	"\x0fAssignmentChunk\x12Z\n" +
 	"\x11slice_assignments\x18\x01 \x03(\v2-.google.cloud.autosharding.v1.SliceAssignmentR\x10sliceAssignments\x12I\n" +
 	"\tendpoints\x18\x02 \x03(\v2+.google.cloud.autosharding.v1.EndpointStateR\tendpoints\"+\n" +
@@ -1039,7 +1114,7 @@ func file_proto_autosharding_v1_autosharding_proto_rawDescGZIP() []byte {
 	return file_proto_autosharding_v1_autosharding_proto_rawDescData
 }
 
-var file_proto_autosharding_v1_autosharding_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
+var file_proto_autosharding_v1_autosharding_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_proto_autosharding_v1_autosharding_proto_goTypes = []any{
 	(*WatchShardingAssignmentRequest)(nil),  // 0: google.cloud.autosharding.v1.WatchShardingAssignmentRequest
 	(*WatchShardingAssignmentResponse)(nil), // 1: google.cloud.autosharding.v1.WatchShardingAssignmentResponse
@@ -1050,40 +1125,42 @@ var file_proto_autosharding_v1_autosharding_proto_goTypes = []any{
 	(*RangeLoad)(nil),                       // 6: google.cloud.autosharding.v1.RangeLoad
 	(*AssignmentAck)(nil),                   // 7: google.cloud.autosharding.v1.AssignmentAck
 	(*AssignmentMetadata)(nil),              // 8: google.cloud.autosharding.v1.AssignmentMetadata
-	(*AssignmentChunk)(nil),                 // 9: google.cloud.autosharding.v1.AssignmentChunk
-	(*EndpointState)(nil),                   // 10: google.cloud.autosharding.v1.EndpointState
-	(*SliceAssignment)(nil),                 // 11: google.cloud.autosharding.v1.SliceAssignment
-	(*Slice)(nil),                           // 12: google.cloud.autosharding.v1.Slice
-	(*PerSliceEndpointState)(nil),           // 13: google.cloud.autosharding.v1.PerSliceEndpointState
-	nil,                                     // 14: google.cloud.autosharding.v1.LoadReport.MetricLoadsEntry
-	(*durationpb.Duration)(nil),             // 15: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),           // 16: google.protobuf.Timestamp
+	(*NoAssignmentUpdate)(nil),              // 9: google.cloud.autosharding.v1.NoAssignmentUpdate
+	(*AssignmentChunk)(nil),                 // 10: google.cloud.autosharding.v1.AssignmentChunk
+	(*EndpointState)(nil),                   // 11: google.cloud.autosharding.v1.EndpointState
+	(*SliceAssignment)(nil),                 // 12: google.cloud.autosharding.v1.SliceAssignment
+	(*Slice)(nil),                           // 13: google.cloud.autosharding.v1.Slice
+	(*PerSliceEndpointState)(nil),           // 14: google.cloud.autosharding.v1.PerSliceEndpointState
+	nil,                                     // 15: google.cloud.autosharding.v1.LoadReport.MetricLoadsEntry
+	(*durationpb.Duration)(nil),             // 16: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),           // 17: google.protobuf.Timestamp
 }
 var file_proto_autosharding_v1_autosharding_proto_depIdxs = []int32{
 	2,  // 0: google.cloud.autosharding.v1.WatchShardingAssignmentRequest.initial_client_config:type_name -> google.cloud.autosharding.v1.InitialClientConfig
 	4,  // 1: google.cloud.autosharding.v1.WatchShardingAssignmentRequest.load_report:type_name -> google.cloud.autosharding.v1.LoadReport
 	7,  // 2: google.cloud.autosharding.v1.WatchShardingAssignmentRequest.assignment_ack:type_name -> google.cloud.autosharding.v1.AssignmentAck
 	3,  // 3: google.cloud.autosharding.v1.WatchShardingAssignmentResponse.config:type_name -> google.cloud.autosharding.v1.LoadReportingConfig
-	9,  // 4: google.cloud.autosharding.v1.WatchShardingAssignmentResponse.chunk:type_name -> google.cloud.autosharding.v1.AssignmentChunk
+	10, // 4: google.cloud.autosharding.v1.WatchShardingAssignmentResponse.chunk:type_name -> google.cloud.autosharding.v1.AssignmentChunk
 	8,  // 5: google.cloud.autosharding.v1.WatchShardingAssignmentResponse.metadata:type_name -> google.cloud.autosharding.v1.AssignmentMetadata
-	15, // 6: google.cloud.autosharding.v1.LoadReportingConfig.load_reporting_interval:type_name -> google.protobuf.Duration
-	15, // 7: google.cloud.autosharding.v1.LoadReportingConfig.load_report_start_threshold:type_name -> google.protobuf.Duration
-	14, // 8: google.cloud.autosharding.v1.LoadReport.metric_loads:type_name -> google.cloud.autosharding.v1.LoadReport.MetricLoadsEntry
-	16, // 9: google.cloud.autosharding.v1.LoadReport.start_time:type_name -> google.protobuf.Timestamp
-	16, // 10: google.cloud.autosharding.v1.LoadReport.end_time:type_name -> google.protobuf.Timestamp
-	6,  // 11: google.cloud.autosharding.v1.Load.range_loads:type_name -> google.cloud.autosharding.v1.RangeLoad
-	11, // 12: google.cloud.autosharding.v1.AssignmentChunk.slice_assignments:type_name -> google.cloud.autosharding.v1.SliceAssignment
-	10, // 13: google.cloud.autosharding.v1.AssignmentChunk.endpoints:type_name -> google.cloud.autosharding.v1.EndpointState
-	12, // 14: google.cloud.autosharding.v1.SliceAssignment.slice:type_name -> google.cloud.autosharding.v1.Slice
-	13, // 15: google.cloud.autosharding.v1.SliceAssignment.endpoints:type_name -> google.cloud.autosharding.v1.PerSliceEndpointState
-	5,  // 16: google.cloud.autosharding.v1.LoadReport.MetricLoadsEntry.value:type_name -> google.cloud.autosharding.v1.Load
-	0,  // 17: google.cloud.autosharding.v1.AutoshardingService.WatchShardingAssignment:input_type -> google.cloud.autosharding.v1.WatchShardingAssignmentRequest
-	1,  // 18: google.cloud.autosharding.v1.AutoshardingService.WatchShardingAssignment:output_type -> google.cloud.autosharding.v1.WatchShardingAssignmentResponse
-	18, // [18:19] is the sub-list for method output_type
-	17, // [17:18] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	9,  // 6: google.cloud.autosharding.v1.WatchShardingAssignmentResponse.no_assignment_update:type_name -> google.cloud.autosharding.v1.NoAssignmentUpdate
+	16, // 7: google.cloud.autosharding.v1.LoadReportingConfig.load_reporting_interval:type_name -> google.protobuf.Duration
+	16, // 8: google.cloud.autosharding.v1.LoadReportingConfig.load_report_start_threshold:type_name -> google.protobuf.Duration
+	15, // 9: google.cloud.autosharding.v1.LoadReport.metric_loads:type_name -> google.cloud.autosharding.v1.LoadReport.MetricLoadsEntry
+	17, // 10: google.cloud.autosharding.v1.LoadReport.start_time:type_name -> google.protobuf.Timestamp
+	17, // 11: google.cloud.autosharding.v1.LoadReport.end_time:type_name -> google.protobuf.Timestamp
+	6,  // 12: google.cloud.autosharding.v1.Load.range_loads:type_name -> google.cloud.autosharding.v1.RangeLoad
+	12, // 13: google.cloud.autosharding.v1.AssignmentChunk.slice_assignments:type_name -> google.cloud.autosharding.v1.SliceAssignment
+	11, // 14: google.cloud.autosharding.v1.AssignmentChunk.endpoints:type_name -> google.cloud.autosharding.v1.EndpointState
+	13, // 15: google.cloud.autosharding.v1.SliceAssignment.slice:type_name -> google.cloud.autosharding.v1.Slice
+	14, // 16: google.cloud.autosharding.v1.SliceAssignment.endpoints:type_name -> google.cloud.autosharding.v1.PerSliceEndpointState
+	5,  // 17: google.cloud.autosharding.v1.LoadReport.MetricLoadsEntry.value:type_name -> google.cloud.autosharding.v1.Load
+	0,  // 18: google.cloud.autosharding.v1.AutoshardingService.WatchShardingAssignment:input_type -> google.cloud.autosharding.v1.WatchShardingAssignmentRequest
+	1,  // 19: google.cloud.autosharding.v1.AutoshardingService.WatchShardingAssignment:output_type -> google.cloud.autosharding.v1.WatchShardingAssignmentResponse
+	19, // [19:20] is the sub-list for method output_type
+	18, // [18:19] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_proto_autosharding_v1_autosharding_proto_init() }
@@ -1091,14 +1168,14 @@ func file_proto_autosharding_v1_autosharding_proto_init() {
 	if File_proto_autosharding_v1_autosharding_proto != nil {
 		return
 	}
-	file_proto_autosharding_v1_autosharding_proto_msgTypes[12].OneofWrappers = []any{}
+	file_proto_autosharding_v1_autosharding_proto_msgTypes[13].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_autosharding_v1_autosharding_proto_rawDesc), len(file_proto_autosharding_v1_autosharding_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   15,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
