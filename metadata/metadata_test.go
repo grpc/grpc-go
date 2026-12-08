@@ -439,15 +439,17 @@ func (s) TestValueFromOutgoingContext_PanicsOnOddPairs(t *testing.T) {
 
 // Old/slow approach to adding metadata to context
 func Benchmark_AddingMetadata_ContextManipulationApproach(b *testing.B) {
-	// TODO: Add in N=1-100 tests once Go1.6 support is removed.
-	const num = 10
-	for n := 0; n < b.N; n++ {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-		defer cancel()
-		for i := 0; i < num; i++ {
-			md, _ := FromOutgoingContext(ctx)
-			NewOutgoingContext(ctx, Join(Pairs("k1", "v1", "k2", "v2"), md))
-		}
+	for _, num := range []int{1, 10, 100} {
+		b.Run(fmt.Sprintf("n=%d", num), func(b *testing.B) {
+			for b.Loop() {
+				ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+				for i := 0; i < num; i++ {
+					md, _ := FromOutgoingContext(ctx)
+					ctx = NewOutgoingContext(ctx, Join(Pairs("k1", "v1", "k2", "v2"), md))
+				}
+				cancel()
+			}
+		})
 	}
 }
 
