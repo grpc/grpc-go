@@ -1199,3 +1199,97 @@ func (s) TestServerSideXDS_RBACRouteHeaderMatchers(t *testing.T) {
 		t.Fatalf("EmptyCall() failed with status code %v, want OK", status.Code(err))
 	}
 }
+
+// TestServerSideXDS_RBACPresentMatchEmptyHeader verifies that an xDS RBAC DENY
+// policy configured with present_match rejects RPCs carrying matching headers
+// with empty values.
+func (s) TestServerSideXDS_RBACPresentMatchEmptyHeader(t *testing.T) {
+	managementServer, nodeID, bootstrapContents, xdsResolver := setup.ManagementServerAndResolver(t)
+
+	lis, stopServer := setupGRPCServer(t, bootstrapContents)
+	defer stopServer()
+
+	host, port, err := hostPortFromListener(lis)
+	if err != nil {
+		t.Fatalf("hostPortFromListener(%v) failed: %v", lis, err)
+	}
+	const serviceName = "my-service-present-match-empty"
+	resources := e2e.DefaultClientResources(e2e.ResourceParams{
+		DialTarget: serviceName,
+		NodeID:     nodeID,
+		Host:       host,
+		Port:       port,
+		SecLevel:   e2e.SecurityLevelNone,
+	})
+	rbacCfg := &rpb.RBAC{
+		Rules: &v3rbacpb.RBAC{
+			Action: v3rbacpb.RBAC_DENY,
+			Policies: map[string]*v3rbacpb.Policy{
+				"deny-present-headers": {
+					Permissions: []*v3rbacpb.Permission{
+						{
+							Rule: &v3rbacpb.Permission_Header{
+								Header: &v3routepb.HeaderMatcher{
+									Name:                 "x-blocked",
+									HeaderMatchSpecifier: &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+								},
+							},
+						},
+						{
+							Rule: &v3rbacpb.Permission_Header{
+								Header: &v3routepb.HeaderMatcher{
+									Name:                 "x-blocked-bin",
+									HeaderMatchSpecifier: &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+								},
+							},
+						},
+					},
+					Principals: []*v3rbacpb.Principal{
+						{Identifier: &v3rbacpb.Principal_Any{Any: true}},
+					},
+				},
+			},
+		},
+	}
+	resources.Listeners = append(resources.Listeners, serverListenerWithRBACHTTPFilters(t, host, port, rbacCfg))
+
+	ctx, cancel := context.WithTimeout(t.Context(), defaultTestTimeout)
+	defer cancel()
+	if err := managementServer.Update(ctx, resources); err != nil {
+		t.Fatalf("managementServer.Update() failed: %v", err)
+	}
+
+	dialTarget := fmt.Sprintf("xds:///%s", serviceName)
+	cc, err := grpc.NewClient(dialTarget, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithResolvers(xdsResolver))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) failed: %v", dialTarget, err)
+	}
+	defer cc.Close()
+
+	client := testgrpc.NewTestServiceClient(cc)
+	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.WaitForReady(true)); err != nil {
+		t.Fatalf("EmptyCall() baseline failed: %v", err)
+	}
+
+	tests := []struct {
+		name     string
+		key, val string
+		wantCode codes.Code
+	}{
+		{name: "unmatched_empty_header", key: "x-other", val: "", wantCode: codes.OK},
+		{name: "matched_non_empty_header", key: "x-blocked", val: "val", wantCode: codes.PermissionDenied},
+		{name: "matched_empty_header", key: "x-blocked", val: "", wantCode: codes.PermissionDenied},
+		{name: "matched_empty_binary_header", key: "x-blocked-bin", val: "", wantCode: codes.PermissionDenied},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), defaultTestTimeout)
+			defer cancel()
+			ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(tc.key, tc.val))
+			_, err := client.EmptyCall(ctx, &testpb.Empty{})
+			if got := status.Code(err); got != tc.wantCode {
+				t.Errorf("EmptyCall() with header (%q: %q) got code %v, want %v (err: %v)", tc.key, tc.val, got, tc.wantCode, err)
+			}
+		})
+	}
+}
