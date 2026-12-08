@@ -513,18 +513,6 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 		ctx, cancel = context.WithCancel(ctx)
 	}
 
-	// requestOver is closed when the status has been written via WriteStatus.
-	requestOver := make(chan struct{})
-	go func() {
-		select {
-		case <-requestOver:
-		case <-ht.closedCh:
-		case <-ht.req.Context().Done():
-		}
-		cancel()
-		ht.Close(errors.New("request is done processing"))
-	}()
-
 	ctx = metadata.NewIncomingContext(ctx, ht.headerMD)
 	req := ht.req
 	// Use EscapedPath to match http2Server's raw :path handling and avoid
@@ -545,10 +533,22 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 				stat = status.New(codes.PermissionDenied, err.Error())
 			}
 			ht.writeEarlyAbortStatus(stat)
-			close(requestOver)
+			cancel()
 			return
 		}
 	}
+
+	// requestOver is closed when the status has been written via WriteStatus.
+	requestOver := make(chan struct{})
+	go func() {
+		select {
+		case <-requestOver:
+		case <-ht.closedCh:
+		case <-ht.req.Context().Done():
+		}
+		cancel()
+		ht.Close(errors.New("request is done processing"))
+	}()
 
 	s := &ServerStream{
 		Stream: Stream{
