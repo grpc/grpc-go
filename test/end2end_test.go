@@ -2157,6 +2157,35 @@ func testTap(t *testing.T, e env) {
 	}
 }
 
+// Tests that the server cancels the stream context of an RPC rejected by the
+// InTapHandle, instead of keeping it until the client's deadline expires.
+func (s) TestTapRejectionCancelsContext(t *testing.T) {
+	tapCtx := make(chan context.Context, 1)
+	tapHandler := func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+		tapCtx <- ctx
+		return nil, status.Error(codes.Unauthenticated, "rejected")
+	}
+	ss := stubserver.StartTestService(t, nil, grpc.InTapHandle(tapHandler))
+	defer ss.Stop()
+	if err := ss.StartClient(); err != nil {
+		t.Fatalf("ss.StartClient() failed: %v", err)
+	}
+
+	// The RPC deadline is far beyond the test timeout, so only an explicit
+	// cancellation by the server can end the context in time.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	if _, err := ss.Client.EmptyCall(ctx, &testpb.Empty{}); status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("EmptyCall() = %v; want code %v", err, codes.Unauthenticated)
+	}
+
+	select {
+	case <-(<-tapCtx).Done():
+	case <-time.After(defaultTestTimeout):
+		t.Fatal("Timed out waiting for the context of the rejected RPC to be canceled")
+	}
+}
+
 func (s) TestTapStatusDetails(t *testing.T) {
 	tapHandler := func(context.Context, *tap.Info) (context.Context, error) {
 		// Return error with details for all RPCs.
