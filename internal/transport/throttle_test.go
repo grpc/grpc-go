@@ -108,6 +108,23 @@ func newClientTransportOverConn(ctx context.Context, t *testing.T, conn net.Conn
 	}
 }
 
+// waitForFloodWithoutThrottle waits until floodDone is closed. It fails the
+// test as soon as cb throttles reads. A throttled flood would otherwise block
+// until ctx expires.
+func waitForFloodWithoutThrottle(ctx context.Context, t *testing.T, cb *controlBuffer, floodDone <-chan struct{}) {
+	t.Helper()
+	for cb.trfChan.Load() == nil {
+		select {
+		case <-floodDone:
+			return
+		case <-ctx.Done():
+			t.Fatal("Timeout when waiting for the flood to end")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	t.Fatal("Reads throttled during the flood, want no throttling")
+}
+
 // Tests that a client transport does not queue an unbounded number of items in
 // its control buffer when a server floods it with frames that the client must
 // respond to (or must otherwise process in its writer), while not reading from
@@ -131,21 +148,6 @@ func (s) TestClientTransport_ServerFloodWithoutReading(t *testing.T) {
 		{
 			name:  "WINDOW_UPDATE",
 			flood: func(fr *http2.Framer) error { return fr.WriteWindowUpdate(0, 1) },
-		},
-		{
-			// A DATA frame of any size results in the client
-			// queuing a BDP ping if there is no BDP ping
-			// outstanding. Since the BDP ping has a fixed payload,
-			// the server can ack it before it is even written by
-			// the client, to make the client queue another BDP
-			// ping on the next DATA frame.
-			name: "BDP_PING",
-			flood: func(fr *http2.Framer) error {
-				if err := fr.WriteData(1, false, nil); err != nil {
-					return err
-				}
-				return fr.WritePing(true, bdpPing.data)
-			},
 		},
 	}
 
@@ -256,6 +258,83 @@ func (s) TestClientTransport_ServerFloodWithoutReading(t *testing.T) {
 				t.Fatalf("Number of queued transport response frames = %d, want <= %d", queued, maxQueuedTransportResponseFrames)
 			}
 		})
+	}
+}
+
+// Tests that a client transport queues at most one BDP ping when a server
+// floods it with DATA frames, each followed by an ack for the BDP ping, while
+// not reading from the connection. The client's writer blocks while writing the
+// first BDP ping and the ack for it is accepted. The next DATA frame queues a
+// second BDP ping. Acks for it are ignored since the writer has not picked it
+// up. So no more BDP pings are queued and the flood does not throttle reads.
+func (s) TestClientTransport_BDPPingFloodWithoutReading(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	// Use well over the limit as the number of rounds, so that the flood
+	// cannot complete if the client throttles reads at the limit.
+	numRounds := 2 * maxQueuedTransportResponseFrames
+	sConn, cConn := net.Pipe()
+	var roundsWritten int
+	var floodErr error
+	floodDone := make(chan struct{})
+	go func() {
+		defer close(floodDone)
+		fr, err := fakeServerHandshake(sConn)
+		if err != nil {
+			floodErr = err
+			return
+		}
+		// Read frames until the HEADERS frame of the stream created by
+		// the test.
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				floodErr = fmt.Errorf("error reading frame from the client: %v", err)
+				return
+			}
+			if _, ok := f.(*http2.HeadersFrame); ok {
+				break
+			}
+		}
+		// Stop reading from the connection and flood the client.
+		for ; roundsWritten < numRounds; roundsWritten++ {
+			if floodErr = fr.WriteData(1, false, nil); floodErr != nil {
+				return
+			}
+			if floodErr = fr.WritePing(true, bdpPing.data); floodErr != nil {
+				return
+			}
+		}
+	}()
+	defer func() {
+		// Closing the server side of the connection unblocks the
+		// flood, if blocked.
+		sConn.Close()
+		<-floodDone
+	}()
+
+	// Use a throttle timeout that is much longer than the test. The test
+	// fails as soon as the client throttles reads.
+	ct, cleanup := newClientTransportOverConn(ctx, t, cConn, time.Hour, func(GoAwayInfo) {})
+	defer func() {
+		// Closing the server side of the connection unblocks the
+		// client's writer, if blocked.
+		sConn.Close()
+		cleanup()
+	}()
+	if _, err := ct.NewStream(ctx, &CallHdr{}, nil); err != nil {
+		t.Fatalf("NewStream() failed: %v", err)
+	}
+
+	// Verify that the client reads all the frames of the flood without
+	// throttling reads, and that it queues at most one BDP ping.
+	waitForFloodWithoutThrottle(ctx, t, ct.controlBuf, floodDone)
+	if floodErr != nil {
+		t.Fatalf("Flood ended after %d of %d rounds: %v", roundsWritten, numRounds, floodErr)
+	}
+	if numPings := countQueuedItems[*ping](ct.controlBuf); numPings > 1 {
+		t.Fatalf("Number of queued pings = %d, want <= 1", numPings)
 	}
 }
 
@@ -486,14 +565,13 @@ func (s) TestClientTransport_StreamCleanupDoesNotThrottleReads(t *testing.T) {
 	}
 }
 
-// Tests that a server transport does not queue an unbounded number of BDP
-// pings in its control buffer when a client floods it with DATA frames, each
-// followed by an ack for the BDP ping, while not reading from the connection.
-// The server queues a BDP ping for a DATA frame of any size, on any stream,
-// whenever there is no BDP ping outstanding. And since the BDP ping has a
-// fixed payload, the client can ack it before it is even written by the
-// server. The server is expected to stop reading from the connection once too
-// many pings are queued.
+// Tests that a server transport queues at most one BDP ping in its control
+// buffer when a client floods it with DATA frames, each followed by an ack for
+// the BDP ping, while not reading from the connection. The server's writer
+// blocks while writing the first BDP ping and the ack for it is accepted. The
+// next DATA frame, on any stream, queues a second BDP ping. Acks for it are
+// ignored since the writer has not picked it up. So no more BDP pings are
+// queued and the flood does not throttle reads.
 func (s) TestServerTransport_BDPPingFloodWithoutReading(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -581,10 +659,9 @@ func (s) TestServerTransport_BDPPingFloodWithoutReading(t *testing.T) {
 	}
 
 	// Flood the server. Since the client is not reading anymore, the
-	// server's writer blocks when writing the first BDP ping, and the
-	// subsequent ones are queued. Use well over the limit as the number of
-	// rounds, so that the flood cannot complete if the server throttles
-	// reads at the limit.
+	// server's writer blocks while writing the first BDP ping. Use well over
+	// the limit as the number of rounds, so that the flood cannot complete
+	// if the server throttles reads at the limit.
 	numRounds := 2 * maxQueuedTransportResponseFrames
 	var roundsWritten int
 	var floodErr error
@@ -607,24 +684,13 @@ func (s) TestServerTransport_BDPPingFloodWithoutReading(t *testing.T) {
 		<-floodDone
 	}()
 
-	// Verify that the server stops reading from the connection before
-	// reading all the frames of the flood, and that it does not queue more
-	// pings than the limit.
-	for st.controlBuf.trfChan.Load() == nil {
-		select {
-		case <-floodDone:
-			t.Fatalf("Flood ended after %d of %d rounds (error: %v) without the server throttling reads", roundsWritten, numRounds, floodErr)
-		case <-ctx.Done():
-			t.Fatal("Timeout when waiting for the server to throttle reads")
-		case <-time.After(time.Millisecond):
-		}
+	// Verify that the server reads all the frames of the flood without
+	// throttling reads, and that it queues at most one BDP ping.
+	waitForFloodWithoutThrottle(ctx, t, st.controlBuf, floodDone)
+	if floodErr != nil {
+		t.Fatalf("Flood ended after %d of %d rounds: %v", roundsWritten, numRounds, floodErr)
 	}
-	select {
-	case <-floodDone:
-		t.Fatalf("Flood ended after %d of %d rounds (error: %v) while the server was throttling reads", roundsWritten, numRounds, floodErr)
-	case <-time.After(defaultTestShortTimeout):
-	}
-	if numPings := countQueuedItems[*ping](st.controlBuf); numPings > maxQueuedTransportResponseFrames {
-		t.Fatalf("Number of queued pings = %d, want <= %d", numPings, maxQueuedTransportResponseFrames)
+	if numPings := countQueuedItems[*ping](st.controlBuf); numPings > 1 {
+		t.Fatalf("Number of queued pings = %d, want <= 1", numPings)
 	}
 }
