@@ -18,13 +18,19 @@
 
 package mem
 
-import "testing"
+import (
+	"testing"
+)
 
 var defaultBufferPoolSizeExponents = []uint8{
 	8,
 	12,
 	14, // 16KB (max HTTP/2 frame size used by gRPC)
 	15, // 32KB (default buffer size for io.Copy)
+	16, // 64KB
+	17, // 128KB
+	18, // 256KB
+	19, // 512KB
 	20, // 1MB
 }
 
@@ -126,5 +132,96 @@ func TestNewBinaryTieredBufferPool_Duplicates(t *testing.T) {
 	}
 	if len(pool.sizedPools) != 6 {
 		t.Errorf("sized buffer pool count = %d, want %d", len(pool.sizedPools), 6)
+	}
+}
+
+// TestBinaryTieredBufferPool_GetZero verifies that a zero-length request does
+// not route to the fallback pool. The fallback clears the entire capacity of
+// the buffer it holds, so after a large buffer was pooled there, Get(0) would
+// pay to clear it.
+func TestBinaryTieredBufferPool_GetZero(t *testing.T) {
+	pool, err := NewBinaryTieredBufferPool(defaultBufferPoolSizeExponents...)
+	if err != nil {
+		t.Fatalf("NewBinaryTieredBufferPool() error = %v", err)
+	}
+
+	// Routing check: poolForGet(0) must be the no-op pool, matching
+	// poolForPut, which already discards zero-capacity buffers via
+	// NopBufferPool.
+	if _, ok := pool.poolForGet(0).(NopBufferPool); !ok {
+		t.Errorf("poolForGet(0) = %T, want NopBufferPool", pool.poolForGet(0))
+	}
+}
+
+type spyBufferPool struct {
+	getCalls []int
+	putCaps  []int
+}
+
+func (s *spyBufferPool) Get(length int) *[]byte {
+	s.getCalls = append(s.getCalls, length)
+	b := make([]byte, length)
+	return &b
+}
+
+func (s *spyBufferPool) Put(buf *[]byte) {
+	s.putCaps = append(s.putCaps, cap(*buf))
+}
+
+func TestMaxSizeBufferPool(t *testing.T) {
+	const maxSize = 1024
+	spy := &spyBufferPool{}
+	pool := NewMaxSizeBufferPool(spy, maxSize)
+
+	getTests := []struct {
+		size       int
+		wantPooled bool
+	}{
+		{size: 0, wantPooled: true},
+		{size: maxSize - 1, wantPooled: true},
+		{size: maxSize, wantPooled: true},
+		{size: maxSize + 1, wantPooled: false},
+		{size: maxSize * 2, wantPooled: false},
+	}
+
+	for _, tt := range getTests {
+		prevCalls := len(spy.getCalls)
+		buf := pool.Get(tt.size)
+		if len(*buf) != tt.size {
+			t.Errorf("Get(%d) returned buffer with length %d, want %d", tt.size, len(*buf), tt.size)
+		}
+		if cap(*buf) < tt.size {
+			t.Errorf("Get(%d) returned buffer with capacity %d, want >= %d", tt.size, cap(*buf), tt.size)
+		}
+		gotPooled := len(spy.getCalls) == prevCalls+1
+		if gotPooled != tt.wantPooled {
+			t.Errorf("Get(%d) delegated to wrapped pool = %t, want %t", tt.size, gotPooled, tt.wantPooled)
+		}
+		if !tt.wantPooled && cap(*buf) != tt.size {
+			t.Errorf("Get(%d) unpooled buffer capacity = %d, want %d", tt.size, cap(*buf), tt.size)
+		}
+	}
+
+	putTests := []struct {
+		length     int
+		capacity   int
+		wantPooled bool
+	}{
+		{length: 0, capacity: 0, wantPooled: true},
+		{length: maxSize, capacity: maxSize, wantPooled: true},
+		{length: 1, capacity: maxSize, wantPooled: true},
+		{length: maxSize + 1, capacity: maxSize + 1, wantPooled: false},
+		// Even when len <= maxSize, Put must check cap.
+		{length: 1, capacity: maxSize + 1, wantPooled: false},
+	}
+
+	for _, tt := range putTests {
+		prevCalls := len(spy.putCaps)
+		buf := make([]byte, tt.length, tt.capacity)
+		pool.Put(&buf)
+		gotPooled := len(spy.putCaps) == prevCalls+1
+		if gotPooled != tt.wantPooled {
+			t.Errorf("Put(len=%d, cap=%d) delegated to wrapped pool = %t, want %t", tt.length, tt.capacity, gotPooled, tt.wantPooled)
+		}
 	}
 }
