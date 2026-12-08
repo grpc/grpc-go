@@ -305,7 +305,8 @@ func parseTimeout(gs *v3corepb.GrpcService) (time.Duration, error) {
 }
 
 // parseInitialMetadata validates the HeaderValue protos and returns them as
-// metadata.MD, preserving the control-plane order for each key.
+// metadata.MD, preserving the control-plane order for each key. Values of
+// binary ("-bin") headers are base64-decoded.
 func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) {
 	if len(headers) == 0 {
 		return nil, nil
@@ -323,7 +324,7 @@ func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) 
 			return nil, fmt.Errorf("grpcservice: invalid header key %q: %v", key, err)
 		}
 		if val == "" {
-			return nil, fmt.Errorf("grpcservice: header key %q: either value or raw_value must be set", key)
+			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: either value or raw_value must be set", key)
 		}
 		if err := validateHeaderValue(key, val); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: %v", key, err)
@@ -363,8 +364,10 @@ func validateHeaderValue(key, val string) error {
 	if len(val) > maxHeaderValueLen {
 		return fmt.Errorf("header value exceeds maximum allowed length of %d", maxHeaderValueLen)
 	}
-	// ValidatePair skips value validation for "-bin" keys, which may carry
-	// arbitrary bytes.
+	// ValidatePair skips value validation for "-bin" keys. Their values are
+	// base64-encoded here, and are validated by decoding them in
+	// parseInitialMetadata. The length limit above applies to the value as it
+	// appears in the proto, i.e. before base64 decoding.
 	return imetadata.ValidatePair(key, val)
 }
 

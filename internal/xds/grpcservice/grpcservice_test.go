@@ -322,9 +322,9 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
-			// A binary header value is base64-encoded whichever field
-			// carries it, matching gRPC-C++'s ParseXdsHeader: raw_value
-			// takes precedence, and its base64 form is decoded too.
+			// Per gRFC A102, raw_value takes precedence over value, and
+			// binary header values are base64-encoded whichever field
+			// carries them.
 			name: "initial_metadata_bin_header_raw_value_base64_decoded",
 			gs: func() *v3corepb.GrpcService {
 				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
@@ -355,8 +355,7 @@ func (s) TestParse(t *testing.T) {
 			wantErr: "invalid base64",
 		},
 		{
-			// Neither value nor raw_value set: ParseXdsHeader in
-			// gRPC-C++ rejects this, and so do we.
+			// A header must set either value or raw_value.
 			name: "initial_metadata_no_value_set",
 			gs: func() *v3corepb.GrpcService {
 				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
@@ -381,6 +380,102 @@ func (s) TestParse(t *testing.T) {
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "invalid base64",
+		},
+		{
+			// Only the values of binary headers are base64-decoded.
+			name: "initial_metadata_non_bin_header_not_decoded",
+			gs: func() *v3corepb.GrpcService {
+				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
+				gs.InitialMetadata = []*v3corepb.HeaderValue{
+					{Key: "key-a", Value: "aGVsbG8="},
+					{Key: "robin", Value: "aGVsbG8="},
+				}
+				return gs
+			}(),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"key-a": {"aGVsbG8="}, "robin": {"aGVsbG8="}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			// An invalid raw_value is an error, not a fallback to value.
+			name: "initial_metadata_bin_header_invalid_raw_value_valid_value",
+			gs: func() *v3corepb.GrpcService {
+				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
+				gs.InitialMetadata = []*v3corepb.HeaderValue{
+					{Key: "data-bin", Value: "aGVsbG8=", RawValue: []byte("!!!")},
+				}
+				return gs
+			}(),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// The length limit applies to the value as it appears in the
+			// proto, i.e. before base64 decoding: this value decodes to
+			// 12291 bytes, but is 16388 bytes long when encoded.
+			name: "initial_metadata_bin_header_too_long_before_decoding",
+			gs: func() *v3corepb.GrpcService {
+				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
+				gs.InitialMetadata = []*v3corepb.HeaderValue{
+					{Key: "data-bin", RawValue: []byte(strings.Repeat("A", maxHeaderValueLen+4))},
+				}
+				return gs
+			}(),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "exceeds maximum allowed length",
+		},
+		{
+			// Base64 with incorrect padding is rejected.
+			name: "initial_metadata_bin_header_wrong_padding",
+			gs: func() *v3corepb.GrpcService {
+				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
+				gs.InitialMetadata = []*v3corepb.HeaderValue{
+					{Key: "data-bin", Value: "AP8=="},
+				}
+				return gs
+			}(),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// The URL-safe base64 alphabet is rejected.
+			name: "initial_metadata_bin_header_url_safe_alphabet",
+			gs: func() *v3corepb.GrpcService {
+				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
+				gs.InitialMetadata = []*v3corepb.HeaderValue{
+					{Key: "data-bin", Value: "AP8-_w"},
+				}
+				return gs
+			}(),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// Repeated binary headers are decoded and keep their order.
+			name: "initial_metadata_repeated_bin_header",
+			gs: func() *v3corepb.GrpcService {
+				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
+				gs.InitialMetadata = []*v3corepb.HeaderValue{
+					{Key: "data-bin", Value: "aGVsbG8="},
+					{Key: "data-bin", RawValue: []byte("d29ybGQ")},
+				}
+				return gs
+			}(),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"data-bin": {"hello", "world"}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
 		},
 	}
 
