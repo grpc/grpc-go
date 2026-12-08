@@ -565,6 +565,173 @@ func (s) TestClientTransport_StreamCleanupDoesNotThrottleReads(t *testing.T) {
 	}
 }
 
+// Tests that a server transport does not queue an unbounded number of items in
+// its control buffer when a client floods it with frames that the server must
+// respond to (or must otherwise process in its writer), while not reading from
+// the connection. The server is expected to stop reading from the connection
+// once too many such items are queued.
+func (s) TestServerTransport_ClientFloodWithoutReading(t *testing.T) {
+	tests := []struct {
+		name string
+		// flood writes one round of the flood to the server.
+		flood func(fr *http2.Framer) error
+	}{
+		{
+			name:  "SETTINGS",
+			flood: func(fr *http2.Framer) error { return fr.WriteSettings() },
+		},
+		{
+			name:  "WINDOW_UPDATE",
+			flood: func(fr *http2.Framer) error { return fr.WriteWindowUpdate(0, 1) },
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+
+			sConn, cConn := net.Pipe()
+			defer func() {
+				sConn.Close()
+				cConn.Close()
+			}()
+
+			type result struct {
+				st  ServerTransport
+				err error
+			}
+			resultCh := make(chan result, 1)
+			go func() {
+				st, err := NewServerTransport(sConn, &ServerConfig{
+					MaxStreams: math.MaxUint32,
+					BufferPool: mem.DefaultBufferPool(),
+					// Disable write buffering, so that the
+					// server's writer blocks on the first
+					// frame it writes once the client stops
+					// reading.
+					WriteBufferSize: 0,
+				})
+				resultCh <- result{st: st, err: err}
+			}()
+
+			// Act as the client. Read frames from the server until
+			// it acks the client's settings, and stop reading from
+			// the connection after that. Frames need to be read
+			// concurrently with the client preface being written,
+			// since writes on a net.Pipe block until the data is
+			// read.
+			settingsAckRead := make(chan error, 1)
+			go func() {
+				rfr := http2.NewFramer(nil, cConn)
+				for {
+					f, err := rfr.ReadFrame()
+					if err != nil {
+						settingsAckRead <- fmt.Errorf("error reading frame from the server: %v", err)
+						return
+					}
+					if sf, ok := f.(*http2.SettingsFrame); ok && sf.IsAck() {
+						settingsAckRead <- nil
+						return
+					}
+				}
+			}()
+			// Fail instead of hanging if the server does not read
+			// the handshake.
+			cConn.SetWriteDeadline(time.Now().Add(defaultTestTimeout))
+			if _, err := cConn.Write(clientPreface); err != nil {
+				t.Fatalf("Error writing client preface: %v", err)
+			}
+			fr := http2.NewFramer(cConn, nil)
+			if err := fr.WriteSettings(); err != nil {
+				t.Fatalf("Error writing client settings: %v", err)
+			}
+			cConn.SetWriteDeadline(time.Time{})
+
+			var st *http2Server
+			select {
+			case r := <-resultCh:
+				if r.err != nil {
+					t.Fatalf("NewServerTransport() failed: %v", r.err)
+				}
+				st = r.st.(*http2Server)
+			case <-ctx.Done():
+				t.Fatal("Timeout when waiting for the server transport to be created")
+			}
+			handleStreamsDone := make(chan struct{})
+			go func() {
+				defer close(handleStreamsDone)
+				st.HandleStreams(ctx, func(*ServerStream) {})
+			}()
+			defer func() {
+				st.Close(errors.New("test done"))
+				<-handleStreamsDone
+			}()
+
+			select {
+			case err := <-settingsAckRead:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("Timeout when waiting for the server to ack the client's settings")
+			}
+
+			// Send a SETTINGS frame to make the server's writer
+			// block on writing the SETTINGS ack, and then flood the
+			// server. Use well over the limit as the number of
+			// rounds, so that the flood cannot complete if the
+			// server throttles reads at the limit.
+			numRounds := 2 * maxQueuedTransportResponseFrames
+			var roundsWritten int
+			var floodErr error
+			floodDone := make(chan struct{})
+			go func() {
+				defer close(floodDone)
+				if floodErr = fr.WriteSettings(); floodErr != nil {
+					return
+				}
+				for ; roundsWritten < numRounds; roundsWritten++ {
+					if floodErr = test.flood(fr); floodErr != nil {
+						return
+					}
+				}
+			}()
+			defer func() {
+				// Closing the client side of the connection
+				// unblocks the flood, if blocked.
+				cConn.Close()
+				<-floodDone
+			}()
+
+			// Verify that the server stops reading from the
+			// connection before reading all the frames of the flood,
+			// and that it does not queue more items that count
+			// towards the limit than the limit.
+			for st.controlBuf.trfChan.Load() == nil {
+				select {
+				case <-floodDone:
+					t.Fatalf("Flood ended after %d of %d rounds (error: %v) without the server throttling reads", roundsWritten, numRounds, floodErr)
+				case <-ctx.Done():
+					t.Fatal("Timeout when waiting for the server to throttle reads")
+				case <-time.After(time.Millisecond):
+				}
+			}
+			select {
+			case <-floodDone:
+				t.Fatalf("Flood ended after %d of %d rounds (error: %v) while the server was throttling reads", roundsWritten, numRounds, floodErr)
+			case <-time.After(defaultTestShortTimeout):
+			}
+			st.controlBuf.mu.Lock()
+			queued := st.controlBuf.transportResponseFrames
+			st.controlBuf.mu.Unlock()
+			if queued > maxQueuedTransportResponseFrames {
+				t.Fatalf("Number of queued transport response frames = %d, want <= %d", queued, maxQueuedTransportResponseFrames)
+			}
+		})
+	}
+}
+
 // Tests that a server transport queues at most one BDP ping in its control
 // buffer when a client floods it with DATA frames, each followed by an ack for
 // the BDP ping, while not reading from the connection. The server's writer
