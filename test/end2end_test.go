@@ -4057,11 +4057,16 @@ func (s) TestUnaryRPC_ClientCallSendMsgTwice(t *testing.T) {
 	}
 }
 
-// Tests the behavior for server-side streaming RPC when client misbehaves as Bidi-streaming
-// and sends multiple messages.
-func (s) TestServerStreaming_ClientSendsMultipleMessages(t *testing.T) {
-	// The initial call to recvMsg made by the generated code, will return the error.
-	ss := stubserver.StubServer{}
+// Tests that when the unary request cardinality check is disabled, the server
+// invokes the handler of a unary RPC and completes the RPC without waiting for
+// the client to half-close the stream.
+func (s) TestUnaryRPC_CardinalityCheckDisabled_ClientDoesNotHalfClose(t *testing.T) {
+	testutils.SetEnvConfig(t, &envconfig.DisableUnaryRequestCardinalityCheck, true)
+	ss := stubserver.StubServer{
+		UnaryCallF: func(context.Context, *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			return &testpb.SimpleResponse{}, nil
+		},
+	}
 	if err := ss.Start(nil); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
@@ -4075,29 +4080,79 @@ func (s) TestServerStreaming_ClientSendsMultipleMessages(t *testing.T) {
 	}
 	defer cc.Close()
 
-	// Making the client bi-di to bypass the client side checks that stop a non-streaming client
-	// from sending multiple messages.
+	// Making the client bi-di to bypass the client side check that half-closes
+	// a unary stream after the first message.
 	desc := &grpc.StreamDesc{
-		StreamName:    "StreamingOutputCall",
+		StreamName:    "UnaryCall",
 		ServerStreams: true,
 		ClientStreams: true,
 	}
-
-	stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/StreamingOutputCall")
+	stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/UnaryCall")
 	if err != nil {
 		t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
 	}
 
-	if err := stream.SendMsg(&testpb.Empty{}); err != nil {
-		t.Errorf("stream.SendMsg() = %v, want <nil>", err)
+	if err := stream.SendMsg(&testpb.SimpleRequest{}); err != nil {
+		t.Fatalf("stream.SendMsg() = %v, want <nil>", err)
 	}
 
-	if err := stream.SendMsg(&testpb.Empty{}); err != nil {
-		t.Errorf("stream.SendMsg() = %v, want <nil>", err)
+	// The client never calls CloseSend. Receiving a response means the server
+	// invoked the handler without waiting for the half-close.
+	if err := stream.RecvMsg(&testpb.SimpleResponse{}); err != nil {
+		t.Errorf("stream.RecvMsg() = %v, want <nil>", err)
 	}
+	if err := stream.RecvMsg(&testpb.SimpleResponse{}); err != io.EOF {
+		t.Errorf("stream.RecvMsg() = %v, want %v", err, io.EOF)
+	}
+}
 
-	if err := stream.RecvMsg(&testpb.Empty{}); status.Code(err) != codes.Internal {
-		t.Errorf("stream.RecvMsg() = %v, want error %v", status.Code(err), codes.Internal)
+// Tests the behavior for server-side streaming RPC when client misbehaves as
+// Bidi-streaming and sends multiple messages. The RPC should fail with Internal
+// error, regardless of whether the unary request cardinality check is disabled.
+func (s) TestServerStreaming_ClientSendsMultipleMessages(t *testing.T) {
+	for _, disableUnaryCheck := range []bool{false, true} {
+		t.Run(fmt.Sprintf("DisableUnaryRequestCardinalityCheck=%v", disableUnaryCheck), func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.DisableUnaryRequestCardinalityCheck, disableUnaryCheck)
+			// The initial call to recvMsg made by the generated code, will return the error.
+			ss := stubserver.StubServer{}
+			if err := ss.Start(nil); err != nil {
+				t.Fatal("Error starting server:", err)
+			}
+			defer ss.Stop()
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			cc, err := grpc.NewClient(ss.Address, grpc.WithTransportCredentials(local.NewCredentials()))
+			if err != nil {
+				t.Fatalf("grpc.NewClient(%q) failed unexpectedly: %v", ss.Address, err)
+			}
+			defer cc.Close()
+
+			// Making the client bi-di to bypass the client side checks that stop a non-streaming client
+			// from sending multiple messages.
+			desc := &grpc.StreamDesc{
+				StreamName:    "StreamingOutputCall",
+				ServerStreams: true,
+				ClientStreams: true,
+			}
+
+			stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/StreamingOutputCall")
+			if err != nil {
+				t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
+			}
+
+			if err := stream.SendMsg(&testpb.Empty{}); err != nil {
+				t.Errorf("stream.SendMsg() = %v, want <nil>", err)
+			}
+
+			if err := stream.SendMsg(&testpb.Empty{}); err != nil {
+				t.Errorf("stream.SendMsg() = %v, want <nil>", err)
+			}
+
+			if err := stream.RecvMsg(&testpb.Empty{}); status.Code(err) != codes.Internal {
+				t.Errorf("stream.RecvMsg() = %v, want error %v", status.Code(err), codes.Internal)
+			}
+		})
 	}
 }
 
