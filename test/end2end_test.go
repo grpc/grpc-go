@@ -5417,6 +5417,71 @@ func (s) TestTapTimeout(t *testing.T) {
 
 }
 
+// Tests that when an RPC is rejected before it reaches the handler, either
+// because the InTapHandle returns an error or because it returns a context that
+// is already done, the server cancels the stream context that it created for
+// the RPC. Otherwise, the context and its deadline timer stay alive until the
+// client-specified deadline expires, long after the RPC has completed.
+func (s) TestTapRejectionCancelsStreamContext(t *testing.T) {
+	tests := []struct {
+		name       string
+		tapHandler func(ctx context.Context) (context.Context, error)
+		wantCode   codes.Code
+	}{
+		{
+			name: "tap_handler_returns_error",
+			tapHandler: func(context.Context) (context.Context, error) {
+				return nil, status.Error(codes.PermissionDenied, "rejected by tap handler")
+			},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "tap_handler_returns_done_context",
+			tapHandler: func(ctx context.Context) (context.Context, error) {
+				doneCtx, cancel := context.WithCancel(ctx)
+				cancel()
+				return doneCtx, nil
+			},
+			wantCode: codes.DeadlineExceeded,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var streamCtx context.Context
+			tapHandler := func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+				streamCtx = ctx
+				return test.tapHandler(ctx)
+			}
+			ss := stubserver.StartTestService(t, nil, grpc.InTapHandle(tapHandler))
+			defer ss.Stop()
+			if err := ss.StartClient(); err != nil {
+				t.Fatalf("ss.StartClient() failed: %v", err)
+			}
+
+			// Use an RPC deadline longer than the wait below, so that the stream
+			// context can only be done in time if the server cancels it.
+			rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 3*defaultTestTimeout)
+			defer rpcCancel()
+			if _, err := ss.Client.EmptyCall(rpcCtx, &testpb.Empty{}); status.Code(err) != test.wantCode {
+				t.Fatalf("EmptyCall() returned error %v; want code %v", err, test.wantCode)
+			}
+
+			// The tap handler set streamCtx before the RPC failed with the status
+			// that the tap handler produced.
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			select {
+			case <-streamCtx.Done():
+			case <-ctx.Done():
+				t.Fatal("Timeout waiting for the server to cancel the stream context of the rejected RPC")
+			}
+			if err := streamCtx.Err(); err != context.Canceled {
+				t.Fatalf("Stream context error = %v; want %v", err, context.Canceled)
+			}
+		})
+	}
+}
+
 func (s) TestClientWriteFailsAfterServerClosesStream(t *testing.T) {
 	ss := &stubserver.StubServer{
 		FullDuplexCallF: func(testgrpc.TestService_FullDuplexCallServer) error {
