@@ -160,14 +160,15 @@ var (
 	// TODO: Remove this env var once v1.85.0 is released.
 	EnableReceiveBufferCompaction = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_RECEIVE_BUFFER_COMPACTION", true)
 
-	// DisableUnaryRequestCardinalityCheck controls whether the server skips
-	// the request cardinality check for unary RPCs. By default the server
-	// waits for the client to half-close the stream before invoking a unary
-	// handler, and fails the RPC with an INTERNAL status if the client sends
-	// more than one request message. When this is set, the server invokes
-	// the handler as soon as the first request message is received, as it
-	// did before v1.84.0. It can be set through the environment variable
-	// "GRPC_GO_EXPERIMENTAL_DISABLE_UNARY_REQUEST_CARDINALITY_CHECK".
+	// EnableUnaryRequestCardinalityCheck controls whether the server enforces
+	// the request cardinality check for unary RPCs. When enabled (the
+	// default), the server waits for the client to half-close the stream
+	// before invoking a unary handler, and fails the RPC with an INTERNAL
+	// status if the client sends more than one request message. When
+	// disabled, the server invokes the handler as soon as the first request
+	// message is received, as it did before v1.84.0. It can be disabled by
+	// setting the environment variable
+	// "GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK" to "false".
 	//
 	// This is a temporary escape hatch for clients that do not half-close
 	// unary RPCs correctly; see https://github.com/grpc/grpc-go/issues/9618.
@@ -177,7 +178,7 @@ var (
 	// half-close unary RPCs instead of relying on this setting.
 	//
 	// TODO: Remove this env var in release v1.92.0.
-	DisableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_DISABLE_UNARY_REQUEST_CARDINALITY_CHECK", false)
+	EnableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK", true)
 )
 
 func boolFromEnv(envVar string, def bool) bool {

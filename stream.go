@@ -2008,15 +2008,10 @@ func (ss *serverStream) RecvMsg(m any) (err error) {
 		return nil
 	}
 
-	if !ss.desc.ServerStreams && envconfig.DisableUnaryRequestCardinalityCheck {
+	if !ss.desc.ServerStreams && !envconfig.EnableUnaryRequestCardinalityCheck {
 		// Unary RPC with the cardinality check disabled: do not wait for the
 		// client to half-close. If it still has not half-closed when the
 		// status is written, the transport resets the stream.
-		//
-		// This is only a temporary escape hatch, since other gRPC
-		// implementations (e.g. Java, Node.js and Rust) enforce this check the
-		// same way, so any clients with this behavior would not have worked on
-		// servers written in those languages.
 		return nil
 	}
 
