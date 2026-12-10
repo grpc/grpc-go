@@ -23,10 +23,12 @@ import (
 	"compress/gzip"
 	"context"
 	"io"
+	"net"
 	"reflect"
 	"strings"
 	"testing"
 
+	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -690,5 +692,92 @@ func (s) TestGzipBadChecksum(t *testing.T) {
 		status.Code(err) != codes.Internal ||
 		!strings.Contains(status.Convert(err).Message(), gzip.ErrChecksum.Error()) {
 		t.Errorf("ss.Client.UnaryCall(_) = _, %v\n\twant: _, status(codes.Internal, contains %q)", err, gzip.ErrChecksum)
+	}
+}
+
+// TestServerResponseCompressionHonorsAcceptEncoding verifies that the server
+// compresses a response with the compressor of the request only if the client
+// accepts it, and sends it uncompressed otherwise, as required by
+// https://github.com/grpc/grpc/blob/master/doc/compression.md.
+func (s) TestServerResponseCompressionHonorsAcceptEncoding(t *testing.T) {
+	tests := []struct {
+		name               string
+		acceptEncoding     []string // Value of grpc-accept-encoding, if sent.
+		wantResponseEncode string   // Value of grpc-encoding in the response.
+	}{
+		{
+			name:               "client_accepts_request_compressor",
+			acceptEncoding:     []string{"identity,gzip"},
+			wantResponseEncode: "gzip",
+		},
+		{
+			name:               "client_does_not_accept_request_compressor",
+			acceptEncoding:     []string{"identity"},
+			wantResponseEncode: "",
+		},
+		{
+			name:               "client_advertises_nothing",
+			acceptEncoding:     nil,
+			wantResponseEncode: "gzip",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ss := &stubserver.StubServer{
+				EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
+					return &testpb.Empty{}, nil
+				},
+			}
+			if err := ss.StartServer(); err != nil {
+				t.Fatalf("Error starting server: %v", err)
+			}
+			defer ss.Stop()
+
+			conn, err := net.DialTimeout("tcp", ss.Address, defaultTestTimeout)
+			if err != nil {
+				t.Fatalf("Failed to dial: %v", err)
+			}
+			defer conn.Close()
+			st := newServerTesterFromConn(t, conn)
+			st.greet()
+
+			headers := []string{
+				":method", "POST",
+				":path", "/grpc.testing.TestService/EmptyCall",
+				":authority", "localhost",
+				"content-type", "application/grpc",
+				"te", "trailers",
+				"grpc-encoding", "gzip",
+			}
+			for _, v := range test.acceptEncoding {
+				headers = append(headers, "grpc-accept-encoding", v)
+			}
+			st.writeHeaders(http2.HeadersFrameParam{
+				StreamID:      1,
+				BlockFragment: st.encodeHeader(headers...),
+				EndHeaders:    true,
+			})
+			// An empty message, uncompressed: the compressed flag is not set.
+			st.writeData(1, true, []byte{0, 0, 0, 0, 0})
+
+			for {
+				f := st.wantAnyFrame()
+				hf, ok := f.(*http2.MetaHeadersFrame)
+				if !ok || hf.StreamID != 1 {
+					continue
+				}
+				var gotResponseEncoding string
+				for _, h := range hf.Fields {
+					if h.Name == "grpc-encoding" {
+						gotResponseEncoding = h.Value
+					}
+				}
+				if gotResponseEncoding != test.wantResponseEncode {
+					t.Fatalf("Response grpc-encoding = %q, want %q", gotResponseEncoding, test.wantResponseEncode)
+				}
+				return
+			}
+		})
 	}
 }

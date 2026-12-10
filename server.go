@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1415,8 +1416,9 @@ func (s *Server) processRPC(ctx context.Context, stream *transport.ServerStream,
 	if s.opts.cp != nil {
 		ss.compressorV0 = s.opts.cp
 		ss.sendCompressorName = s.opts.cp.Type()
-	} else if rc := stream.RecvCompress(); rc != "" && rc != encoding.Identity {
-		// Legacy compressor not specified; attempt to respond with same encoding.
+	} else if rc := stream.RecvCompress(); rc != "" && rc != encoding.Identity && clientAcceptsCompressor(rc, stream.ClientAdvertisedCompressors()) {
+		// Legacy compressor not specified; attempt to respond with same
+		// encoding, if the client accepts it.
 		ss.compressorV1 = encoding.GetCompressor(rc)
 		if ss.compressorV1 != nil {
 			ss.sendCompressorName = rc
@@ -1966,6 +1968,17 @@ func validateSendCompressor(name string, clientCompressors []string) error {
 		}
 	}
 	return fmt.Errorf("client does not support compressor %q", name)
+}
+
+// clientAcceptsCompressor reports whether the client accepts responses
+// compressed with the named compressor, based on the compressors it advertised
+// via grpc-accept-encoding. A client that advertised none is assumed to accept
+// it, so responses to such clients keep using the request's compressor.
+func clientAcceptsCompressor(name string, clientCompressors []string) bool {
+	if len(clientCompressors) == 1 && clientCompressors[0] == "" {
+		return true
+	}
+	return slices.Contains(clientCompressors, name)
 }
 
 // atomicSemaphore implements a blocking, counting semaphore. acquire should be
