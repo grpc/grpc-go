@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/internal/balancerload"
 	"google.golang.org/grpc/internal/binarylog"
 	"google.golang.org/grpc/internal/channelz"
+	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpcutil"
 	imetadata "google.golang.org/grpc/internal/metadata"
 	iresolver "google.golang.org/grpc/internal/resolver"
@@ -2006,6 +2007,14 @@ func (ss *serverStream) RecvMsg(m any) (err error) {
 		// Subsequent messages should be received by subsequent RecvMsg calls.
 		return nil
 	}
+
+	if !ss.desc.ServerStreams && !envconfig.EnableUnaryRequestCardinalityCheck {
+		// Unary RPC with the cardinality check disabled: do not wait for the
+		// client to half-close. If it still has not half-closed when the
+		// status is written, the transport resets the stream.
+		return nil
+	}
+
 	// Special handling for non-client-stream rpcs.
 	// This recv expects EOF or errors, so we don't collect inPayload.
 	if err := recv(&ss.p, ss.codec, ss.s, ss.decompressorV0, m, ss.maxReceiveMessageSize, nil, ss.decompressorV1, true); err == io.EOF {
