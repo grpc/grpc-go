@@ -4120,8 +4120,9 @@ func (s) TestUnaryRPC_CardinalityCheckDisabled_ClientSendsMultipleMessages(t *te
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
-	// The handler blocks until the client has sent both messages, so that the
-	// second message is guaranteed to reach the server before the RPC ends.
+	// The handler blocks until the client's second SendMsg call has returned,
+	// so that the second message is likely to reach the server before the
+	// RPC ends.
 	secondMsgSent := make(chan struct{})
 	ss := stubserver.StubServer{
 		UnaryCallF: func(_ context.Context, req *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
