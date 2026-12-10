@@ -4024,7 +4024,10 @@ func (s) TestUnaryRPC_ClientCallSendMsgTwice(t *testing.T) {
 			return &testpb.SimpleResponse{}, nil
 		},
 	}
-	if err := ss.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
 	defer ss.Stop()
@@ -4132,7 +4135,10 @@ func (s) TestUnaryRPC_CardinalityCheckDisabled_ClientSendsMultipleMessages(t *te
 			return &testpb.SimpleResponse{Payload: req.GetPayload()}, nil
 		},
 	}
-	if err := ss.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
 	defer ss.Stop()
@@ -4191,7 +4197,10 @@ func (s) TestUnaryRPC_CardinalityCheckEnabled_ClientSendsMultipleMessages(t *tes
 			return &testpb.SimpleResponse{}, nil
 		},
 	}
-	if err := ss.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
 	defer ss.Stop()
@@ -4242,7 +4251,10 @@ func (s) TestUnaryRPC_CardinalityCheckEnabled_ServerWaitsForClientHalfClose(t *t
 			return &testpb.SimpleResponse{}, nil
 		},
 	}
-	if err := ss.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
 	defer ss.Stop()
@@ -5455,7 +5467,10 @@ func (s) TestUnaryProxyDoesNotForwardMetadata(t *testing.T) {
 			return &testpb.Empty{}, nil
 		},
 	}
-	if err := endpoint.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := endpoint.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatalf("Error starting endpoint server: %v", err)
 	}
 	defer endpoint.Stop()
@@ -5470,7 +5485,10 @@ func (s) TestUnaryProxyDoesNotForwardMetadata(t *testing.T) {
 			return endpoint.Client.EmptyCall(ctx, in)
 		},
 	}
-	if err := proxy.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := proxy.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatalf("Error starting proxy server: %v", err)
 	}
 	defer proxy.Stop()
