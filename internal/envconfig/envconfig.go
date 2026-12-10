@@ -171,6 +171,10 @@ var (
 	//
 	// This is a temporary escape hatch for clients that do not half-close
 	// unary RPCs correctly; see https://github.com/grpc/grpc-go/issues/9618.
+	// Other gRPC implementations, such as Java, Node.js and Rust, enforce the
+	// same check in the same way, so such clients would not work with servers
+	// written in those languages either. Affected clients should be fixed to
+	// half-close unary RPCs instead of relying on this setting.
 	//
 	// TODO: Remove this env var in release v1.92.0.
 	DisableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_DISABLE_UNARY_REQUEST_CARDINALITY_CHECK", false)
