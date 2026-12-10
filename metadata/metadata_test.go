@@ -441,13 +441,14 @@ func (s) TestValueFromOutgoingContext_PanicsOnOddPairs(t *testing.T) {
 func Benchmark_AddingMetadata_ContextManipulationApproach(b *testing.B) {
 	for _, num := range []int{1, 10, 100} {
 		b.Run(fmt.Sprintf("n=%d", num), func(b *testing.B) {
+			baseCtx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
 			for b.Loop() {
-				ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-				for i := 0; i < num; i++ {
+				ctx := baseCtx
+				for range num {
 					md, _ := FromOutgoingContext(ctx)
 					ctx = NewOutgoingContext(ctx, Join(Pairs("k1", "v1", "k2", "v2"), md))
 				}
-				cancel()
 			}
 		})
 	}
