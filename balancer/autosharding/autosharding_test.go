@@ -534,8 +534,12 @@ func (s) TestUpdateClientConnState_IdenticalUpdate(t *testing.T) {
 
 // Tests that changing the locality in the resolver update (with "%s" in the
 // autosharding target) creates a new autosharding client with the updated
-// locality, but reuses the existing gRPC channel if the channel factory key is
-// unchanged.
+// locality. Even though the channel factory key is unchanged, a new gRPC
+// channel is requested from the channel factory for the new autosharding
+// client (the channel factory is expected to return a reference to the
+// existing channel in this case, but the one used in this test does not). The
+// previous autosharding client is closed, and it releases the previous gRPC
+// channel.
 func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -543,8 +547,8 @@ func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	env := setupBalancerWithInitialConfig(ctx, t)
 
 	// Changing locality (with "%s" in target) and keeping the channel
-	// factory key unchanged should reuse the gRPC channel, but create a new
-	// AutoshardingClient.
+	// factory key unchanged should create a new AutoshardingClient, with a
+	// gRPC channel requested from the channel factory using the same key.
 	if err := env.b.UpdateClientConnState(balancer.ClientConnState{
 		ResolverState:  locality.Set(env.baseState, "eu-west1"),
 		BalancerConfig: env.lbConfig,
@@ -553,24 +557,31 @@ func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	}
 
 	// Verify the options passed to the new autosharding client.
+	tcc2 := verifyTestClientConn(ctx, t, env.testClientConnCh, "key-1")
 	verifyTestAutoshardingClient(ctx, t, env.testAutoshardingClientCh, sharding.ClientOptions{
-		CC:                       env.tcc1,
+		CC:                       tcc2,
 		AutoshardingTarget:       "service-eu-west1-shard",
 		UUID:                     env.tac1.opts.UUID,
 		InitialAssignmentTimeout: 60 * time.Second,
 	})
 
-	// Verify that the previous autosharding client is closed.
+	// Verify that the previous autosharding client is closed, and that it
+	// releases the previous gRPC channel.
 	select {
 	case <-env.tac1.closeCalled.Done():
 	case <-ctx.Done():
 		t.Fatal("Timeout waiting for previous autosharding client to be closed on locality change")
 	}
-
-	// Verify that the gRPC channel is not closed.
 	select {
 	case <-env.tcc1.closeCalled.Done():
-		t.Fatalf("Existing gRPC channel was unexpectedly closed on locality change")
+	case <-ctx.Done():
+		t.Fatal("Timeout waiting for previous gRPC channel to be released on locality change")
+	}
+
+	// Verify that the new gRPC channel is not released.
+	select {
+	case <-tcc2.closeCalled.Done():
+		t.Fatalf("New gRPC channel was unexpectedly released on locality change")
 	case <-time.After(defaultTestShortTimeout):
 	}
 }
@@ -1657,7 +1668,11 @@ func (c *testAutoshardingClient) onAssignmentError(err error) {
 }
 
 func (c *testAutoshardingClient) close() {
-	c.closeCalled.Fire()
+	// Like the real autosharding client, release the gRPC channel (exactly
+	// once) when the client is closed.
+	if c.closeCalled.Fire() && c.opts.CCClose != nil {
+		c.opts.CCClose()
+	}
 }
 
 // overrideNewAutoshardingClientForTesting overrides the
