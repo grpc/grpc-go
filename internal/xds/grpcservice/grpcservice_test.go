@@ -125,6 +125,12 @@ func googleGrpcService(target string, channelPlugins, callPlugins []*anypb.Any, 
 	}
 }
 
+// withInitialMetadata sets the initial metadata of gs and returns it.
+func withInitialMetadata(gs *v3corepb.GrpcService, headers ...*v3corepb.HeaderValue) *v3corepb.GrpcService {
+	gs.InitialMetadata = headers
+	return gs
+}
+
 // protoIdentity returns the identity of a proto plugin config.
 func protoIdentity(a *anypb.Any) xdscreds.Identity {
 	return xdscreds.Identity{Type: a.GetTypeUrl(), Data: a.GetValue()}
@@ -148,6 +154,13 @@ func (s) TestParse(t *testing.T) {
 	tokenPlugin := accessTokenPlugin(t, "test-token")
 	unsupportedCallPlugin := &anypb.Any{TypeUrl: "type.googleapis.com/unsupported.CallCredentials"}
 	allowedInsecure := `{"dns:///my-service:443":{"channel_creds":[{"type":"insecure"}]}}`
+	headers := []*v3corepb.HeaderValue{
+		{Key: "key-b", Value: "b"},
+		// raw_value takes precedence over the legacy value field.
+		{Key: "key-a", Value: "legacy", RawValue: []byte("raw-a")},
+	}
+	invalidHeader := &v3corepb.HeaderValue{Key: "grpc-key", Value: "v"}
+	invalidBinHeader := &v3corepb.HeaderValue{Key: "key-bin", Value: "not base64!"}
 
 	tests := []struct {
 		name   string
@@ -174,8 +187,8 @@ func (s) TestParse(t *testing.T) {
 			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(xdsWithInsecureFallback), nil)},
 		},
 		{
-			// Call-creds plugins of unsupported types are skipped, while
-			// supported ones are built in order.
+			// Call-creds plugins of unsupported types are skipped,
+			// while supported ones are built in order.
 			name:   "trusted_with_call_creds",
 			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, []*anypb.Any{tokenPlugin, unsupportedCallPlugin}, nil),
 			sc:     trustedServerConfig(t),
@@ -208,8 +221,9 @@ func (s) TestParse(t *testing.T) {
 			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)},
 		},
 		{
-			// The proto's call-creds plugins are ignored along with its
-			// channel-creds plugins: the allowlist's call creds are used.
+			// The proto's call-creds plugins are ignored along with
+			// its channel-creds plugins: the allowlist's call creds
+			// are used.
 			name:   "untrusted_allowlisted_uses_allowlist_call_creds",
 			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, []*anypb.Any{tokenPlugin}, nil),
 			sc:     untrustedServerConfig(t),
@@ -219,8 +233,9 @@ func (s) TestParse(t *testing.T) {
 				ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil),
 				CallCredentials: []*xdscreds.CallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{
 					Type: "jwt_token_file",
-					// Bootstrap parsing normalizes the configuration JSON
-					// via json.Indent, and the identity carries the
+					// Bootstrap parsing normalizes the
+					// configuration JSON via json.Indent,
+					// and the identity carries the
 					// normalized bytes.
 					Data: json.RawMessage("{\n\"jwt_token_file\": \"/tokens/token\"\n}"),
 				}, nil)},
@@ -259,6 +274,19 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
+			// Unlike initial metadata and credentials, the timeout
+			// does not depend on trust.
+			name:   "untrusted_timeout_honored",
+			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, durationpb.New(10*time.Second)),
+			sc:     untrustedServerConfig(t),
+			config: bootstrapConfig(t, allowedInsecure),
+			want: &Config{
+				TargetURI:          target,
+				Timeout:            10 * time.Second,
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil),
+			},
+		},
+		{
 			name:    "zero_timeout_rejected",
 			gs:      googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, durationpb.New(0)),
 			sc:      trustedServerConfig(t),
@@ -266,16 +294,15 @@ func (s) TestParse(t *testing.T) {
 			wantErr: "timeout must be strictly positive",
 		},
 		{
-			name: "initial_metadata",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key-b", Value: "b"},
-					// raw_value takes precedence over the legacy value field.
-					{Key: "key-a", Value: "legacy", RawValue: []byte("raw-a")},
-				}
-				return gs
-			}(),
+			name:    "untrusted_zero_timeout_rejected",
+			gs:      googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, durationpb.New(0)),
+			sc:      untrustedServerConfig(t),
+			config:  bootstrapConfig(t, allowedInsecure),
+			wantErr: "timeout must be strictly positive",
+		},
+		{
+			name:   "trusted_initial_metadata",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), headers...),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -477,6 +504,30 @@ func (s) TestParse(t *testing.T) {
 				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
 			},
 		},
+		{
+			name:    "trusted_invalid_initial_metadata",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), invalidHeader),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid header key",
+		},
+		{
+			// The proto's initial metadata is ignored along with
+			// its credentials.
+			name:   "untrusted_initial_metadata_ignored",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), headers...),
+			sc:     untrustedServerConfig(t),
+			config: bootstrapConfig(t, allowedInsecure),
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)},
+		},
+		{
+			// Ignored initial metadata is not validated.
+			name:   "untrusted_invalid_initial_metadata_ignored",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), invalidHeader, invalidBinHeader),
+			sc:     untrustedServerConfig(t),
+			config: bootstrapConfig(t, allowedInsecure),
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)},
+		},
 	}
 
 	for _, test := range tests {
@@ -491,9 +542,9 @@ func (s) TestParse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse() returned unexpected error: %v", err)
 			}
-			// The cmp.Diff below compares credentials by identity only, so it
-			// cannot tell a built credential from a nil one; verify the
-			// credentials were built.
+			// The cmp.Diff below compares credentials by identity
+			// only, so it cannot tell a built credential from a nil
+			// one; verify the credentials were built.
 			if got.ChannelCredentials.Bundle() == nil {
 				t.Error("Parse() returned channel credentials without a built bundle")
 			}
