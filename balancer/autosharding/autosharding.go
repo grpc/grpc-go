@@ -89,6 +89,7 @@ func (bb) Build(cc balancer.ClientConn, opts balancer.BuildOptions) balancer.Bal
 		ClientConn:       cc,
 		uuid:             uuid.New().String(),
 		endpointMap:      make(map[string]*endpointState),
+		endpointsByAddrs: resolver.NewEndpointMap[*endpointState](),
 		serializer:       grpcsync.NewCallbackSerializer(ctx),
 		serializerCancel: cancel,
 		state:            connectivity.Connecting,
@@ -107,6 +108,11 @@ func (bb) Build(cc balancer.ClientConn, opts balancer.BuildOptions) balancer.Bal
 }
 
 // endpointState represents the state associated with an endpoint in the LB policy.
+//
+// An endpointState is tied to a specific endpointsharding child, which is
+// identified by the set of addresses in the endpoint. The same endpointState
+// object is retained (and updated in place) across resolver updates for as long
+// as an endpoint with the same set of addresses is present.
 type endpointState struct {
 	index             int                // Index of the endpoint within the NR update
 	connectivityState connectivity.State // The connectivity state of the child balancer for this endpoint.
@@ -144,11 +150,17 @@ type autoshardingBalancer struct {
 	autoshardingClientGen    int                       // The generation number of the autosharding client. Incremented each time a new client is created.
 	autoshardingTarget       string                    // The autosharding target used to create the autosharding client.
 	endpointMap              map[string]*endpointState // Map of hostname to endpointState for all endpoints received from the resolver.
-	sliceMap                 *sliceMap                 // The latest sliceMap generated from the latest assignment and endpointMap.
-	inhibitChildUpdates      bool                      // Set to true to inhibit updates from the child balancer when processing a new resolver update.
-	shouldRegenerateSliceMap bool                      // Set to true when the order or count of endpoints changes when processing a new resolver update.
-	closed                   bool                      // Set to true when the balancer is closed.
-	state                    connectivity.State        // The most recently reported connectivity state.
+	// Map of endpoint (keyed by its set of addresses) to endpointState. This
+	// contains the same endpointState objects as endpointMap, but is keyed the
+	// same way as the children of the endpointsharding balancer. It is used to
+	// apply child state updates, since a hostname may be reassigned to a
+	// different endpoint by a resolver update, while an update from a child
+	// always corresponds to a specific set of addresses.
+	endpointsByAddrs    *resolver.EndpointMap[*endpointState]
+	sliceMap            *sliceMap          // The latest sliceMap generated from the latest assignment and endpointMap.
+	inhibitChildUpdates bool               // Set to true to inhibit updates from the child balancer when processing a new resolver update.
+	closed              bool               // Set to true when the balancer is closed.
+	state               connectivity.State // The most recently reported connectivity state.
 
 	// The endpoint on which a connection attempt was most recently triggered
 	// by connectToRandomIdleEndpointLocked (as opposed to by a pick), until it
@@ -223,10 +235,11 @@ func (b *autoshardingBalancer) UpdateClientConnState(ccs balancer.ClientConnStat
 			if b.lastResolverErr == nil && usable &&
 				b.computeAggregatedConnectivityStateLocked() == connectivity.Idle &&
 				b.connectToRandomIdleEndpointLocked() {
+				b.regenerateSliceMapLocked()
 				return
 			}
 		}
-		b.updateStateAndPickerLocked()
+		b.updateStateAndPickerLocked(true)
 	}()
 
 	b.mu.Lock()
@@ -273,16 +286,21 @@ func hostnameFromEndpoint(ep resolver.Endpoint) string {
 }
 
 // handleNewEndpointsLocked processes the new endpoints received from the
-// resolver and updates the endpointMap accordingly. It also determines if the
-// order or count of endpoints has changed, which would require regenerating the
-// slice map in updateStateAndPickerLocked().
+// resolver and updates endpointMap and endpointsByAddrs accordingly. It returns
+// the filtered list of endpoints to be passed to the endpointsharding child.
+//
+// The endpointState for an endpoint is looked up (and reused in place) using
+// the endpoint's set of addresses, not its hostname. The connectivity state,
+// picker and exitIdle function stored in an endpointState belong to a specific
+// endpointsharding child, and endpointsharding identifies its children by their
+// set of addresses. If a hostname is moved to a different set of addresses, the
+// state of the old child must not be carried over to the new one.
 func (b *autoshardingBalancer) handleNewEndpointsLocked(endpoints []resolver.Endpoint) []resolver.Endpoint {
 	filteredEndpoints := make([]resolver.Endpoint, 0, len(endpoints))
 
-	orderOrCountChanged := false
 	pendingStillPresent := false
-	seenEndpoints := resolver.NewEndpointMap[bool]()
 	newEndpointMap := make(map[string]*endpointState)
+	newEndpointsByAddrs := resolver.NewEndpointMap[*endpointState]()
 	for _, ep := range endpoints {
 		// Filter out endpoints with zero addresses.
 		if len(ep.Addresses) == 0 {
@@ -301,42 +319,31 @@ func (b *autoshardingBalancer) handleNewEndpointsLocked(endpoints []resolver.End
 		// endpointsharding drops children with duplicate addresses, and we want
 		// to ensure that the endpointMap and sliceMap are consistent with what
 		// the child balancer sees.
-		if _, ok := seenEndpoints.Get(ep); ok {
+		if _, ok := newEndpointsByAddrs.Get(ep); ok {
 			b.logger.Warningf("Ignoring endpoint %v with duplicate addresses", ep)
 			continue
 		}
-
-		seenEndpoints.Set(ep, true)
 		filteredEndpoints = append(filteredEndpoints, ep)
 
-		idx := len(newEndpointMap)
-		oldEpState := b.endpointMap[hostname]
-		if oldEpState == nil || oldEpState.index != idx {
-			// This is a new endpoint, or its index changed.
-			orderOrCountChanged = true
+		// Reuse the existing endpointState if the endpointsharding child for
+		// this set of addresses already exists. Otherwise, create a new one.
+		// The child state of a new endpoint will be populated when the
+		// endpointsharding child reports its state.
+		es, ok := b.endpointsByAddrs.Get(ep)
+		if !ok {
+			es = &endpointState{}
+		} else if es == b.pendingConnectEndpoint {
+			pendingStillPresent = true
 		}
-
-		if oldEpState != nil {
-			oldEpState.index = idx
-			newEndpointMap[hostname] = oldEpState
-			if oldEpState == b.pendingConnectEndpoint {
-				pendingStillPresent = true
-			}
-		} else {
-			newEndpointMap[hostname] = &endpointState{index: idx}
-		}
+		es.index = len(newEndpointMap)
+		newEndpointMap[hostname] = es
+		newEndpointsByAddrs.Set(ep, es)
 	}
 	if !pendingStillPresent {
 		b.pendingConnectEndpoint = nil
 	}
-	if len(newEndpointMap) != len(b.endpointMap) {
-		// The count of endpoints has changed.
-		orderOrCountChanged = true
-	}
 	b.endpointMap = newEndpointMap
-	if orderOrCountChanged {
-		b.shouldRegenerateSliceMap = true
-	}
+	b.endpointsByAddrs = newEndpointsByAddrs
 	return filteredEndpoints
 }
 
@@ -382,7 +389,6 @@ func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.Sta
 
 			b.assignment = nil
 			b.assignmentErr = nil
-			b.shouldRegenerateSliceMap = true
 		}
 	}()
 
@@ -486,7 +492,6 @@ func (b *autoshardingBalancer) onAssignmentUpdate(gen int, assignment *sharding.
 		firstResult := b.assignment == nil && b.assignmentErr == nil
 		b.assignment = assignment
 		b.assignmentErr = nil
-		b.shouldRegenerateSliceMap = true
 		b.handleAutoshardingResultLocked(firstResult)
 	})
 }
@@ -508,7 +513,6 @@ func (b *autoshardingBalancer) onAssignmentError(gen int, err error) {
 		firstResult := b.assignment == nil && b.assignmentErr == nil
 		b.assignment = nil
 		b.assignmentErr = err
-		b.shouldRegenerateSliceMap = true
 		b.handleAutoshardingResultLocked(firstResult)
 	})
 }
@@ -529,13 +533,14 @@ func (b *autoshardingBalancer) handleAutoshardingResultLocked(firstResult bool) 
 		if b.seenExitIdle {
 			b.seenExitIdle = false
 			if b.connectToRandomIdleEndpointLocked() {
+				b.regenerateSliceMapLocked()
 				return
 			}
 		} else {
 			b.startInitialConnectTimerLocked()
 		}
 	}
-	b.updateStateAndPickerLocked()
+	b.updateStateAndPickerLocked(true)
 }
 
 // startInitialConnectTimerLocked starts the initial connect timer, unless it is
@@ -633,6 +638,15 @@ func (b *autoshardingBalancer) connectToRandomIdleEndpointLocked() bool {
 	return true
 }
 
+// regenerateSliceMapLocked rebuilds the sliceMap from the current endpointMap
+// and assignment.
+func (b *autoshardingBalancer) regenerateSliceMapLocked() {
+	if b.logger.V(2) {
+		b.logger.Infof("Regenerating slice map")
+	}
+	b.sliceMap = buildSliceMap(b.endpointMap, b.assignment)
+}
+
 // updateStateLocked records the given state as the most recently reported
 // state and reports it along with the given picker to the parent.
 func (b *autoshardingBalancer) updateStateLocked(state connectivity.State, picker balancer.Picker) {
@@ -643,8 +657,17 @@ func (b *autoshardingBalancer) updateStateLocked(state connectivity.State, picke
 // updateStateAndPickerLocked updates the picker based on the current state of
 // the balancer. It computes the aggregated connectivity state based on the
 // child states of the endpoints and updates the ClientConn with the new state
-// and picker. This method must be called with mu locked.
-func (b *autoshardingBalancer) updateStateAndPickerLocked() {
+// and picker.
+//
+// If regenerateSliceMap is true, the sliceMap is rebuilt from the current
+// endpointMap and assignment before anything else. This is done ahead of the
+// early returns below so that the sliceMap is never left out of sync with the
+// endpointMap, regardless of whether a new picker is produced by this call.
+func (b *autoshardingBalancer) updateStateAndPickerLocked(regenerateSliceMap bool) {
+	if regenerateSliceMap {
+		b.regenerateSliceMapLocked()
+	}
+
 	if b.inhibitChildUpdates {
 		return
 	}
@@ -679,14 +702,6 @@ func (b *autoshardingBalancer) updateStateAndPickerLocked() {
 
 	// Compute the aggregated connectivity state.
 	aggState := b.computeAggregatedConnectivityStateLocked()
-
-	if b.shouldRegenerateSliceMap {
-		if b.logger.V(2) {
-			b.logger.Infof("Regenerating slice map")
-		}
-		b.sliceMap = buildSliceMap(b.endpointMap, b.assignment)
-		b.shouldRegenerateSliceMap = false
-	}
 
 	// While the initial connect timer is running, report CONNECTING instead of
 	// IDLE, and do not proactively trigger connection attempts. Once an
@@ -823,6 +838,7 @@ func (b *autoshardingBalancer) Close() {
 	b.serializerCancel()
 	b.lastResolverErr = nil
 	b.endpointMap = nil
+	b.endpointsByAddrs = resolver.NewEndpointMap[*endpointState]()
 	b.pendingConnectEndpoint = nil
 	b.sliceMap = nil
 	b.assignment = nil
@@ -866,19 +882,28 @@ func (b *autoshardingBalancer) UpdateState(state balancer.State) {
 
 	childStates := endpointsharding.ChildStatesFromPicker(state.Picker)
 	for _, cs := range childStates {
-		hostname := hostnameFromEndpoint(cs.Endpoint)
-		if es, ok := b.endpointMap[hostname]; ok {
-			es.connectivityState = cs.State.ConnectivityState
-			es.picker = cs.State.Picker
-			es.exitIdle = cs.ExitIdle
-			if es == b.pendingConnectEndpoint && es.connectivityState != connectivity.Idle {
-				b.pendingConnectEndpoint = nil
+		// Look up the endpointState using the endpoint's set of addresses,
+		// which is how endpointsharding identifies its children. Looking up by
+		// hostname is unsafe because a resolver update may have reassigned the
+		// hostname to a different endpoint, while this update could contain
+		// state for the child associated with the old endpoint.
+		es, ok := b.endpointsByAddrs.Get(cs.Endpoint)
+		if !ok {
+			// This can happen when a child update races with a resolver update
+			// that removed the endpoint.
+			if b.logger.V(2) {
+				b.logger.Infof("Ignoring child state for unknown endpoint %v", cs.Endpoint)
 			}
-		} else {
-			b.logger.Warningf("Received child state for unknown endpoint with hostname %q", hostname)
+			continue
+		}
+		es.connectivityState = cs.State.ConnectivityState
+		es.picker = cs.State.Picker
+		es.exitIdle = cs.ExitIdle
+		if es == b.pendingConnectEndpoint && es.connectivityState != connectivity.Idle {
+			b.pendingConnectEndpoint = nil
 		}
 	}
-	b.updateStateAndPickerLocked()
+	b.updateStateAndPickerLocked(false)
 }
 
 // lameChannel is a gRPC channel that always returns the configured error for
