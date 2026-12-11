@@ -878,3 +878,16 @@ func ContextErr(err error) error {
 	}
 	return status.Errorf(codes.Internal, "Unexpected error from context packet: %v", err)
 }
+
+// monotonicBase anchors monotonicNanos.
+var monotonicBase = time.Now()
+
+// monotonicNanos returns the nanoseconds elapsed since monotonicBase, measured
+// with the monotonic clock. Keepalive records read activity (lastRead) with it
+// rather than with time.Now().UnixNano(), which follows the wall clock: when the
+// wall clock is stepped backwards (e.g. by NTP), reads after the step would look
+// older than the last one checked, and keepalive would close a healthy
+// connection after Time+Timeout.
+func monotonicNanos() int64 {
+	return int64(time.Since(monotonicBase))
+}

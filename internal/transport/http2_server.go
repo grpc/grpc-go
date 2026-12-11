@@ -74,7 +74,7 @@ var serverConnectionCounter uint64
 
 // http2Server implements the ServerTransport interface with HTTP2.
 type http2Server struct {
-	lastRead        int64 // Keep this field 64-bit aligned. Accessed atomically.
+	lastRead        int64 // monotonicNanos() at the last read. Keep this field 64-bit aligned. Accessed atomically.
 	done            chan struct{}
 	conn            net.Conn
 	loopy           *loopyWriter
@@ -338,7 +338,7 @@ func NewServerTransport(conn net.Conn, config *ServerConfig) (_ ServerTransport,
 	if err != nil {
 		return nil, connectionErrorf(false, err, "transport: http2Server.HandleStreams failed to read initial settings frame: %v", err)
 	}
-	atomic.StoreInt64(&t.lastRead, time.Now().UnixNano())
+	atomic.StoreInt64(&t.lastRead, monotonicNanos())
 	sf, ok := frame.(*http2.SettingsFrame)
 	if !ok {
 		return nil, connectionErrorf(false, nil, "transport: http2Server.HandleStreams saw invalid preface type %T from client", frame)
@@ -658,7 +658,7 @@ func (t *http2Server) HandleStreams(ctx context.Context, handle func(*ServerStre
 	for {
 		t.controlBuf.throttle()
 		frame, err := t.framer.readFrame()
-		atomic.StoreInt64(&t.lastRead, time.Now().UnixNano())
+		atomic.StoreInt64(&t.lastRead, monotonicNanos())
 		if err != nil {
 			if se, ok := err.(http2.StreamError); ok {
 				if t.logger.V(logLevel) {
@@ -1220,7 +1220,7 @@ func (t *http2Server) keepalive() {
 	kpTimeoutLeft := time.Duration(0)
 	// Records the last value of t.lastRead before we go block on the timer.
 	// This is required to check for read activity since then.
-	prevNano := time.Now().UnixNano()
+	prevNano := monotonicNanos()
 	// Initialize the different timers to their default values.
 	idleTimer := time.NewTimer(t.kp.MaxConnectionIdle)
 	ageTimer := time.NewTimer(t.kp.MaxConnectionAge)
@@ -1273,7 +1273,7 @@ func (t *http2Server) keepalive() {
 				// here. Setup the timer to fire at kp.Time seconds from
 				// lastRead time and continue.
 				outstandingPing = false
-				kpTimer.Reset(time.Duration(lastRead) + t.kp.Time - time.Duration(time.Now().UnixNano()))
+				kpTimer.Reset(time.Duration(lastRead) + t.kp.Time - time.Duration(monotonicNanos()))
 				prevNano = lastRead
 				continue
 			}
