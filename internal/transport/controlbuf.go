@@ -280,15 +280,13 @@ type ping struct {
 	data [8]byte
 }
 
-// isTransportResponseFrame returns true for all pings, and not only for ping
-// acks sent in response to pings from the peer. This is because a BDP ping is
-// queued in response to a DATA frame (of any size) from the peer, whenever
-// there is no BDP ping outstanding. And since the BDP ping's payload is fixed,
-// the peer can make it look like the BDP ping was acked at any time, by
-// sending a ping ack with that payload. A peer alternating between empty DATA
-// frames and such ping acks would otherwise be able to queue an unbounded
-// number of BDP pings. Pings initiated locally (keepalive and BDP) are rare
-// enough to not cause throttling of well-behaved peers.
+// isTransportResponseFrame returns true for all pings, not only for ping acks.
+// Only ping acks can be queued in large numbers by the peer. A BDP ping is
+// queued for a DATA frame only when no BDP ping is outstanding. An ack for it
+// is ignored until the writer has picked up that ping. So at most one BDP ping
+// is queued at a time. Counting the pings initiated locally (keepalive and
+// BDP) as well keeps the rule simple. They are rare enough to not throttle
+// well-behaved peers.
 func (*ping) isTransportResponseFrame(side) bool { return true }
 
 type outFlowControlSizeRequest struct {
