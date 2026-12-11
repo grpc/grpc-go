@@ -179,6 +179,16 @@ var (
 	//
 	// TODO: Remove this env var in release v1.92.0.
 	EnableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK", true)
+
+	// EnableBDPPingBackoff makes the BDP estimator send pings less often
+	// while its estimate does not grow.
+	//
+	// This environment variable serves as an escape hatch to disable the
+	// feature if unforeseen issues arise, and it will be removed in a future
+	// release.
+	//
+	// TODO: Remove this env var once v1.87.0 is released.
+	EnableBDPPingBackoff = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_BDP_PING_BACKOFF", true)
 )
 
 func boolFromEnv(envVar string, def bool) bool {

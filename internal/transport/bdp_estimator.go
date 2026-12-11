@@ -21,6 +21,8 @@ package transport
 import (
 	"sync"
 	"time"
+
+	"google.golang.org/grpc/internal/envconfig"
 )
 
 const (
@@ -40,6 +42,9 @@ const (
 	// we should multiply our current sample with 4/3, however to round things out
 	// we use 2 as the multiplication factor.
 	gamma = 2
+	// maxPingBackoff caps the backoff so that the estimator keeps probing
+	// for growth at least once every maxPingBackoff*initialWindowSize/2 bytes.
+	maxPingBackoff = 10
 )
 
 // Adding arbitrary data to ping so that its ack can be identified.
@@ -52,7 +57,8 @@ type bdpEstimator struct {
 	sentAt time.Time
 	// bdp is the current bdp estimate.
 	bdp uint32
-	// sample is the number of bytes received in one measurement cycle.
+	// sample is the number of bytes received since the last bdp ping was
+	// sent. At the ack it is the number of bytes received in one round trip.
 	sample uint32
 	// bwMax is the maximum bandwidth noted so far (bytes/sec).
 	bwMax float64
@@ -64,6 +70,10 @@ type bdpEstimator struct {
 	sampleCount uint64
 	// round trip time (seconds)
 	rtt float64
+	// backoff is the number of samples in a row that did not grow the
+	// estimate, up to maxPingBackoff. The wait before the next ping is
+	// backoff*initialWindowSize/2 bytes.
+	backoff uint32
 }
 
 // timesnap registers the time bdp ping was sent out so that
@@ -83,21 +93,36 @@ func (b *bdpEstimator) timesnap(d [8]byte) {
 // It returns true only if a ping must be sent. This can be used
 // by the caller (handleData) to make decision about batching
 // a window update with it.
+//
+// After backoff samples in a row that did not grow the estimate, the next
+// ping waits until backoff*initialWindowSize/2 bytes have arrived since the
+// last one. Small messages then cost few pings. Bulk traffic covers the wait
+// within a few round trips so the window still grows.
+//
+// The unit is the initial window and not the estimate. For traffic that never
+// grows the window the two are the same. Once the window has grown a wait
+// based on it would start the next ping in the middle of a burst. That ping
+// measures a short sample and further growth stalls.
 func (b *bdpEstimator) add(n uint32) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.bdp == bdpLimit {
 		return false
 	}
-	if !b.isSent {
-		b.isSent = true
-		b.sample = n
-		b.sentAt = time.Time{}
-		b.sampleCount++
-		return true
-	}
 	b.sample += n
-	return false
+	if b.isSent {
+		// A BDP ping is already outstanding.
+		return false
+	}
+	if envconfig.EnableBDPPingBackoff && b.sample < b.backoff*(initialWindowSize/2) {
+		// Backing off: not enough bytes since the last ping.
+		return false
+	}
+	b.isSent = true
+	b.sample = n
+	b.sentAt = time.Time{}
+	b.sampleCount++
+	return true
 }
 
 // calculate is called when an ack for a bdp ping is received.
@@ -113,7 +138,8 @@ func (b *bdpEstimator) calculate(d [8]byte) {
 	// not been written yet (sentAt is zero). Conforming peers never send one.
 	// Before the first ping sampleCount is 0. The rtt update would divide by
 	// it and make rtt +Inf and then NaN causing the estimate to never grow
-	// again.
+	// again. Between pings sample keeps counting toward the backoff and a
+	// stray ack would read it as one round trip of data.
 	if !b.isSent || b.sentAt.IsZero() {
 		b.mu.Unlock()
 		return
@@ -142,10 +168,15 @@ func (b *bdpEstimator) calculate(d [8]byte) {
 		if b.bdp > bdpLimit {
 			b.bdp = bdpLimit
 		}
+		// Probe every round trip again while the window grows.
+		b.backoff = 0
 		bdp := b.bdp
 		b.mu.Unlock()
 		b.updateFlowControl(bdp)
 		return
+	}
+	if b.backoff < maxPingBackoff {
+		b.backoff++
 	}
 	b.mu.Unlock()
 }

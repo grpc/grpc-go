@@ -1520,6 +1520,89 @@ func (s) TestServerWithMisbehavedClient(t *testing.T) {
 	}
 }
 
+// TestBDPWindowGrowsAfterSmallMessages checks that both sides still grow their
+// flow control windows for large messages when their BDP ping backoff is at
+// its cap.
+func (s) TestBDPWindowGrowsAfterSmallMessages(t *testing.T) {
+	testutils.SetEnvConfig(t, &envconfig.EnableBDPPingBackoff, true)
+	server, client, cancel := setUp(t, 0, pingpong)
+	defer cancel()
+	defer server.stop()
+	defer client.Close(errors.New("closed manually by test"))
+	waitWhileTrue(t, func() (bool, error) {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if len(server.conns) == 0 {
+			return true, fmt.Errorf("timed out while waiting for server transport to be created")
+		}
+		return false, nil
+	})
+	var st *http2Server
+	server.mu.Lock()
+	for k := range server.conns {
+		st = k.(*http2Server)
+	}
+	server.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	stream, err := client.NewStream(ctx, &CallHdr{}, nil)
+	if err != nil {
+		t.Fatalf("NewStream() failed: %v", err)
+	}
+	pingPong := func(size int) {
+		t.Helper()
+		buf := make([]byte, size+5)
+		binary.BigEndian.PutUint32(buf[1:], uint32(size))
+		if err := stream.Write(nil, newBufferSlice(buf), &WriteOptions{}); err != nil {
+			t.Fatalf("Failed to write message of %d bytes: %v", size, err)
+		}
+		if _, err := stream.readTo(make([]byte, len(buf))); err != nil {
+			t.Fatalf("Failed to read echo of %d bytes: %v", size, err)
+		}
+	}
+
+	sides := []struct {
+		name string
+		b    *bdpEstimator
+	}{{"client", client.bdpEst}, {"server", st.bdpEst}}
+
+	// With 105-byte frames each side pings on messages 0, 312, 936, 1872,
+	// 3120, 4680, 6552, 8736, 11232 and 14040. Each ping is acked before the
+	// next message arrives. So the count is exact. After the tenth ack the
+	// backoff is at its cap, which delays the first growth the most.
+	const numMessages = 14100
+	for range numMessages {
+		pingPong(100)
+	}
+	const wantPings = maxPingBackoff
+	for _, side := range sides {
+		side.b.mu.Lock()
+		bdp, pings, backoff := side.b.bdp, side.b.sampleCount, side.b.backoff
+		side.b.mu.Unlock()
+		if bdp != initialWindowSize || pings != wantPings || backoff != maxPingBackoff {
+			t.Fatalf("After %d small messages the %s estimate = %d after %d BDP pings with backoff %d, want %d after %d with backoff %d", numMessages, side.name, bdp, pings, backoff, initialWindowSize, wantPings, maxPingBackoff)
+		}
+	}
+
+	for range 20 {
+		pingPong(1 << 20)
+	}
+	for _, side := range sides {
+		side.b.mu.Lock()
+		bdp := side.b.bdp
+		side.b.mu.Unlock()
+		if bdp <= initialWindowSize {
+			t.Errorf("After large messages the %s estimate = %d, want more than %d", side.name, bdp, initialWindowSize)
+		}
+	}
+
+	stream.Write(nil, nil, &WriteOptions{Last: true})
+	if _, err := stream.readTo(make([]byte, 5)); err != io.EOF {
+		t.Fatalf("Client expected an EOF from the server. Got: %v", err)
+	}
+}
+
 func (s) TestClientHonorsConnectContext(t *testing.T) {
 	// Create a server that will not send a preface.
 	lis, err := net.Listen("tcp", "localhost:0")
