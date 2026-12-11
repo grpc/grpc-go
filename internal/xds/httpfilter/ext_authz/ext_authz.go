@@ -143,8 +143,6 @@ func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions
 		}
 	}
 
-	// Parse the GrpcService last, so that no error path can drop the built
-	// credentials: the caller owns them from here on.
 	if msg.GetGrpcService() == nil {
 		return nil, fmt.Errorf("extauthz: empty grpc_service provided in config %v", cfg)
 	}
@@ -262,8 +260,7 @@ func (cf *clientFilter) removeExternalServiceEntry(entry *externalServiceEntry) 
 // server described by config, and returns an entry holding a refcounted client
 // for it with a refcount of one.
 func (cf *clientFilter) newExternalServiceEntry(config *grpcservice.Config) (*externalServiceEntry, error) {
-	// Create the external authorization channel. The release function closes
-	// the channel.
+	// The release function closes the channel and releases its credentials.
 	cc, release, err := iextauthz.CreateExtAuthzChannel(config)
 	if err != nil {
 		return nil, fmt.Errorf("extauthz: failed to create channel to the external authorization server %q: %v", config.TargetURI, err)
@@ -271,8 +268,7 @@ func (cf *clientFilter) newExternalServiceEntry(config *grpcservice.Config) (*ex
 
 	client := v3authgrpc.NewAuthorizationClient(cc)
 	// Create a new refcounted client. The onZero cleanup function removes the
-	// entry from the list, closes the underlying channel, and releases the
-	// credentials of the config generation the channel was created from.
+	// entry from the list, closes the underlying channel, and releases its credentials.
 	entry := &externalServiceEntry{config: config}
 	entry.client = grpcsync.NewRefCounted(client, func() {
 		cf.removeExternalServiceEntry(entry)

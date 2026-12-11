@@ -24,12 +24,17 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	estats "google.golang.org/grpc/experimental/stats"
 	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpctest"
 	"google.golang.org/grpc/internal/resolver"
@@ -66,7 +71,7 @@ func Test(t *testing.T) {
 // credentials configured for allowlisted targets by testParseOptions; want
 // configs compare against it by identity. It carries a real insecure bundle
 // so that configs built from it can be dialed.
-var allowlistInsecureCreds = xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "insecure"}, nil)
+var allowlistInsecureCreds = xdscreds.NewBorrowedChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "insecure"})
 
 // testPerRPCCreds is a no-op PerRPCCredentials for fixtures whose configs are
 // dialed for real.
@@ -640,9 +645,9 @@ func (s) TestBuildClientInterceptor_ChannelSharingAndIsolation(t *testing.T) {
 	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
-	creds1 := xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds1"}, nil)
-	creds2 := xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds2"}, nil)
-	callCreds1 := xdscreds.NewCallCreds(testPerRPCCreds{}, xdscreds.Identity{Type: "callCreds1"}, nil)
+	creds1 := xdscreds.NewBorrowedChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds1"})
+	creds2 := xdscreds.NewBorrowedChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds2"})
+	callCreds1 := xdscreds.NewBorrowedCallCreds(testPerRPCCreds{}, xdscreds.Identity{Type: "callCreds1"})
 
 	cfg1 := config{
 		grpcService: &grpcservice.Config{
@@ -736,8 +741,8 @@ func (s) TestBuildClientInterceptor_ChannelCleanup(t *testing.T) {
 	cfg := config{
 		grpcService: &grpcservice.Config{
 			TargetURI:          "localhost:1234",
-			ChannelCredentials: xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds1"}, nil),
-			CallCredentials:    []*xdscreds.CallCreds{xdscreds.NewCallCreds(testPerRPCCreds{}, xdscreds.Identity{Type: "callCreds1"}, nil)},
+			ChannelCredentials: xdscreds.NewBorrowedChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds1"}),
+			CallCredentials:    []*xdscreds.CallCreds{xdscreds.NewBorrowedCallCreds(testPerRPCCreds{}, xdscreds.Identity{Type: "callCreds1"})},
 		},
 	}
 
@@ -821,5 +826,158 @@ func (s) TestClientInterceptor_AuthzClientClosed(t *testing.T) {
 	const wantErr = "extauthz: authz client is closed"
 	if _, err := intptr.NewStream(ctx, resolver.RPCInfo{}, newStream); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("NewStream() returned unexpected results, got %v, want error containing %q", err, wantErr)
+	}
+}
+
+type channelLifecycleCreds struct {
+	builds      atomic.Int32
+	releases    atomic.Int32
+	beforeBuild func()
+}
+
+func (*channelLifecycleCreds) Identity() xdscreds.Identity {
+	return xdscreds.Identity{Type: "lifecycle-test"}
+}
+
+func (c *channelLifecycleCreds) Build() (credentials.Bundle, func(), error) {
+	c.builds.Add(1)
+	if c.beforeBuild != nil {
+		c.beforeBuild()
+	}
+	return insecure.NewBundle(), func() { c.releases.Add(1) }, nil
+}
+
+func (s) TestChannelReuseDoesNotBuildCredentials(t *testing.T) {
+	first, second := &channelLifecycleCreds{}, &channelLifecycleCreds{}
+	filter := &clientFilter{}
+	a, err := filter.BuildClientInterceptor(config{grpcService: &grpcservice.Config{TargetURI: "dns:///authz.test:443", ChannelCredentials: xdscreds.NewChannelCreds(first.Identity(), first.Build)}}, nil)
+	if err != nil {
+		t.Fatalf("BuildClientInterceptor() failed: %v", err)
+	}
+	closeA := sync.OnceFunc(a.Close)
+	t.Cleanup(closeA)
+	b, err := filter.BuildClientInterceptor(config{grpcService: &grpcservice.Config{TargetURI: "dns:///authz.test:443", ChannelCredentials: xdscreds.NewChannelCreds(second.Identity(), second.Build), Timeout: time.Second}}, nil)
+	if err != nil {
+		t.Fatalf("BuildClientInterceptor() failed: %v", err)
+	}
+	closeB := sync.OnceFunc(b.Close)
+	t.Cleanup(closeB)
+	if a.(*clientInterceptor).authzClient != b.(*clientInterceptor).authzClient {
+		t.Fatal("Equivalent configurations did not share a channel")
+	}
+	if first.builds.Load() != 1 || second.builds.Load() != 0 {
+		t.Fatal("Channel reuse built credentials for the unused config")
+	}
+	closeA()
+	if first.releases.Load() != 0 {
+		t.Fatal("Credentials released before the last channel user closed")
+	}
+	closeB()
+	if first.releases.Load() != 1 || second.releases.Load() != 0 {
+		t.Fatal("Shared channel credentials were not released exactly once")
+	}
+}
+
+func (s) TestConcurrentChannelCreationReleasesLosingCredentials(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := make(chan struct{}, 2)
+	unblock := make(chan struct{})
+	unblockOnce := sync.OnceFunc(func() { close(unblock) })
+	defer unblockOnce()
+	creds := &channelLifecycleCreds{beforeBuild: func() {
+		started <- struct{}{}
+		select {
+		case <-unblock:
+		case <-ctx.Done():
+		}
+	}}
+	filter := &clientFilter{}
+	cfg := config{grpcService: &grpcservice.Config{TargetURI: "dns:///authz.test:443", ChannelCredentials: xdscreds.NewChannelCreds(creds.Identity(), creds.Build)}}
+	type result struct {
+		interceptor httpfilter.ClientInterceptor
+		err         error
+	}
+	results := make(chan result, 2)
+	for range 2 {
+		go func() {
+			interceptor, err := filter.BuildClientInterceptor(cfg, nil)
+			results <- result{interceptor, err}
+		}()
+	}
+	for range 2 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			t.Fatal("Both channel creations did not reach credential Build")
+		}
+	}
+	unblockOnce()
+	interceptors := make([]httpfilter.ClientInterceptor, 0, 2)
+	for range 2 {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("BuildClientInterceptor() failed: %v", res.err)
+			}
+			interceptors = append(interceptors, res.interceptor)
+		case <-ctx.Done():
+			t.Fatal("Channel creation did not complete")
+		}
+	}
+	closeAll := sync.OnceFunc(func() {
+		for _, interceptor := range interceptors {
+			interceptor.Close()
+		}
+	})
+	defer closeAll()
+	if creds.builds.Load() != 2 || creds.releases.Load() != 1 {
+		t.Fatalf("After the race: builds=%d releases=%d, want 2 and 1", creds.builds.Load(), creds.releases.Load())
+	}
+	if interceptors[0].(*clientInterceptor).authzClient != interceptors[1].(*clientInterceptor).authzClient {
+		t.Fatal("Concurrent requests retained separate channels")
+	}
+	closeAll()
+	if creds.releases.Load() != 2 {
+		t.Fatalf("Final cleanup released %d acquisitions, want 2", creds.releases.Load())
+	}
+}
+
+func (s) TestCredentialBuildFailureUsesFilterPolicy(t *testing.T) {
+	for _, allow := range []bool{false, true} {
+		t.Run(fmt.Sprintf("allow=%t", allow), func(t *testing.T) {
+			filter := &clientFilter{metricsRecorder: estats.UnimplementedMetricsRecorder{}}
+			server := &grpcservice.Config{
+				TargetURI: "dns:///external.test:443",
+				ChannelCredentials: xdscreds.NewChannelCreds(xdscreds.Identity{Type: "failing"}, func() (credentials.Bundle, func(), error) {
+					return nil, nil, fmt.Errorf("credential build failed")
+				}),
+			}
+			interceptor, err := filter.BuildClientInterceptor(config{grpcService: server, failureModeAllow: allow, statusOnError: codes.PermissionDenied, filterEnabled: xdsresource.FractionalPercent{PPM: 1000000}}, nil)
+			if err != nil {
+				t.Fatalf("BuildClientInterceptor() failed: %v", err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			called := false
+			_, err = interceptor.NewStream(ctx, resolver.RPCInfo{Method: "/test.Service/Method"}, func(context.Context, ...grpc.CallOption) (grpc.ClientStream, error) {
+				called = true
+				return nil, nil
+			})
+			interceptor.Close()
+			if called != allow {
+				t.Errorf("Dataplane stream called = %t, want %t", called, allow)
+			}
+			if allow {
+				if err != nil {
+					t.Errorf("NewStream() failed in failure_mode_allow: %v", err)
+				}
+			} else if status.Code(err) != codes.PermissionDenied || !strings.Contains(err.Error(), "credential build failed") {
+				t.Errorf("NewStream() error = %v, want the credential build failure", err)
+			}
+			if got := len(filter.externalServices); got != 0 {
+				t.Errorf("Filter retained %d channel entries after closing the interceptor, want zero", got)
+			}
+		})
 	}
 }
