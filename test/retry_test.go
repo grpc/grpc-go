@@ -20,6 +20,7 @@ package test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -1065,5 +1066,122 @@ func (s) TestAuthorityOverrideNotReusedAcrossAttempts(t *testing.T) {
 	}
 	if authorities[1] != wantAuthority {
 		t.Errorf("Retry attempt used authority %q, want %q", authorities[1], wantAuthority)
+	}
+}
+
+// TestRetryWriteOnEndedStream checks that the final server status survives a
+// failed write, including a write made while replaying a buffered request.
+func (s) TestRetryWriteOnEndedStream(t *testing.T) {
+	const config = `{
+		"methodConfig": [{
+			"name": [{"service": "grpc.testing.TestService", "method": "StreamingInputCall"}],
+			"retryPolicy": {
+				"maxAttempts": 2,
+				"initialBackoff": "0.01s",
+				"maxBackoff": "0.01s",
+				"backoffMultiplier": 1,
+				"retryableStatusCodes": ["UNAVAILABLE"]
+			}
+		}]
+	}`
+	tests := []struct {
+		name        string
+		codes       []codes.Code
+		readFirst   bool
+		wantWrapped bool
+		wantSendEOF bool
+	}{
+		{
+			name:      "replay fails with non-retryable status",
+			codes:     []codes.Code{codes.Unavailable, codes.PermissionDenied},
+			readFirst: true,
+		},
+		{
+			name:        "retry attempts exhausted",
+			codes:       []codes.Code{codes.Unavailable, codes.Unavailable},
+			wantWrapped: true,
+		},
+		{
+			name:        "send returns EOF for a non-retryable status",
+			codes:       []codes.Code{codes.PermissionDenied},
+			wantSendEOF: true,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			ss := &stubserver.StubServer{
+				StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+					attempt := int(attempts.Add(1))
+					if attempt > len(test.codes) {
+						return status.Errorf(codes.Internal, "unexpected attempt %d", attempt)
+					}
+					if test.readFirst && attempt == 1 {
+						for {
+							_, err := stream.Recv()
+							if err == io.EOF {
+								break
+							}
+							if err != nil {
+								return status.Errorf(codes.Internal, "server Recv() failed: %v", err)
+							}
+						}
+					}
+					return status.Errorf(test.codes[attempt-1], "server rejected attempt %d", attempt)
+				},
+			}
+			// Use fixed windows so the whole request cannot be sent if the
+			// server rejects the stream without reading any messages.
+			serverOpts := []grpc.ServerOption{
+				grpc.StaticStreamWindowSize(65535),
+				grpc.StaticConnWindowSize(65535),
+			}
+			if err := ss.Start(serverOpts, grpc.WithDefaultServiceConfig(config)); err != nil {
+				t.Fatalf("Failed to start endpoints: %v", err)
+			}
+			defer ss.Stop()
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			stream, err := ss.Client.StreamingInputCall(ctx)
+			if err != nil {
+				t.Fatalf("StreamingInputCall() failed: %v", err)
+			}
+			req := &testpb.StreamingInputCallRequest{
+				Payload: &testpb.Payload{Body: make([]byte, 64*1024)},
+			}
+			for range 3 {
+				if err = stream.Send(req); err != nil {
+					break
+				}
+			}
+			if test.readFirst && err != nil {
+				t.Fatalf("Send() on the first attempt failed: %v", err)
+			}
+			if !test.readFirst && err == nil {
+				t.Fatal("Send() succeeded for the whole request, want a write failure")
+			}
+			if test.wantSendEOF && err != io.EOF {
+				t.Fatalf("Send() = %v, want io.EOF", err)
+			}
+			if err == nil || err == io.EOF {
+				_, err = stream.CloseAndRecv()
+			}
+			wantAttempts := len(test.codes)
+			wantCode := test.codes[wantAttempts-1]
+			if got := status.Code(err); got != wantCode {
+				t.Errorf("RPC error = %v, want code %v", err, wantCode)
+			}
+			if test.wantWrapped {
+				err = errors.Unwrap(err)
+			}
+			wantStatus := status.New(wantCode, fmt.Sprintf("server rejected attempt %d", wantAttempts))
+			if got := status.Convert(err); !proto.Equal(got.Proto(), wantStatus.Proto()) {
+				t.Errorf("Final server status = %v, want %v", got, wantStatus)
+			}
+			if got := attempts.Load(); int(got) != wantAttempts {
+				t.Errorf("Server saw %d attempts, want %d", got, wantAttempts)
+			}
+		})
 	}
 }

@@ -909,11 +909,26 @@ func (a *csAttempt) shouldRetry(err error) (bool, error) {
 
 // Returns nil if a retry was performed and succeeded; error otherwise.
 func (cs *clientStream) retryLocked(attempt *csAttempt, lastErr error) error {
+	// withRetry handles successful EOF. An initial EOF here comes from a failed send.
+	sending := lastErr == io.EOF
 	for {
+		var writeStatus error
+		if lastErr == io.EOF && attempt.transportStream != nil {
+			// A replayed write can fail before the stream has published its status.
+			<-attempt.transportStream.Done()
+			writeStatus = attempt.transportStream.Status().Err()
+			if writeStatus != nil {
+				lastErr = writeStatus
+			}
+		}
 		attempt.finish(toRPCErr(lastErr))
 		isTransparent, err := attempt.shouldRetry(lastErr)
 		if err != nil {
 			cs.commitAttemptLocked()
+			if sending && err == writeStatus {
+				// Let RecvMsg report the status of the failed send.
+				return io.EOF
+			}
 			return err
 		}
 		cs.firstAttempt = false
