@@ -20,6 +20,7 @@ package grpcsync
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -243,5 +244,49 @@ func (s) TestCallbackSerializer_ScheduleAndWait_Closed(t *testing.T) {
 		t.Fatal("Callback executed on a closed serializer")
 	}); err != ErrSerializerClosed {
 		t.Fatalf("ScheduleAndWait() returned error: %v, want %v", err, ErrSerializerClosed)
+	}
+}
+
+// TestCallbackSerializer_CanceledContext checks admission before asynchronous
+// buffer closure, rather than waiting for Done before attempting to schedule.
+func (s) TestCallbackSerializer_CanceledContext(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	for _, order := range []string{"before_constructor", "before_schedule"} {
+		for _, method := range []string{"TrySchedule", "ScheduleOr", "ScheduleAndWait"} {
+			t.Run(order+"/"+method, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if order == "before_constructor" {
+					cancel()
+				}
+				cs := NewCallbackSerializer(ctx)
+				cancel()
+				ran := false
+				callback := func(context.Context) { ran = true }
+				switch method {
+				case "TrySchedule":
+					cs.TrySchedule(callback)
+				case "ScheduleOr":
+					rejected := false
+					cs.ScheduleOr(callback, func() { rejected = true })
+					if !rejected {
+						t.Error("ScheduleOr did not reject inline after context cancellation")
+					}
+				case "ScheduleAndWait":
+					if err := cs.ScheduleAndWait(callback); err != ErrSerializerClosed {
+						t.Errorf("ScheduleAndWait() = %v, want %v", err, ErrSerializerClosed)
+					}
+				}
+				select {
+				case <-cs.Done():
+				case <-time.After(defaultTestTimeout):
+					t.Fatal("Timeout waiting for serializer shutdown")
+				}
+				if ran {
+					t.Error("Callback executed after context was canceled before scheduling")
+				}
+			})
+		}
 	}
 }
