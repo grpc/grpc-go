@@ -103,6 +103,26 @@ type MetricsData struct {
 
 	LabelKeys []string
 	LabelVals []string
+
+	// RecordCount is the number of times this metric has been recorded, across
+	// all label values.
+	RecordCount int
+}
+
+// record sends md on ch, first dropping a value not yet received if there is
+// one, and stores md as the most recent data for its metric, with RecordCount
+// set to the number of times the metric has been recorded.
+func (r *TestMetricsRecorder) record(ch *testutils.Channel, md MetricsData) {
+	ch.ReceiveOrFail()
+	ch.Send(md) // RecordCount is zero on the channel.
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if prev, ok := r.data[md.Handle.Name]; ok {
+		md.RecordCount = prev.RecordCount
+	}
+	md.RecordCount++
+	r.data[md.Handle.Name] = &md
 }
 
 // WaitForInt64Count waits for an int64 count metric to be recorded and verifies
@@ -138,8 +158,7 @@ func (r *TestMetricsRecorder) WaitForInt64CountIncr(ctx context.Context, incrWan
 // RecordInt64Count sends the metrics data to the intCountCh channel and updates
 // the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordInt64Count(handle *estats.Int64CountHandle, incr int64, labels ...string) {
-	r.intCountCh.ReceiveOrFail()
-	r.intCountCh.Send(MetricsData{
+	r.record(r.intCountCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		IntIncr:   incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),

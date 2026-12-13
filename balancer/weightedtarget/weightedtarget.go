@@ -28,6 +28,8 @@ import (
 
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/balancer/weightedtarget/weightedaggregator"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/experimental/resolver/locality"
 	"google.golang.org/grpc/internal/balancergroup"
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/hierarchy"
@@ -58,7 +60,7 @@ func (bb) Build(cc balancer.ClientConn, bOpts balancer.BuildOptions) balancer.Ba
 	b.bg = balancergroup.New(balancergroup.Options{
 		CC:                      cc,
 		BuildOpts:               bOpts,
-		StateAggregator:         b.stateAggregator,
+		StateAggregator:         b,
 		Logger:                  b.logger,
 		SubBalancerCloseTimeout: time.Duration(0), // Disable caching of removed child policies
 	})
@@ -81,17 +83,6 @@ type weightedTargetBalancer struct {
 	stateAggregator *weightedaggregator.Aggregator
 
 	targets map[string]Target
-}
-
-type localityKeyType string
-
-const localityKey = localityKeyType("locality")
-
-// LocalityFromResolverState returns the locality from the resolver.State
-// provided, or an empty string if not present.
-func LocalityFromResolverState(state resolver.State) string {
-	locality, _ := state.Attributes.Value(localityKey).(string)
-	return locality
 }
 
 // UpdateClientConnState takes the new targets in balancer group,
@@ -151,12 +142,13 @@ func (b *weightedTargetBalancer) UpdateClientConnState(s balancer.ClientConnStat
 		// - Balancer config comes from the targets map.
 		//
 		// TODO: handle error? How to aggregate errors and return?
+		rs := resolver.State{
+			Endpoints:     endpointsSplit[name],
+			ServiceConfig: s.ResolverState.ServiceConfig,
+			Attributes:    s.ResolverState.Attributes,
+		}
 		_ = b.bg.UpdateClientConnState(name, balancer.ClientConnState{
-			ResolverState: resolver.State{
-				Endpoints:     endpointsSplit[name],
-				ServiceConfig: s.ResolverState.ServiceConfig,
-				Attributes:    s.ResolverState.Attributes.WithValue(localityKey, name),
-			},
+			ResolverState:  locality.Set(rs, name),
 			BalancerConfig: newT.ChildPolicy.Config,
 		})
 	}
@@ -193,4 +185,15 @@ func (b *weightedTargetBalancer) Close() {
 
 func (b *weightedTargetBalancer) ExitIdle() {
 	b.bg.ExitIdle()
+}
+
+// UpdateState implements balancergroup.BalancerStateAggregator. It forwards
+// child state updates to the weighted state aggregator and instructs any child
+// that reports IDLE to exit IDLE asynchronously (to avoid deadlocking on
+// balancergroup's outgoingMu or the child's mutex).
+func (b *weightedTargetBalancer) UpdateState(id string, state balancer.State) {
+	b.stateAggregator.UpdateState(id, state)
+	if state.ConnectivityState == connectivity.Idle {
+		go b.bg.ExitIdleOne(id)
+	}
 }

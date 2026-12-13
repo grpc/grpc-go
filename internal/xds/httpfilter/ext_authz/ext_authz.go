@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/internal/envconfig"
@@ -82,28 +83,24 @@ func (builder) TypeURLs() []string {
 	}
 }
 
-func parseFilterEnabled(fp *v3corepb.RuntimeFractionalPercent) (fraction, error) {
+func parseFilterEnabled(fp *v3corepb.RuntimeFractionalPercent) (xdsresource.FractionalPercent, error) {
 	if fp == nil {
-		return fraction{numerator: 100, denominator: 100}, nil
+		// An unset filter_enabled means the filter applies to all requests.
+		return xdsresource.FractionalPercent{Numerator: 100, Denominator: 100, PPM: 1000000}, nil
 	}
 	fracPercent := fp.GetDefaultValue()
 	if fracPercent == nil {
-		return fraction{}, fmt.Errorf("extauthz: missing default_value in filter_enabled")
+		return xdsresource.FractionalPercent{}, fmt.Errorf("extauthz: missing default_value in filter_enabled")
 	}
-
-	den := uint32(100)
-	switch fracPercent.GetDenominator() {
-	case v3typepb.FractionalPercent_TEN_THOUSAND:
-		den = 10000
-	case v3typepb.FractionalPercent_MILLION:
-		den = 1000000
+	f, err := xdsresource.NewFractionalPercent(fracPercent)
+	if err != nil {
+		return xdsresource.FractionalPercent{}, fmt.Errorf("extauthz: filter_enabled contains %v", err)
 	}
-
-	// If the numerator exceeds the denominator, cap the fractional value at 100%.
-	num := min(fracPercent.GetNumerator(), den)
-	return fraction{numerator: num, denominator: den}, nil
+	return f, nil
 }
 
+// ParseFilterConfig parses the provided filter configuration.
+func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions) (httpfilter.FilterConfig, error) {
 // ParseFilterConfig parses the provided filter configuration.
 func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions) (httpfilter.FilterConfig, error) {
 	m, ok := cfg.(*anypb.Any)
@@ -164,6 +161,16 @@ func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions
 		return nil, fmt.Errorf("extauthz: failed to parse grpc_service: %v", err)
 	}
 
+	// Parse the GrpcService last, so that no error path can drop the built
+	// credentials: the caller owns them from here on.
+	if msg.GetGrpcService() == nil {
+		return nil, fmt.Errorf("extauthz: empty grpc_service provided in config %v", cfg)
+	}
+	server, err := grpcservice.Parse(msg.GetGrpcService(), opts.BootstrapConfig, opts.ServerConfig)
+	if err != nil {
+		return nil, fmt.Errorf("extauthz: failed to parse grpc_service: %v", err)
+	}
+
 	return config{
 		grpcService:                server,
 		filterEnabled:              filterEnabled,
@@ -181,9 +188,9 @@ func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions
 // ParseFilterConfigOverride parses the provided override configuration.
 //
 // Note that ExtAuthzPerRoute is unmarshaled to verify its syntax during xDS
-// resource validation, no filter configuration object is returned. Per-route
-// disabling is supported via the generic FilterConfig wrapper mechanism rather
-// than the ExtAuthzPerRoute.disabled field directly.
+// resource validation, but all of its fields are ignored per gRFC A92.
+// Per-route disabling is supported via the generic FilterConfig wrapper
+// mechanism rather than the ExtAuthzPerRoute.disabled field directly.
 func (builder) ParseFilterConfigOverride(overrideCfg proto.Message, _ httpfilter.ParseOptions) (httpfilter.FilterConfig, error) {
 	m, ok := overrideCfg.(*anypb.Any)
 	if !ok {
@@ -193,7 +200,7 @@ func (builder) ParseFilterConfigOverride(overrideCfg proto.Message, _ httpfilter
 	if err := m.UnmarshalTo(msg); err != nil {
 		return nil, fmt.Errorf("extauthz: failed to unmarshal override config %v: %v", overrideCfg, err)
 	}
-	return nil, nil
+	return overrideConfig{}, nil
 }
 
 func (builder) IsTerminal() bool {

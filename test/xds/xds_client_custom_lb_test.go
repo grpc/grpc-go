@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/internal/testutils/roundrobin"
 	"google.golang.org/grpc/internal/testutils/xds/e2e"
 	"google.golang.org/grpc/internal/testutils/xds/e2e/setup"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/resolver"
 
 	v3xdsxdstypepb "github.com/cncf/xds/go/xds/type/v3"
@@ -46,6 +47,7 @@ import (
 	v3roundrobinpb "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/round_robin/v3"
 	v3wrrlocalitypb "github.com/envoyproxy/go-control-plane/envoy/extensions/load_balancing_policies/wrr_locality/v3"
 	testgrpc "google.golang.org/grpc/interop/grpc_testing"
+	testpb "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -265,5 +267,160 @@ func (s) TestWrrLocality(t *testing.T) {
 				t.Fatalf("Error in expected round robin: %v", err)
 			}
 		})
+	}
+}
+
+// TestWrrLocality_PickFirstReconnectAfterIdle tests that when a pick_first
+// child policy under wrr_locality (weighted_target) transitions to IDLE after
+// its READY backend disconnects, subsequent RPCs trigger reconnection to the
+// remaining healthy backend instead of timing out.
+func (s) TestWrrLocality_PickFirstReconnectAfterIdle(t *testing.T) {
+	backend1 := stubserver.StartTestService(t, nil)
+	port1 := testutils.ParsePort(t, backend1.Address)
+	defer backend1.Stop()
+	backend2 := stubserver.StartTestService(t, nil)
+	port2 := testutils.ParsePort(t, backend2.Address)
+	defer backend2.Stop()
+
+	const serviceName = "my-service-client-side-xds"
+	managementServer, nodeID, _, xdsResolver := setup.ManagementServerAndResolver(t)
+
+	routeConfigName := "route-" + serviceName
+	clusterName := "cluster-" + serviceName
+	endpointsName := "endpoints-" + serviceName
+	wrrLocalityCfg := wrrLocality(t, &v3xdsxdstypepb.TypedStruct{
+		TypeUrl: "type.googleapis.com/pick_first",
+		Value:   &structpb.Struct{},
+	})
+	resources := e2e.UpdateOptions{
+		NodeID:    nodeID,
+		Listeners: []*v3listenerpb.Listener{e2e.DefaultClientListener(serviceName, routeConfigName)},
+		Routes:    []*v3routepb.RouteConfiguration{e2e.DefaultRouteConfig(routeConfigName, serviceName, clusterName)},
+		Clusters:  []*v3clusterpb.Cluster{clusterWithLBConfiguration(t, clusterName, endpointsName, e2e.SecurityLevelNone, wrrLocalityCfg)},
+		Endpoints: []*v3endpointpb.ClusterLoadAssignment{e2e.EndpointResourceWithOptions(e2e.EndpointOptions{
+			ClusterName: endpointsName,
+			Host:        "localhost",
+			Localities: []e2e.LocalityOptions{
+				{
+					Backends: []e2e.BackendOptions{{Ports: []uint32{port1}}, {Ports: []uint32{port2}}},
+					Weight:   1,
+				},
+			},
+		})},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	if err := managementServer.Update(ctx, resources); err != nil {
+		t.Fatal(err)
+	}
+
+	cc, err := grpc.NewClient(fmt.Sprintf("xds:///%s", serviceName), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithResolvers(xdsResolver))
+	if err != nil {
+		t.Fatalf("Failed to dial local test server: %v", err)
+	}
+	defer cc.Close()
+
+	client := testgrpc.NewTestServiceClient(cc)
+
+	// Verify initial RPC succeeds on backend1.
+	var p peer.Peer
+	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Peer(&p)); err != nil {
+		t.Fatalf("Initial EmptyCall() failed: %v", err)
+	}
+	if got, want := p.Addr.String(), backend1.Address; got != want {
+		t.Fatalf("Initial EmptyCall() routed to %q, want %q", got, want)
+	}
+
+	// Stop backend1 so pick_first transitions READY -> IDLE and triggers
+	// reconnection to backend2 via weighted_target calling ExitIdle.
+	backend1.Stop()
+	var lastErr error
+	for ; ctx.Err() == nil; <-time.After(10 * time.Millisecond) {
+		if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Peer(&p)); err != nil {
+			lastErr = err
+			continue
+		}
+		if p.Addr.String() == backend2.Address {
+			return
+		}
+	}
+	t.Fatalf("Timed out waiting for EmptyCall() to route to backend2 (%q); last err: %v", backend2.Address, lastErr)
+}
+
+// TestWrrLocality_PickFirstReconnectAfterIdle_TwoLocalities tests that with two
+// equal-weight localities under wrr_locality (weighted_target) -> pick_first,
+// stopping the READY backend in Locality 1 causes Locality 1 to reconnect to
+// its backup backend rather than starving in IDLE while Locality 2 keeps
+// weighted_target READY.
+func (s) TestWrrLocality_PickFirstReconnectAfterIdle_TwoLocalities(t *testing.T) {
+	backend1a := stubserver.StartTestService(t, nil)
+	port1a := testutils.ParsePort(t, backend1a.Address)
+	defer backend1a.Stop()
+	backend1b := stubserver.StartTestService(t, nil)
+	port1b := testutils.ParsePort(t, backend1b.Address)
+	defer backend1b.Stop()
+	backend2 := stubserver.StartTestService(t, nil)
+	port2 := testutils.ParsePort(t, backend2.Address)
+	defer backend2.Stop()
+
+	const serviceName = "my-service-client-side-xds"
+	managementServer, nodeID, _, xdsResolver := setup.ManagementServerAndResolver(t)
+
+	routeConfigName := "route-" + serviceName
+	clusterName := "cluster-" + serviceName
+	endpointsName := "endpoints-" + serviceName
+	wrrLocalityCfg := wrrLocality(t, &v3xdsxdstypepb.TypedStruct{
+		TypeUrl: "type.googleapis.com/pick_first",
+		Value:   &structpb.Struct{},
+	})
+	resources := e2e.UpdateOptions{
+		NodeID:    nodeID,
+		Listeners: []*v3listenerpb.Listener{e2e.DefaultClientListener(serviceName, routeConfigName)},
+		Routes:    []*v3routepb.RouteConfiguration{e2e.DefaultRouteConfig(routeConfigName, serviceName, clusterName)},
+		Clusters:  []*v3clusterpb.Cluster{clusterWithLBConfiguration(t, clusterName, endpointsName, e2e.SecurityLevelNone, wrrLocalityCfg)},
+		Endpoints: []*v3endpointpb.ClusterLoadAssignment{e2e.EndpointResourceWithOptions(e2e.EndpointOptions{
+			ClusterName: endpointsName,
+			Host:        "localhost",
+			Localities: []e2e.LocalityOptions{
+				{
+					Backends: []e2e.BackendOptions{{Ports: []uint32{port1a}}, {Ports: []uint32{port1b}}},
+					Weight:   1,
+				},
+				{
+					Backends: []e2e.BackendOptions{{Ports: []uint32{port2}}},
+					Weight:   1,
+				},
+			},
+		})},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	if err := managementServer.Update(ctx, resources); err != nil {
+		t.Fatal(err)
+	}
+
+	cc, err := grpc.NewClient(fmt.Sprintf("xds:///%s", serviceName), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithResolvers(xdsResolver))
+	if err != nil {
+		t.Fatalf("Failed to dial local test server: %v", err)
+	}
+	defer cc.Close()
+
+	client := testgrpc.NewTestServiceClient(cc)
+
+	// Verify initial RPCs split equally across backend1a and backend2.
+	wantInitial := []resolver.Address{{Addr: backend1a.Address}, {Addr: backend2.Address}}
+	if err := roundrobin.CheckWeightedRoundRobinRPCs(ctx, t, client, wantInitial); err != nil {
+		t.Fatalf("Initial RPCs did not split across backend1a and backend2: %v", err)
+	}
+
+	// Stop backend1a so Locality 1 transitions READY -> IDLE while Locality 2
+	// remains READY. Locality 1 must exit IDLE and connect to backend1b so RPCs
+	// split equally across backend1b and backend2.
+	backend1a.Stop()
+	wantRecovered := []resolver.Address{{Addr: backend1b.Address}, {Addr: backend2.Address}}
+	if err := roundrobin.CheckWeightedRoundRobinRPCs(ctx, t, client, wantRecovered); err != nil {
+		t.Fatalf("RPCs after backend1a stopped did not recover across backend1b and backend2: %v", err)
 	}
 }

@@ -24,9 +24,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/internal/grpctest"
+	"google.golang.org/grpc/internal/xds/grpcservice"
 	"google.golang.org/grpc/internal/xds/grpcservice"
 	"google.golang.org/grpc/internal/xds/matcher"
 	"google.golang.org/grpc/metadata"
@@ -38,6 +40,7 @@ import (
 	v3mutationpb "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3matcherpb "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
+	xdscreds "google.golang.org/grpc/internal/xds/credentials"
 )
 
 type s struct {
@@ -153,6 +156,18 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 				{Header: &v3corepb.HeaderValue{Key: "a", Value: "1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
 			},
 			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{},
+			wantErr: true,
+		},
+		{
+			name: "DisallowExprMatch_DisallowIsErrorIsTrue_NoPartialMutation",
+			hmr:  &HeaderMutationRules{DisallowExpr: regexp.MustCompile("^a1$"), DisallowIsError: true},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{"initial": []string{"val"}},
+			wantMD:  metadata.MD{"initial": []string{"val"}},
 			wantMD:  metadata.MD{},
 			wantErr: true,
 		},
@@ -396,6 +411,10 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 				if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
 					t.Fatalf("ApplyAdditions() returned diff in metadata (-want +got):\n%s", diff)
 				}
+			if tt.wantMD != nil {
+				if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
+					t.Fatalf("ApplyAdditions() returned diff in metadata (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -436,6 +455,15 @@ func (s) TestHeaderMutationRules_ApplyRemovals(t *testing.T) {
 			hmr:             &HeaderMutationRules{DisallowExpr: regexp.MustCompile("^a$"), DisallowIsError: true},
 			headersToRemove: []string{"a"},
 			inputMD:         metadata.MD{"a": []string{"1"}},
+			wantMD:          metadata.MD{"a": []string{"1"}},
+			wantErr:         true,
+		},
+		{
+			name:            "DisallowExprMatch_DisallowIsErrorIsTrue_NoPartialMutation",
+			hmr:             &HeaderMutationRules{DisallowExpr: regexp.MustCompile("^a1$"), DisallowIsError: true},
+			headersToRemove: []string{"k1", "a1"},
+			inputMD:         metadata.MD{"k1": []string{"v1"}, "a1": []string{"v1"}},
+			wantMD:          metadata.MD{"k1": []string{"v1"}, "a1": []string{"v1"}},
 			wantMD:          metadata.MD{"a": []string{"1"}},
 			wantErr:         true,
 		},
@@ -545,6 +573,10 @@ func (s) TestHeaderMutationRules_ApplyRemovals(t *testing.T) {
 			if err := tt.hmr.ApplyRemovals(tt.headersToRemove, tt.inputMD); (err != nil) != tt.wantErr {
 				t.Fatalf("ApplyRemovals() error = %v, wantErr %v", err, tt.wantErr)
 			}
+			if tt.wantMD != nil {
+				if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
+					t.Fatalf("ApplyRemovals() returned diff in metadata (-want +got):\n%s", diff)
+				}
 			if tt.wantMD != nil {
 				if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
 					t.Fatalf("ApplyRemovals() returned diff in metadata (-want +got):\n%s", diff)

@@ -47,10 +47,9 @@ const (
 var bdpPing = &ping{data: [8]byte{2, 4, 16, 16, 9, 14, 7, 7}}
 
 type bdpEstimator struct {
+	mu sync.Mutex
 	// sentAt is the time when the ping was sent.
 	sentAt time.Time
-
-	mu sync.Mutex
 	// bdp is the current bdp estimate.
 	bdp uint32
 	// sample is the number of bytes received in one measurement cycle.
@@ -75,7 +74,9 @@ func (b *bdpEstimator) timesnap(d [8]byte) {
 	if bdpPing.data != d {
 		return
 	}
+	b.mu.Lock()
 	b.sentAt = time.Now()
+	b.mu.Unlock()
 }
 
 // add adds bytes to the current sample for calculating bdp.
@@ -108,6 +109,15 @@ func (b *bdpEstimator) calculate(d [8]byte) {
 		return
 	}
 	b.mu.Lock()
+	// Ignore an ack with no BDP ping outstanding or for a BDP ping that has
+	// not been written yet (sentAt is zero). Conforming peers never send one.
+	// Before the first ping sampleCount is 0. The rtt update would divide by
+	// it and make rtt +Inf and then NaN causing the estimate to never grow
+	// again.
+	if !b.isSent || b.sentAt.IsZero() {
+		b.mu.Unlock()
+		return
+	}
 	rttSample := time.Since(b.sentAt).Seconds()
 	if b.sampleCount < 10 {
 		// Bootstrap rtt with an average of first 10 rtt samples.
