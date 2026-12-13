@@ -346,6 +346,12 @@ func (d *dnsResolver) lookupHostAddrs(ctx context.Context, host string) ([]strin
 	}
 	ips, err := d.resolver.LookupIP(ctx, "ip4", host)
 	if err != nil {
+		// LookupIP returns an AddrError when hosts-file entries have no
+		// addresses matching the requested family. Treat this as an empty
+		// result, just like a DNS response without A records.
+		if _, ok := err.(*net.AddrError); ok {
+			return nil, nil
+		}
 		return nil, err
 	}
 	addrs := make([]string, 0, len(ips))

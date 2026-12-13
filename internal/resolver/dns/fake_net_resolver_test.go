@@ -71,7 +71,13 @@ func (tr *testNetResolver) UpdateHostLookupTable(table map[string][]string) {
 	tr.mu.Unlock()
 }
 
-func (tr *testNetResolver) LookupIP(_ context.Context, network, host string) ([]net.IP, error) {
+func (tr *testNetResolver) LookupIP(ctx context.Context, network, host string) ([]net.IP, error) {
+	if tr.lookupHostCh != nil {
+		if err := tr.lookupHostCh.SendContext(ctx, nil); err != nil {
+			return nil, err
+		}
+	}
+
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 
@@ -95,6 +101,7 @@ func (tr *testNetResolver) LookupIP(_ context.Context, network, host string) ([]
 				Server: "fake",
 			}
 		}
+		ip = ip.Unmap()
 		switch network {
 		case "ip4":
 			if !ip.Is4() {
@@ -106,6 +113,11 @@ func (tr *testNetResolver) LookupIP(_ context.Context, network, host string) ([]
 			}
 		}
 		ips = append(ips, net.IP(ip.AsSlice()))
+	}
+	if len(ips) == 0 {
+		// net.Resolver.LookupIP returns an AddrError when hosts-file entries
+		// contain no addresses matching the requested family.
+		return nil, &net.AddrError{Err: "no suitable address found", Addr: host}
 	}
 	return ips, nil
 }

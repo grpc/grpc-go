@@ -645,6 +645,121 @@ func (s) TestDNSResolver_IPv6UnavailableWithSRV(t *testing.T) {
 	})
 }
 
+// Tests that the fake resolver classifies IPv4-mapped addresses like the real
+// net.Resolver, so IPv4-only tests do not silently discard them.
+func (s) TestNetResolverLookupIP_IPv4Mapped(t *testing.T) {
+	const host = "mapped.fake"
+	for _, network := range []string{"ip4", "ip6"} {
+		t.Run(network, func(t *testing.T) {
+			tr := &testNetResolver{
+				hostLookupTable: map[string][]string{host: {"::ffff:192.0.2.1"}},
+			}
+			ips, err := tr.LookupIP(context.Background(), network, host)
+			if network == "ip4" {
+				if err != nil || len(ips) != 1 || ips[0].String() != "192.0.2.1" {
+					t.Fatalf("LookupIP(%q) = %v, %v; want IPv4 address 192.0.2.1", network, ips, err)
+				}
+				return
+			}
+			if _, ok := err.(*net.AddrError); !ok || len(ips) != 0 {
+				t.Fatalf("LookupIP(%q) = %v, %v; want no suitable address", network, ips, err)
+			}
+		})
+	}
+}
+
+// Tests that an IPv6-only SRV target does not discard other balancer addresses
+// when the resolver is restricted to IPv4.
+func (s) TestDNSResolver_IPv6UnavailableWithMixedSRV(t *testing.T) {
+	for _, ipv6First := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ipv6First=%v", ipv6First), func(t *testing.T) {
+			const host = "srv.mixed.fake"
+			ipv4 := &net.SRV{Target: "ipv4.fake", Port: 1234}
+			ipv6 := &net.SRV{Target: "ipv6.fake", Port: 1234}
+			srvs := []*net.SRV{ipv4, ipv6}
+			if ipv6First {
+				srvs = []*net.SRV{ipv6, ipv4}
+			}
+			overrideNetResolver(t, &testNetResolver{
+				hostLookupTable: map[string][]string{
+					host:        {"2.4.6.8"},
+					"ipv4.fake": {"1.2.3.4"},
+					"ipv6.fake": {"2001:db8::1"},
+				},
+				srvLookupTable: map[string][]*net.SRV{
+					"_grpclb._tcp." + host: srvs,
+				},
+			})
+			enableSRVLookups(t)
+			overrideIPv6LoopbackAvailable(t, false)
+			_, stateCh, _ := buildResolverWithTestClientConn(t, host)
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			verifyUpdateFromResolver(ctx, t, stateCh, resolverUpdate{
+				addrs:         []resolver.Address{{Addr: "2.4.6.8" + colonDefaultPort}},
+				endpoints:     []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "2.4.6.8" + colonDefaultPort}}}},
+				balancerAddrs: []resolver.Address{{Addr: "1.2.3.4:1234", ServerName: "ipv4.fake"}},
+			})
+		})
+	}
+}
+
+// Tests that IPv6-only hosts produce an empty update rather than a retryable
+// address-family error when IPv6 is unavailable.
+func (s) TestDNSResolver_IPv6UnavailableWithIPv6OnlyHost(t *testing.T) {
+	const host = "ipv6.fake"
+	overrideNetResolver(t, &testNetResolver{
+		hostLookupTable: map[string][]string{host: {"2001:db8::1"}},
+	})
+	overrideIPv6LoopbackAvailable(t, false)
+	_, stateCh, errorCh := buildResolverWithTestClientConn(t, host)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	select {
+	case err := <-errorCh:
+		t.Fatalf("Unexpected resolution error: %v", err)
+	case state := <-stateCh:
+		if len(state.Addresses) != 0 || len(state.Endpoints) != 0 {
+			t.Fatalf("Got addresses %v and endpoints %v, want empty update", state.Addresses, state.Endpoints)
+		}
+	case <-ctx.Done():
+		t.Fatal("Timeout when waiting for a state update from the resolver")
+	}
+}
+
+// Tests that IPv4-only resolution still reports temporary errors and timeouts.
+func (s) TestDNSResolver_IPv6UnavailableLookupErrors(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("timeout=%v", timeout), func(t *testing.T) {
+			const host = "error.fake"
+			tr := &testNetResolver{}
+			wantError := "hostLookup error"
+			if timeout {
+				overrideResolveTimeoutDuration(t, 7*time.Millisecond)
+				tr.hostLookupTable = map[string][]string{host: {"1.2.3.4"}}
+				tr.lookupHostCh = testutils.NewChannelWithSize(0)
+				wantError = "context deadline exceeded"
+			}
+			overrideNetResolver(t, tr)
+			overrideIPv6LoopbackAvailable(t, false)
+			_, _, errorCh := buildResolverWithTestClientConn(t, host)
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			select {
+			case err := <-errorCh:
+				if !strings.Contains(err.Error(), wantError) {
+					t.Fatalf("Resolution error = %v, want %q", err, wantError)
+				}
+			case <-ctx.Done():
+				t.Fatal("Timeout when waiting for an error from the resolver")
+			}
+		})
+	}
+}
+
 // Tests the case where the channel returns an error for the update pushed by
 // the DNS resolver. Verifies that the DNS resolver backs off before trying to
 // resolve. Once the channel returns a nil error, the test verifies that the DNS
