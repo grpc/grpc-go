@@ -183,7 +183,7 @@ func (s) TestADS_ACK_NACK_Simple(t *testing.T) {
 	gotResp = r.(*v3discoverypb.DiscoveryResponse)
 
 	wantNackErr := xdsresource.NewError(xdsresource.ErrorTypeNACKed, "unexpected http connection manager resource type")
-	if err := verifyListenerUpdate(ctx, lw.updateCh, listenerUpdateErrTuple{err: wantNackErr}); err != nil {
+	if err := verifyListenerUpdate(ctx, lw.ambientErrCh, listenerUpdateErrTuple{err: wantNackErr}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -330,7 +330,7 @@ func (s) TestADS_NACK_InvalidFirstResponse(t *testing.T) {
 
 	// Verify that the error is propagated to the watcher.
 	var wantNackErr = xdsresource.NewError(xdsresource.ErrorTypeNACKed, "unexpected http connection manager resource type")
-	if err := verifyListenerUpdate(ctx, lw.updateCh, listenerUpdateErrTuple{err: wantNackErr}); err != nil {
+	if err := verifyListenerUpdate(ctx, lw.resourceErrCh, listenerUpdateErrTuple{err: wantNackErr}); err != nil {
 		t.Fatal(err)
 	}
 

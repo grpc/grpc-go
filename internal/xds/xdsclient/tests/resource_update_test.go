@@ -338,7 +338,7 @@ func (s) TestHandleListenerResponseFromManagementServer(t *testing.T) {
 
 			// Wait for an update from the xDS client and compare with expected
 			// update.
-			val, err = lw.updateCh.Receive(ctx)
+			val, err = lw.receive(ctx)
 			if err != nil {
 				t.Fatalf("Timeout when waiting for watch callback to invoked after response from management server: %v", err)
 			}

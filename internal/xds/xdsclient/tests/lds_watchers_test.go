@@ -64,11 +64,21 @@ type listenerUpdateErrTuple struct {
 }
 
 type listenerWatcher struct {
-	updateCh *testutils.Channel
+	updateCh      *testutils.Channel
+	ambientErrCh  *testutils.Channel
+	resourceErrCh *testutils.Channel
 }
 
 func newListenerWatcher() *listenerWatcher {
-	return &listenerWatcher{updateCh: testutils.NewChannel()}
+	return newListenerWatcherWithSizes(1, 1, 1)
+}
+
+func newListenerWatcherWithSizes(updateSize, ambientErrSize, resourceErrSize int) *listenerWatcher {
+	return &listenerWatcher{
+		updateCh:      testutils.NewChannelWithSize(updateSize),
+		ambientErrCh:  testutils.NewChannelWithSize(ambientErrSize),
+		resourceErrCh: testutils.NewChannelWithSize(resourceErrSize),
+	}
 }
 
 func (lw *listenerWatcher) ResourceChanged(update *xdsresource.ListenerUpdate, onDone func()) {
@@ -77,42 +87,117 @@ func (lw *listenerWatcher) ResourceChanged(update *xdsresource.ListenerUpdate, o
 }
 
 func (lw *listenerWatcher) ResourceError(err error, onDone func()) {
-	// When used with a go-control-plane management server that continuously
-	// resends resources which are NACKed by the xDS client, using a `Replace()`
-	// here and in AmbientError() simplifies tests which will have
-	// access to the most recently received error.
-	lw.updateCh.Replace(listenerUpdateErrTuple{err: err})
+	sendListenerError(lw.resourceErrCh, err)
 	onDone()
 }
 
 func (lw *listenerWatcher) AmbientError(err error, onDone func()) {
-	lw.updateCh.Replace(listenerUpdateErrTuple{err: err})
+	sendListenerError(lw.ambientErrCh, err)
 	onDone()
 }
 
-type listenerWatcherMultiple struct {
-	updateCh *testutils.Channel
+func sendListenerError(ch *testutils.Channel, err error) {
+	u := listenerUpdateErrTuple{err: err}
+	if cap(ch.C) == 1 {
+		// Management servers can repeatedly send resources the client NACKs.
+		// Normal watchers only need the latest error.
+		ch.Replace(u)
+		return
+	}
+	// Tests with larger buffers opt in to retaining every error in order.
+	ch.Send(u)
 }
 
-// TODO: delete this once `newListenerWatcher` is modified to handle multiple
-// updates (https://github.com/grpc/grpc-go/issues/7864).
-func newListenerWatcherMultiple(size int) *listenerWatcherMultiple {
-	return &listenerWatcherMultiple{updateCh: testutils.NewChannelWithSize(size)}
+// receive returns any pending notification. Use the individual channels in
+// tests that need to distinguish notification kinds or already expect one.
+func (lw *listenerWatcher) receive(ctx context.Context) (any, error) {
+	select {
+	case u := <-lw.updateCh.C:
+		return u, nil
+	case u := <-lw.ambientErrCh.C:
+		return u, nil
+	case u := <-lw.resourceErrCh.C:
+		return u, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
-func (lw *listenerWatcherMultiple) ResourceChanged(update *xdsresource.ListenerUpdate, onDone func()) {
-	lw.updateCh.Send(listenerUpdateErrTuple{update: update})
-	onDone()
+func (s) TestListenerWatcherBuffersNotifications(t *testing.T) {
+	lw := newListenerWatcherWithSizes(2, 3, 4)
+	for _, tc := range []struct {
+		ch   *testutils.Channel
+		size int
+	}{
+		{lw.updateCh, 2},
+		{lw.ambientErrCh, 3},
+		{lw.resourceErrCh, 4},
+	} {
+		if got := cap(tc.ch.C); got != tc.size {
+			t.Fatalf("notification channel capacity = %d, want %d", got, tc.size)
+		}
+	}
+
+	update1 := &xdsresource.ListenerUpdate{}
+	update2 := &xdsresource.ListenerUpdate{}
+	nack := xdsresource.NewError(xdsresource.ErrorTypeUnknown, "NACK")
+	notFound := xdsresource.NewError(xdsresource.ErrorTypeResourceNotFound, "not found")
+	ambient := xdsresource.NewError(xdsresource.ErrorTypeUnknown, "ambient")
+
+	calls := 0
+	onDone := func() { calls++ }
+	lw.ResourceChanged(update1, onDone)
+	lw.AmbientError(ambient, onDone)
+	lw.ResourceError(notFound, onDone)
+	lw.ResourceChanged(update2, onDone)
+	lw.ResourceError(nack, onDone)
+	if calls != 5 {
+		t.Fatalf("onDone called %d times, want 5", calls)
+	}
+
+	for _, tc := range []struct {
+		ch   *testutils.Channel
+		want listenerUpdateErrTuple
+	}{
+		{lw.ambientErrCh, listenerUpdateErrTuple{err: ambient}},
+		{lw.resourceErrCh, listenerUpdateErrTuple{err: notFound}},
+		{lw.resourceErrCh, listenerUpdateErrTuple{err: nack}},
+		{lw.updateCh, listenerUpdateErrTuple{update: update1}},
+		{lw.updateCh, listenerUpdateErrTuple{update: update2}},
+	} {
+		if got, ok := tc.ch.ReceiveOrFail(); !ok || got != tc.want {
+			t.Fatalf("notification = %v, want %v", got, tc.want)
+		}
+	}
 }
 
-func (lw *listenerWatcherMultiple) ResourceError(err error, onDone func()) {
-	lw.updateCh.Send(listenerUpdateErrTuple{err: err})
-	onDone()
-}
+func (s) TestListenerWatcherReplacesPendingErrors(t *testing.T) {
+	lw := newListenerWatcher()
+	update := &xdsresource.ListenerUpdate{}
+	oldNack := xdsresource.NewError(xdsresource.ErrorTypeUnknown, "old NACK")
+	newNack := xdsresource.NewError(xdsresource.ErrorTypeUnknown, "new NACK")
+	oldNotFound := xdsresource.NewError(xdsresource.ErrorTypeResourceNotFound, "old not found")
+	newNotFound := xdsresource.NewError(xdsresource.ErrorTypeResourceNotFound, "new not found")
 
-func (lw *listenerWatcherMultiple) AmbientError(err error, onDone func()) {
-	lw.updateCh.Send(listenerUpdateErrTuple{err: err})
-	onDone()
+	onDone := func() {}
+	lw.ResourceChanged(update, onDone)
+	lw.AmbientError(oldNack, onDone)
+	lw.ResourceError(oldNotFound, onDone)
+	lw.AmbientError(newNack, onDone)
+	lw.ResourceError(newNotFound, onDone)
+
+	for _, tc := range []struct {
+		ch   *testutils.Channel
+		want listenerUpdateErrTuple
+	}{
+		{lw.ambientErrCh, listenerUpdateErrTuple{err: newNack}},
+		{lw.resourceErrCh, listenerUpdateErrTuple{err: newNotFound}},
+		{lw.updateCh, listenerUpdateErrTuple{update: update}},
+	} {
+		if got, ok := tc.ch.ReceiveOrFail(); !ok || got != tc.want {
+			t.Fatalf("notification = %v, want %v", got, tc.want)
+		}
+	}
 }
 
 // badListenerResource returns a listener resource for the given name which does
@@ -136,26 +221,23 @@ func badListenerResource(t *testing.T, name string) *v3listenerpb.Listener {
 }
 
 // verifyNoListenerUpdate verifies that no listener update is received on the
-// provided update channel, and returns an error if an update is received.
+// watcher, and returns an error if any notification is received.
 //
 // A very short deadline is used while waiting for the update, as this function
 // is intended to be used when an update is not expected.
-func verifyNoListenerUpdate(ctx context.Context, updateCh *testutils.Channel) error {
+func verifyNoListenerUpdate(ctx context.Context, lw *listenerWatcher) error {
 	sCtx, sCancel := context.WithTimeout(ctx, defaultTestShortTimeout)
 	defer sCancel()
-	if u, err := updateCh.Receive(sCtx); err != context.DeadlineExceeded {
+	if u, err := lw.receive(sCtx); err != context.DeadlineExceeded {
 		return fmt.Errorf("unexpected ListenerUpdate: %v", u)
 	}
 	return nil
 }
 
-// verifyListenerUpdate waits for an update to be received on the provided
-// update channel and verifies that it matches the expected update.
-//
-// Returns an error if no update is received before the context deadline expires
-// or the received update does not match the expected one.
-func verifyListenerUpdate(ctx context.Context, updateCh *testutils.Channel, wantUpdate listenerUpdateErrTuple) error {
-	u, err := updateCh.Receive(ctx)
+// verifyListenerUpdate waits for a notification on the provided channel and
+// verifies that it matches the expected update or error.
+func verifyListenerUpdate(ctx context.Context, ch *testutils.Channel, wantUpdate listenerUpdateErrTuple) error {
+	u, err := ch.Receive(ctx)
 	if err != nil {
 		return fmt.Errorf("timeout when waiting for a listener resource from the management server: %v", err)
 	}
@@ -176,12 +258,15 @@ func verifyListenerUpdate(ctx context.Context, updateCh *testutils.Channel, want
 	return nil
 }
 
-func verifyErrorType(ctx context.Context, updateCh *testutils.Channel, wantErrType xdsresource.ErrorType, wantNodeID string) error {
-	u, err := updateCh.Receive(ctx)
+func verifyErrorType(ctx context.Context, ch *testutils.Channel, wantErrType xdsresource.ErrorType, wantNodeID string) error {
+	u, err := ch.Receive(ctx)
 	if err != nil {
 		return fmt.Errorf("timeout when waiting for a listener error from the management server: %v", err)
 	}
 	gotErr := u.(listenerUpdateErrTuple).err
+	if gotErr == nil {
+		return fmt.Errorf("expected listener error with node ID %q, got an update", wantNodeID)
+	}
 	if got, want := xdsresource.ErrType(gotErr), wantErrType; got != want {
 		return fmt.Errorf("update received with error %v of type: %v, want %v", gotErr, got, want)
 	}
@@ -314,7 +399,7 @@ func (s) TestLDSWatch(t *testing.T) {
 			if err := mgmtServer.Update(ctx, resources); err != nil {
 				t.Fatalf("Failed to update management server with resources: %v, err: %v", resources, err)
 			}
-			if err := verifyNoListenerUpdate(ctx, lw.updateCh); err != nil {
+			if err := verifyNoListenerUpdate(ctx, lw); err != nil {
 				t.Fatal(err)
 			}
 
@@ -329,7 +414,7 @@ func (s) TestLDSWatch(t *testing.T) {
 			if err := mgmtServer.Update(ctx, resources); err != nil {
 				t.Fatalf("Failed to update management server with resources: %v, err: %v", resources, err)
 			}
-			if err := verifyNoListenerUpdate(ctx, lw.updateCh); err != nil {
+			if err := verifyNoListenerUpdate(ctx, lw); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -478,10 +563,10 @@ func (s) TestLDSWatch_TwoWatchesForSameResourceName(t *testing.T) {
 			if err := mgmtServer.Update(ctx, resources); err != nil {
 				t.Fatalf("Failed to update management server with resources: %v, err: %v", resources, err)
 			}
-			if err := verifyNoListenerUpdate(ctx, lw1.updateCh); err != nil {
+			if err := verifyNoListenerUpdate(ctx, lw1); err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyNoListenerUpdate(ctx, lw2.updateCh); err != nil {
+			if err := verifyNoListenerUpdate(ctx, lw2); err != nil {
 				t.Fatal(err)
 			}
 
@@ -498,7 +583,7 @@ func (s) TestLDSWatch_TwoWatchesForSameResourceName(t *testing.T) {
 			if err := verifyListenerUpdate(ctx, lw1.updateCh, test.wantUpdateV2); err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyNoListenerUpdate(ctx, lw2.updateCh); err != nil {
+			if err := verifyNoListenerUpdate(ctx, lw2); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -739,7 +824,7 @@ func (s) TestLDSWatch_ExpiryTimerFiresBeforeResponse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 	wantErr := xdsresource.NewError(xdsresource.ErrorTypeResourceNotFound, "")
-	if err := verifyListenerUpdate(ctx, lw.updateCh, listenerUpdateErrTuple{err: wantErr}); err != nil {
+	if err := verifyListenerUpdate(ctx, lw.resourceErrCh, listenerUpdateErrTuple{err: wantErr}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -804,7 +889,7 @@ func (s) TestLDSWatch_ValidResponseCancelsExpiryTimerBehavior(t *testing.T) {
 	// Wait for the watch expiry timer to fire, and verify that the callback is
 	// not invoked.
 	<-time.After(defaultTestWatchExpiryTimeout)
-	if err := verifyNoListenerUpdate(ctx, lw.updateCh); err != nil {
+	if err := verifyNoListenerUpdate(ctx, lw); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -915,12 +1000,12 @@ func (s) TestLDSWatch_ResourceRemoved(t *testing.T) {
 
 	// The first watcher should receive a resource removed error, while the
 	// second watcher should not see an update.
-	if err := verifyListenerUpdate(ctx, lw1.updateCh, listenerUpdateErrTuple{
+	if err := verifyListenerUpdate(ctx, lw1.resourceErrCh, listenerUpdateErrTuple{
 		err: xdsresource.NewError(xdsresource.ErrorTypeResourceNotFound, ""),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyNoListenerUpdate(ctx, lw2.updateCh); err != nil {
+	if err := verifyNoListenerUpdate(ctx, lw2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -934,7 +1019,7 @@ func (s) TestLDSWatch_ResourceRemoved(t *testing.T) {
 	if err := mgmtServer.Update(ctx, resources); err != nil {
 		t.Fatalf("Failed to update management server with resources: %v, err: %v", resources, err)
 	}
-	if err := verifyNoListenerUpdate(ctx, lw1.updateCh); err != nil {
+	if err := verifyNoListenerUpdate(ctx, lw1); err != nil {
 		t.Fatal(err)
 	}
 	wantUpdate = listenerUpdateErrTuple{
@@ -1023,7 +1108,7 @@ func (s) TestLDSWatch_NewWatcherForRemovedResource(t *testing.T) {
 
 	// The existing watcher should receive a resource removed error.
 	updateError := listenerUpdateErrTuple{err: xdsresource.NewError(xdsresource.ErrorTypeResourceNotFound, "")}
-	if err := verifyListenerUpdate(ctx, lw1.updateCh, updateError); err != nil {
+	if err := verifyListenerUpdate(ctx, lw1.resourceErrCh, updateError); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1032,7 +1117,7 @@ func (s) TestLDSWatch_NewWatcherForRemovedResource(t *testing.T) {
 	lw2 := newListenerWatcher()
 	ldsCancel2 := xdsresource.WatchListener(client, ldsName, lw2)
 	defer ldsCancel2()
-	if err := verifyListenerUpdate(ctx, lw2.updateCh, updateError); err != nil {
+	if err := verifyListenerUpdate(ctx, lw2.resourceErrCh, updateError); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1081,7 +1166,7 @@ func (s) TestLDSWatch_NACKError(t *testing.T) {
 	}
 
 	// Verify that the expected error is propagated to the existing watcher.
-	if err := verifyErrorType(ctx, lw.updateCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
+	if err := verifyErrorType(ctx, lw.resourceErrCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1089,7 +1174,7 @@ func (s) TestLDSWatch_NACKError(t *testing.T) {
 	lw2 := newListenerWatcher()
 	ldsCancel2 := xdsresource.WatchListener(client, ldsName, lw2)
 	defer ldsCancel2()
-	if err := verifyErrorType(ctx, lw2.updateCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
+	if err := verifyErrorType(ctx, lw2.resourceErrCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1163,20 +1248,21 @@ func (s) TestLDSWatch_ResourceCaching_NACKError(t *testing.T) {
 	}
 
 	// Verify that the expected error is propagated to the existing watcher.
-	if err := verifyErrorType(ctx, lw1.updateCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
+	if err := verifyErrorType(ctx, lw1.ambientErrCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
 		t.Fatal(err)
 	}
 
 	// Register another watch for the same resource. This should get the update
 	// and error from the cache.
-	lw2 := newListenerWatcherMultiple(2)
+	lw2 := newListenerWatcher()
 	ldsCancel2 := xdsresource.WatchListener(client, ldsName, lw2)
 	defer ldsCancel2()
-	if err := verifyListenerUpdate(ctx, lw2.updateCh, wantUpdate); err != nil {
+	// Read the error first to verify that a cached error is independently
+	// consumable and does not overwrite the cached successful update.
+	if err := verifyErrorType(ctx, lw2.ambientErrCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
 		t.Fatal(err)
 	}
-	// Verify that the expected error is propagated to the existing watcher.
-	if err := verifyErrorType(ctx, lw2.updateCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
+	if err := verifyListenerUpdate(ctx, lw2.updateCh, wantUpdate); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1254,7 +1340,7 @@ func (s) TestLDSWatch_PartialValid(t *testing.T) {
 	// Verify that the expected error is propagated to the watcher which
 	// requested for the bad resource.
 	// Verify that the expected error is propagated to the existing watcher.
-	if err := verifyErrorType(ctx, lw1.updateCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
+	if err := verifyErrorType(ctx, lw1.resourceErrCh, xdsresource.ErrorTypeUnknown, nodeID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1358,7 +1444,7 @@ func (s) TestLDSWatch_PartialResponse(t *testing.T) {
 	}
 
 	// Verify that the second watcher does not get an update with an error.
-	if err := verifyNoListenerUpdate(ctx, lw2.updateCh); err != nil {
+	if err := verifyNoListenerUpdate(ctx, lw2); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1391,7 +1477,7 @@ func (s) TestLDSWatch_PartialResponse(t *testing.T) {
 
 	// Verify that the first watcher gets no update, as the first resource did
 	// not change.
-	if err := verifyNoListenerUpdate(ctx, lw1.updateCh); err != nil {
+	if err := verifyNoListenerUpdate(ctx, lw1); err != nil {
 		t.Fatal(err)
 	}
 }
