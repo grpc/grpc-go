@@ -21,6 +21,7 @@ package dns_test
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 
 	"google.golang.org/grpc/internal/testutils"
@@ -86,8 +87,8 @@ func (tr *testNetResolver) LookupIP(_ context.Context, network, host string) ([]
 	}
 	ips := make([]net.IP, 0, len(addrs))
 	for _, a := range addrs {
-		ip := net.ParseIP(a)
-		if ip == nil {
+		ip, err := netip.ParseAddr(a)
+		if err != nil {
 			return nil, &net.DNSError{
 				Err:    "invalid IP address",
 				Name:   host,
@@ -96,15 +97,15 @@ func (tr *testNetResolver) LookupIP(_ context.Context, network, host string) ([]
 		}
 		switch network {
 		case "ip4":
-			if ip.To4() == nil {
+			if !ip.Is4() {
 				continue
 			}
 		case "ip6":
-			if ip.To4() != nil {
+			if !ip.Is6() {
 				continue
 			}
 		}
-		ips = append(ips, ip)
+		ips = append(ips, net.IP(ip.AsSlice()))
 	}
 	return ips, nil
 }
