@@ -98,8 +98,8 @@ type http2Client struct {
 	// that the server sent GoAway on this transport.
 	goAway chan struct{}
 	// gracefulClose is closed when GracefulClose starts draining. It wakes
-	// NewStream callers that are blocked waiting for stream quota, so they fail
-	// fast instead of waiting for a long-lived stream to end.
+	// NewStream callers so they fail fast instead of waiting for a long-lived
+	// stream to end.
 	gracefulClose chan struct{}
 	keepaliveDone chan struct{} // Closed when the keepalive goroutine exits.
 	framer        *framer

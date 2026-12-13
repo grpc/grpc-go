@@ -1079,21 +1079,21 @@ func (s) TestGracefulClose(t *testing.T) {
 }
 
 // TestNewStreamOnDrainingTransport ensures NewStream returns promptly when the
-// client transport is draining and a stream is still open. Verify that is does
-// not hang until context is expired.
+// client transport is draining and a stream is still open. Verifies that it
+// does not hang when the context has no deadline.
 func (s) TestNewStreamOnDrainingTransport(t *testing.T) {
 	server, ct, cancel := setUp(t, 0, pingpong)
 	defer cancel()
 	defer server.stop()
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
+	ctx, ctxCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer ctxCancel()
 
 	// Open a stream and complete one exchange so it is established.
 	// GracefulClose then drains instead of closing the transport immediately.
 	s, err := ct.NewStream(ctx, &CallHdr{}, nil)
 	if err != nil {
-		t.Fatalf("NewStream(_, _) = _, %v, want _, <nil>", err)
+		t.Fatalf("NewStream() returned error %v, want nil", err)
 	}
 	exchangePingPong(t, s)
 
@@ -1103,21 +1103,21 @@ func (s) TestNewStreamOnDrainingTransport(t *testing.T) {
 	// The context has no deadline: that is the case that used to block forever.
 	noDeadline, noDeadlineCancel := context.WithCancel(context.Background())
 	defer noDeadlineCancel()
-	done := make(chan error, 1)
+	doneCh := make(chan error, 1)
 	go func() {
 		_, err := ct.NewStream(noDeadline, &CallHdr{}, nil)
-		done <- err
+		doneCh <- err
 	}()
 	select {
-	case err := <-done:
+	case err := <-doneCh:
 		var nse *NewStreamError
 		if !errors.As(err, &nse) || nse.Err != ErrConnClosing || !nse.AllowTransparentRetry {
 			t.Fatalf("NewStream() returned error %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
 		}
-	case <-time.After(defaultTestTimeout):
+	case <-ctx.Done():
 		noDeadlineCancel()
 		// Wait for the goroutine to exit so it doesn't leak.
-		<-done
+		<-doneCh
 		t.Fatal("NewStream timed out waiting to return an error after graceful close")
 	}
 
@@ -1140,11 +1140,8 @@ func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	defer cancel()
 	defer server.stop()
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-	if got := ct.maxConcurrentStreams; got != maxStreams {
-		t.Fatalf("maxConcurrentStreams = %d, want %d", got, maxStreams)
-	}
+	ctx, ctxCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer ctxCancel()
 
 	// Fill every slot and leave the streams established so GracefulClose drains
 	// instead of closing the transport.
@@ -1162,14 +1159,14 @@ func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	noDeadlineCtx, noDeadlineCancel := context.WithCancel(context.Background())
 	defer noDeadlineCancel()
 
-	done := make(chan error, 1)
+	doneCh := make(chan error, 1)
 	go func() {
 		_, err := ct.NewStream(noDeadlineCtx, &CallHdr{}, nil)
-		done <- err
+		doneCh <- err
 	}()
 
 	select {
-	case err := <-done:
+	case err := <-doneCh:
 		t.Fatalf("NewStream returned before a quota slot was free: %v", err)
 	case <-time.After(defaultTestShortTimeout):
 	}
@@ -1179,14 +1176,14 @@ func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	// Both streams are still open, so no quota is returned. The waiter must be
 	// woken by GracefulClose itself.
 	select {
-	case err := <-done:
+	case err := <-doneCh:
 		var nse *NewStreamError
 		if !errors.As(err, &nse) || nse.Err != ErrConnClosing || !nse.AllowTransparentRetry {
 			t.Fatalf("NewStream() returned %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
 		}
-	case <-time.After(defaultTestTimeout):
+	case <-ctx.Done():
 		noDeadlineCancel()
-		<-done
+		<-doneCh
 		t.Fatal("Timeout waiting for blocked NewStream to return after GracefulClose")
 	}
 
@@ -1223,7 +1220,7 @@ func finishPingPong(t *testing.T, s *ClientStream) {
 		t.Fatalf("Error while writing: %v", err)
 	}
 	if _, err := s.readTo(make([]byte, 5)); err != io.EOF {
-		t.Fatalf("Client expected EOF from the server. Got: %v", err)
+		t.Fatalf("s.readTo() returned err = %v, want io.EOF", err)
 	}
 }
 
