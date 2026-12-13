@@ -1079,9 +1079,8 @@ func (s) TestGracefulClose(t *testing.T) {
 }
 
 // TestNewStreamOnDrainingTransport ensures NewStream returns promptly when the
-// client transport is draining and a stream is still open. Previously the call
-// waited on a nil quota channel until that stream ended, so an RPC with no
-// deadline hung forever. See https://github.com/grpc/grpc-go/issues/9559.
+// client transport is draining and a stream is still open. Verify that is does
+// not hang until context is expired.
 func (s) TestNewStreamOnDrainingTransport(t *testing.T) {
 	server, ct, cancel := setUp(t, 0, pingpong)
 	defer cancel()
@@ -1090,66 +1089,46 @@ func (s) TestNewStreamOnDrainingTransport(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
-	// Open a stream and complete one exchange so it is established. GracefulClose
-	// then drains instead of closing the transport immediately.
+	// Open a stream and complete one exchange so it is established.
+	// GracefulClose then drains instead of closing the transport immediately.
 	s, err := ct.NewStream(ctx, &CallHdr{}, nil)
 	if err != nil {
 		t.Fatalf("NewStream(_, _) = _, %v, want _, <nil>", err)
 	}
-	msg := make([]byte, 1024)
-	outgoingHeader := make([]byte, 5)
-	binary.BigEndian.PutUint32(outgoingHeader[1:], uint32(len(msg)))
-	incomingHeader := make([]byte, 5)
-	if err := s.Write(outgoingHeader, newBufferSlice(msg), &WriteOptions{}); err != nil {
-		t.Fatalf("Error while writing: %v", err)
-	}
-	if _, err := s.readTo(incomingHeader); err != nil {
-		t.Fatalf("Error while reading: %v", err)
-	}
-	sz := binary.BigEndian.Uint32(incomingHeader[1:])
-	recvMsg := make([]byte, int(sz))
-	if _, err := s.readTo(recvMsg); err != nil {
-		t.Fatalf("Error while reading: %v", err)
-	}
+	exchangePingPong(t, s)
 
 	ct.GracefulClose()
 
 	// Cancellable so a hanging NewStream is released when the test fails.
 	// The context has no deadline: that is the case that used to block forever.
-	noDeadline, stop := context.WithCancel(context.Background())
-	defer stop()
+	noDeadline, noDeadlineCancel := context.WithCancel(context.Background())
+	defer noDeadlineCancel()
 	done := make(chan error, 1)
 	go func() {
-		_, nerr := ct.NewStream(noDeadline, &CallHdr{}, nil)
-		done <- nerr
+		_, err := ct.NewStream(noDeadline, &CallHdr{}, nil)
+		done <- err
 	}()
 	select {
 	case err := <-done:
 		var nse *NewStreamError
 		if !errors.As(err, &nse) || nse.Err != ErrConnClosing || !nse.AllowTransparentRetry {
-			t.Fatalf("NewStream(_, _) = _, %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
+			t.Fatalf("NewStream() returned error %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
 		}
-	case <-time.After(5 * time.Second):
-		stop()
+	case <-time.After(defaultTestTimeout):
+		noDeadlineCancel()
+		// Wait for the goroutine to exit so it doesn't leak.
 		<-done
-		t.Fatal("NewStream hung on a draining transport with an open stream")
+		t.Fatal("NewStream timed out waiting to return an error after graceful close")
 	}
 
 	// Finish the open stream so the draining transport closes.
-	if err := s.Write(nil, nil, &WriteOptions{Last: true}); err != nil {
-		t.Fatalf("Error while writing: %v", err)
-	}
-	if _, err := s.readTo(incomingHeader); err != io.EOF {
-		t.Fatalf("Client expected EOF from the server. Got: %v", err)
-	}
+	finishPingPong(t, s)
 }
 
 // TestNewStreamWaitingForQuotaOnGracefulClose covers a NewStream that is
 // already blocked because the stream quota is exhausted when GracefulClose is
-// called. It must return ErrConnClosing promptly even though the streams that
-// hold the quota stay open. Previously nothing woke it until one of those
-// streams ended, so an RPC with no deadline could hang forever.
-// See https://github.com/grpc/grpc-go/issues/9559.
+// called. Verifies that it returns ErrConnClosing promptly even though the
+// streams that hold the quota stay open.
 func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	const maxStreams = 2
 	server, ct, cancel := setUpWithOptions(t, 0, &ServerConfig{
@@ -1173,21 +1152,22 @@ func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	for i := range streams {
 		s, err := ct.NewStream(ctx, &CallHdr{}, nil)
 		if err != nil {
-			t.Fatalf("NewStream(_, _) = _, %v, want _, <nil>", err)
+			t.Fatalf("NewStream() returned error %v, want nil", err)
 		}
 		exchangePingPong(t, s)
 		streams[i] = s
 	}
 
-	// Cancellable so a hanging NewStream is released when the test fails.
-	// The context has no deadline: that is the case that used to block forever.
-	noDeadline, stop := context.WithCancel(context.Background())
-	defer stop()
+	// Use a cancellable context with no deadline.
+	noDeadlineCtx, noDeadlineCancel := context.WithCancel(context.Background())
+	defer noDeadlineCancel()
+
 	done := make(chan error, 1)
 	go func() {
-		_, nerr := ct.NewStream(noDeadline, &CallHdr{}, nil)
-		done <- nerr
+		_, err := ct.NewStream(noDeadlineCtx, &CallHdr{}, nil)
+		done <- err
 	}()
+
 	select {
 	case err := <-done:
 		t.Fatalf("NewStream returned before a quota slot was free: %v", err)
@@ -1202,12 +1182,12 @@ func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	case err := <-done:
 		var nse *NewStreamError
 		if !errors.As(err, &nse) || nse.Err != ErrConnClosing || !nse.AllowTransparentRetry {
-			t.Fatalf("NewStream(_, _) = _, %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
+			t.Fatalf("NewStream() returned %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
 		}
-	case <-time.After(5 * time.Second):
-		stop()
+	case <-time.After(defaultTestTimeout):
+		noDeadlineCancel()
 		<-done
-		t.Fatal("NewStream waiting for stream quota stayed blocked after GracefulClose")
+		t.Fatal("Timeout waiting for blocked NewStream to return after GracefulClose")
 	}
 
 	// Finish the open streams so the draining transport closes.
@@ -1216,6 +1196,8 @@ func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	}
 }
 
+// exchangePingPong writes one framed message on s and reads the echoed response
+// from a pingpong server, ensuring the stream is established.
 func exchangePingPong(t *testing.T, s *ClientStream) {
 	t.Helper()
 	msg := make([]byte, 1024)
@@ -1234,6 +1216,7 @@ func exchangePingPong(t *testing.T, s *ClientStream) {
 	}
 }
 
+// finishPingPong half-closes s and waits for the pingpong server's EOF.
 func finishPingPong(t *testing.T, s *ClientStream) {
 	t.Helper()
 	if err := s.Write(nil, nil, &WriteOptions{Last: true}); err != nil {

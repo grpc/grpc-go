@@ -875,7 +875,6 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 	firstTry := true
 	var ch chan struct{}
 	transportDrainRequired := false
-	var transportClosingErr error
 	checkForStreamQuota := func() bool {
 		if t.streamQuota <= 0 { // Can go negative if server decreases it.
 			if firstTry {
@@ -886,24 +885,13 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 		}
 
 		t.mu.Lock()
-		if t.state == draining || t.activeStreams == nil || t.nextID > MaxStreamID { // Can be niled from Close().
-			select {
-			case <-t.goAway:
-				transportClosingErr = errStreamDrain
-			default:
-				transportClosingErr = ErrConnClosing
-			}
+		if t.state == draining || t.activeStreams == nil { // Can be niled from Close().
 			t.mu.Unlock()
-			// The stream is not created, so leave streamQuota untouched.
-			// waitingStreams is left as is too: no more streams will be
-			// created on this transport, so it no longer matters. Fail fast
-			// instead of returning to select with a nil or already-closed ch.
-			return false // Don't create a stream if the transport is draining, closed, or out of stream IDs.
+			ch = nil
+			// The stream is not created, so leave streamQuota and
+			// waitingStreams untouched.
+			return false // Don't create a stream if the transport is draining or closed.
 		}
-		if !firstTry {
-			t.waitingStreams--
-		}
-		t.streamQuota--
 
 		hdr.streamID = t.nextID
 		t.nextID += 2
@@ -916,6 +904,10 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 		t.activeStreams[s.id] = s
 		t.mu.Unlock()
 
+		if !firstTry {
+			t.waitingStreams--
+		}
+		t.streamQuota--
 		if t.streamQuota > 0 && t.waitingStreams > 0 {
 			select {
 			case t.streamsQuotaAvailable <- struct{}{}:
@@ -955,9 +947,6 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 		}
 		if hdrListSizeErr != nil {
 			return nil, &NewStreamError{Err: hdrListSizeErr}
-		}
-		if transportClosingErr != nil {
-			return nil, &NewStreamError{Err: transportClosingErr, AllowTransparentRetry: true}
 		}
 		firstTry = false
 		select {
@@ -1079,9 +1068,6 @@ func (t *http2Client) Close(err error) {
 	// streams.
 	if t.state != draining {
 		t.onClose(GoAwayInfo{Reason: GoAwayInvalid, GoAwayCode: http2.ErrCodeNo, Err: err})
-		// Since state was reachable (not draining or closing), neither
-		// GracefulClose nor handleGoAway has run, so gracefulClose is still open.
-		close(t.gracefulClose)
 	}
 	t.state = closing
 	streams := t.activeStreams
