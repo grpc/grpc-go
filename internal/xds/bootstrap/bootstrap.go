@@ -190,11 +190,9 @@ type allowedGRPCServiceJSON struct {
 
 // allowedGRPCServicesEnabled reports whether any feature that consumes the
 // allowed_grpc_services field is enabled. Per gRFC A102 the field has no
-// dedicated env var; it is guarded by the env vars of its consuming features
-// (currently ext_proc and ext_authz on the client; OR in RLQS guards as
-// those features are implemented).
+// dedicated env var; it is guarded by the env vars of its consuming features.
 func allowedGRPCServicesEnabled() bool {
-	return envconfig.XDSClientExtProcEnabled || envconfig.XDSClientExtAuthzEnabled
+	return envconfig.XDSClientExtProcEnabled || envconfig.XDSAutoshardingEnabled || envconfig.XDSClientExtAuthzEnabled || envconfig.XDSServerExtAuthzEnabled
 }
 
 // AllowedGRPCServices maps a target URI to the credentials gRPC may use for

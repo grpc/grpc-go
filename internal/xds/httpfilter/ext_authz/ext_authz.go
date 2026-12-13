@@ -24,28 +24,31 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/resolver"
-	"google.golang.org/grpc/internal/status"
 	"google.golang.org/grpc/internal/transport"
 	"google.golang.org/grpc/internal/xds/grpcservice"
 	"google.golang.org/grpc/internal/xds/httpfilter"
 	"google.golang.org/grpc/internal/xds/matcher"
+	"google.golang.org/grpc/internal/xds/xdsclient/xdsresource"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -57,16 +60,11 @@ import (
 	v3extauthzpb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
 	v3authgrpc "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	v3authpb "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
-	v3typepb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 )
 
 func init() {
-	if envconfig.XDSClientExtAuthzEnabled || envconfig.XDSServerExtAuthzEnabled {
-		httpfilter.Register(builder{})
-	}
-	iextauthz.RegisterForTesting = func() {
-		httpfilter.Register(builder{})
-	}
+	register()
+	iextauthz.RegisterForTesting = register
 	iextauthz.UnregisterForTesting = func() {
 		for _, typeURL := range builder.TypeURLs(builder{}) {
 			httpfilter.UnregisterForTesting(typeURL)
@@ -74,6 +72,29 @@ func init() {
 	}
 }
 
+// register registers the filter for the sides on which it is enabled, if any.
+//
+// Per gRFC A92, support for the filter is guarded by a separate environment
+// variable on each side. xDS resource validation determines whether a filter
+// is supported on a side from the capabilities of its registered builder, so
+// the builder registered here is capable of building filters only for the
+// sides on which the filter is enabled.
+func register() {
+	switch {
+	case envconfig.XDSClientExtAuthzEnabled && envconfig.XDSServerExtAuthzEnabled:
+		httpfilter.Register(clientServerBuilder{})
+	case envconfig.XDSClientExtAuthzEnabled:
+		httpfilter.Register(clientBuilder{})
+	case envconfig.XDSServerExtAuthzEnabled:
+		httpfilter.Register(serverBuilder{})
+	}
+}
+
+// builder implements the functionality of the filter that is common to the
+// client and the server side, which is parsing its configuration. It is not
+// capable of building filters: the builders registered for the filter combine
+// it with clientFilterBuilder, serverFilterBuilder or both, based on the sides
+// on which the filter is enabled.
 type builder struct{}
 
 func (builder) TypeURLs() []string {
@@ -99,8 +120,6 @@ func parseFilterEnabled(fp *v3corepb.RuntimeFractionalPercent) (xdsresource.Frac
 	return f, nil
 }
 
-// ParseFilterConfig parses the provided filter configuration.
-func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions) (httpfilter.FilterConfig, error) {
 // ParseFilterConfig parses the provided filter configuration.
 func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions) (httpfilter.FilterConfig, error) {
 	m, ok := cfg.(*anypb.Any)
@@ -161,16 +180,6 @@ func (builder) ParseFilterConfig(cfg proto.Message, opts httpfilter.ParseOptions
 		return nil, fmt.Errorf("extauthz: failed to parse grpc_service: %v", err)
 	}
 
-	// Parse the GrpcService last, so that no error path can drop the built
-	// credentials: the caller owns them from here on.
-	if msg.GetGrpcService() == nil {
-		return nil, fmt.Errorf("extauthz: empty grpc_service provided in config %v", cfg)
-	}
-	server, err := grpcservice.Parse(msg.GetGrpcService(), opts.BootstrapConfig, opts.ServerConfig)
-	if err != nil {
-		return nil, fmt.Errorf("extauthz: failed to parse grpc_service: %v", err)
-	}
-
 	return config{
 		grpcService:                server,
 		filterEnabled:              filterEnabled,
@@ -207,194 +216,170 @@ func (builder) IsTerminal() bool {
 	return false
 }
 
-func (builder) BuildClientFilter(opts httpfilter.ClientFilterOptions) httpfilter.ClientFilter {
+// clientFilterBuilder builds the filter for the client side.
+type clientFilterBuilder struct{}
+
+func (clientFilterBuilder) BuildClientFilter(opts httpfilter.ClientFilterOptions) httpfilter.ClientFilter {
 	return &clientFilter{
 		metricsRecorder: opts.MetricsRecorder,
 		target:          opts.Target,
 	}
 }
 
-func (builder) BuildServerFilter(opts httpfilter.ServerFilterOptions) httpfilter.ServerFilter {
+// serverFilterBuilder builds the filter for the server side.
+type serverFilterBuilder struct{}
+
+func (serverFilterBuilder) BuildServerFilter(opts httpfilter.ServerFilterOptions) httpfilter.ServerFilter {
 	return &serverFilter{
 		metricsRecorder: opts.MetricsRecorder,
 	}
 }
 
+// clientBuilder is the builder registered when the filter is enabled on the
+// client side only.
+type clientBuilder struct {
+	builder
+	clientFilterBuilder
+}
+
+// serverBuilder is the builder registered when the filter is enabled on the
+// server side only.
+type serverBuilder struct {
+	builder
+	serverFilterBuilder
+}
+
+// clientServerBuilder is the builder registered when the filter is enabled on
+// both the client and the server side.
+type clientServerBuilder struct {
+	builder
+	clientFilterBuilder
+	serverFilterBuilder
+}
+
 var (
-	_ httpfilter.ClientFilterBuilder = builder{}
-	_ httpfilter.ServerFilterBuilder = builder{}
+	_ httpfilter.ClientFilterBuilder = clientBuilder{}
+	_ httpfilter.ServerFilterBuilder = serverBuilder{}
+	_ httpfilter.ClientFilterBuilder = clientServerBuilder{}
+	_ httpfilter.ServerFilterBuilder = clientServerBuilder{}
 )
 
-// authzChannelEntry holds a refcounted client to an external authorization
+// externalServiceEntry holds a refcounted client to an external authorization
 // server along with the GrpcService config used to create it. The config is
-// used to determine if the channel can be shared across interceptors, and to
-// release credentials when the channel is closed.
-type authzChannelEntry struct {
-	server *grpcservice.Config
-	rc     *grpcsync.RefCounted[v3authgrpc.AuthorizationClient]
+// used to determine if the channel can be shared across interceptors.
+type externalServiceEntry struct {
+	config *grpcservice.Config
+	client *grpcsync.RefCounted[v3authgrpc.AuthorizationClient]
 }
 
-// channelPool manages refcounted external authorization server channels,
-// enabling connection sharing across interceptors.
-type channelPool struct {
-	// mu protects authzChannels.
+// externalServicePool manages refcounted clients to external authorization
+// servers, enabling connection sharing across the interceptors built by a
+// filter. It is embedded in clientFilter and serverFilter.
+type externalServicePool struct {
+	// mu protects externalServices.
 	mu sync.Mutex
-	// authzChannels holds external authorization server channels, enabling
-	// connection sharing across interceptors.
-	authzChannels []*authzChannelEntry
+	// externalServices holds refcounted clients to external authorization
+	// servers, enabling connection sharing across interceptors.
+	externalServices []*externalServiceEntry
 }
 
-func (*channelPool) Close() {}
-
-// getAuthzChannel returns an existing refcounted client for grpcService config
-// if present and its refcount is incremented successfully.
-func (cp *channelPool) getAuthzChannel(server *grpcservice.Config) *grpcsync.RefCounted[v3authgrpc.AuthorizationClient] {
-	cp.mu.Lock()
-	defer cp.mu.Unlock()
-	if i := slices.IndexFunc(cp.authzChannels, func(e *authzChannelEntry) bool {
-		return httpfilter.SharesChannel(e.server, server) && e.rc.TryIncrement()
+// externalServiceClient returns an existing refcounted client for grpcService
+// config if present and its refcount is incremented successfully.
+func (p *externalServicePool) externalServiceClient(config *grpcservice.Config) *grpcsync.RefCounted[v3authgrpc.AuthorizationClient] {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i := slices.IndexFunc(p.externalServices, func(e *externalServiceEntry) bool {
+		return httpfilter.SharesChannel(e.config, config) && e.client.TryIncrement()
 	}); i != -1 {
-		return cp.authzChannels[i].rc
+		return p.externalServices[i].client
 	}
 	return nil
 }
 
-// storeAuthzChannel stores the created channel entry if no valid channel
-// exists for the GrpcService config. If another goroutine already stored a
-// channel while unlocked, it increments the existing channel's refcount and
-// returns it.
-func (cp *channelPool) storeAuthzChannel(entry *authzChannelEntry) *grpcsync.RefCounted[v3authgrpc.AuthorizationClient] {
-	cp.mu.Lock()
-	defer cp.mu.Unlock()
-	if i := slices.IndexFunc(cp.authzChannels, func(e *authzChannelEntry) bool {
-		return httpfilter.SharesChannel(e.server, entry.server) && e.rc.TryIncrement()
+// storeExternalServiceEntry stores the created entry if no valid entry exists
+// for the GrpcService config. If another goroutine already stored an entry
+// while unlocked, it increments the existing client's refcount and returns it.
+func (p *externalServicePool) storeExternalServiceEntry(entry *externalServiceEntry) *grpcsync.RefCounted[v3authgrpc.AuthorizationClient] {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if i := slices.IndexFunc(p.externalServices, func(e *externalServiceEntry) bool {
+		return httpfilter.SharesChannel(e.config, entry.config) && e.client.TryIncrement()
 	}); i != -1 {
-		return cp.authzChannels[i].rc
+		return p.externalServices[i].client
 	}
-	cp.authzChannels = append(cp.authzChannels, entry)
-	return entry.rc
+	p.externalServices = append(p.externalServices, entry)
+	return entry.client
 }
 
-// removeAuthzChannel removes entry from authzChannels. Pointer comparison
-// ensures only this specific expiring instance is removed if a replacement
-// channel for the same config was created concurrently.
-func (cp *channelPool) removeAuthzChannel(entry *authzChannelEntry) {
-	cp.mu.Lock()
-	defer cp.mu.Unlock()
-	cp.authzChannels = slices.DeleteFunc(cp.authzChannels, func(e *authzChannelEntry) bool { return e == entry })
+// removeExternalServiceEntry removes entry from externalServices. Pointer
+// comparison ensures only this specific expiring instance is removed if a
+// replacement entry for the same config was created concurrently.
+func (p *externalServicePool) removeExternalServiceEntry(entry *externalServiceEntry) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.externalServices = slices.DeleteFunc(p.externalServices, func(e *externalServiceEntry) bool { return e == entry })
 }
 
-// getOrCreateAuthzChannel retrieves an existing refcounted external
-// authorization client for an equal server config and increases its refcount,
-// or creates a new one if there is none.
-func (cp *channelPool) getOrCreateAuthzChannel(server *grpcservice.Config) (*grpcsync.RefCounted[v3authgrpc.AuthorizationClient], error) {
-	// If a channel for the GrpcService config is present and its refcount is
-	// greater than 0, increment the refcount and return the channel.
-	if rc := cp.getAuthzChannel(server); rc != nil {
-		return rc, nil
-	}
-
-	// Create the external authorization channel without holding the lock. The
-	// release function closes the channel.
-	cc, release, err := iextauthz.CreateExtAuthzChannel(server)
+// newExternalServiceEntry creates a channel to the external authorization
+// server described by config, and returns an entry holding a refcounted client
+// for it with a refcount of one.
+func (p *externalServicePool) newExternalServiceEntry(config *grpcservice.Config) (*externalServiceEntry, error) {
+	// Create the external authorization channel. The release function closes
+	// the channel.
+	cc, release, err := iextauthz.CreateExtAuthzChannel(config)
 	if err != nil {
-		return nil, fmt.Errorf("extauthz: failed to create channel to the external authorization server %q: %v", server.TargetURI, err)
+		return nil, fmt.Errorf("extauthz: failed to create channel to the external authorization server %q: %v", config.TargetURI, err)
 	}
 
 	client := v3authgrpc.NewAuthorizationClient(cc)
 	// Create a new refcounted client. The onZero cleanup function removes the
 	// entry from the list, closes the underlying channel, and releases the
 	// credentials of the config generation the channel was created from.
-	entry := &authzChannelEntry{server: server}
-	entry.rc = grpcsync.NewRefCounted(client, func() {
-		cp.removeAuthzChannel(entry)
+	entry := &externalServiceEntry{config: config}
+	entry.client = grpcsync.NewRefCounted(client, func() {
+		p.removeExternalServiceEntry(entry)
 		release()
-		entry.server.Close()
 	})
+	return entry, nil
+}
+
+// getOrCreateExternalServiceClient retrieves an existing refcounted external
+// authorization client for an equal server config and increases its refcount,
+// or creates a new one if there is none.
+func (p *externalServicePool) getOrCreateExternalServiceClient(config *grpcservice.Config) (*grpcsync.RefCounted[v3authgrpc.AuthorizationClient], error) {
+	// If a channel for the GrpcService config is present and its refcount is
+	// greater than 0, increment the refcount and return the channel.
+	if rc := p.externalServiceClient(config); rc != nil {
+		return rc, nil
+	}
+
+	// Create a new entry without holding the lock.
+	entry, err := p.newExternalServiceEntry(config)
+	if err != nil {
+		return nil, err
+	}
 
 	// Double-check if another goroutine created and stored a channel for an
 	// equal config while we were unlocked.
-	if existing := cp.storeAuthzChannel(entry); existing != entry.rc {
-		entry.rc.Decrement()
+	if existing := p.storeExternalServiceEntry(entry); existing != entry.client {
+		entry.client.Decrement()
 		return existing, nil
 	}
-	return entry.rc, nil
-}
-
-// isExtAuthzEnabled checks if external authorization is enabled for this RPC.
-func isExtAuthzEnabled(f fraction) bool {
-	return rand.Uint32N(f.denominator) < f.numerator
-}
-
-// appendFailureModeHeader appends the x-envoy-auth-failure-mode-allowed: true
-// header to md if failure_mode_allow_header_add is configured and the header
-// is not already present.
-func appendFailureModeHeader(md metadata.MD, failureModeAllowHeaderAdd bool) {
-	if failureModeAllowHeaderAdd && len(md.Get("x-envoy-auth-failure-mode-allowed")) == 0 {
-		md.Append("x-envoy-auth-failure-mode-allowed", "true")
-	}
-}
-
-// applyHeaderMutations applies request header additions and removals from the
-// OkHttpResponse to md and validates response headers against the configured
-// header mutation rules. It records the appropriate metrics via callbacks and
-// returns the validated response headers to add and the converted response metadata.MD.
-func applyHeaderMutations(okResp *v3authpb.OkHttpResponse, md metadata.MD, cfg config, recordFailed, recordAllowed func()) ([]*v3corepb.HeaderValueOption, metadata.MD, error) {
-	var mutationFailed bool
-	handleErr := func(err error, desc string) error {
-		if !mutationFailed {
-			recordFailed()
-			mutationFailed = true
-		}
-		if !cfg.failureModeAllow {
-			return status.Errorf(cfg.statusOnError, "extauthz: %s: %v", desc, err)
-		}
-		appendFailureModeHeader(md, cfg.failureModeAllowHeaderAdd)
-		return nil
-	}
-
-	// Update metadata with headers specified by the external authorization server.
-	if err := cfg.decoderHeaderMutationRules.ApplyAdditions(okResp.GetHeaders(), md); err != nil {
-		if err := handleErr(err, "error applying header mutation rules"); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	// Update metadata with headers_to_remove specified by the external
-	// authorization server.
-	if err := cfg.decoderHeaderMutationRules.ApplyRemovals(okResp.GetHeadersToRemove(), md); err != nil {
-		if err := handleErr(err, "error applying header mutation rules"); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	// Validate and convert response headers specified by the external authorization
-	// server against header mutation rules.
-	responseHeaders := metadata.MD{}
-	if err := cfg.decoderHeaderMutationRules.ApplyAdditions(okResp.GetResponseHeadersToAdd(), responseHeaders); err != nil {
-		if err := handleErr(err, "header validation fails for response headers"); err != nil {
-			return nil, nil, err
-		}
-	}
-
-	if !mutationFailed {
-		recordAllowed()
-		return okResp.GetResponseHeadersToAdd(), responseHeaders, nil
-	}
-	// If any mutation failed and failure_mode_allow is true, do not apply
-	// any response header mutations from the failed ext_authz response.
-	return nil, nil, nil
+	return entry.client, nil
 }
 
 type clientFilter struct {
-	// channelPool holds external authorization server channels, enabling
-	// connection sharing across interceptors.
-	channelPool
+	// externalServicePool holds refcounted clients to external authorization
+	// servers, enabling connection sharing across interceptors.
+	externalServicePool
+
 	// metricsRecorder is used to record client-side ext_authz metrics.
 	metricsRecorder estats.MetricsRecorder
 	// target is the target URI of the channel, used as a metric label.
 	target string
 }
+
+func (*clientFilter) Close() {}
 
 // BuildClientInterceptor builds a client interceptor for the external
 // authorization filter.
@@ -405,55 +390,79 @@ func (cf *clientFilter) BuildClientInterceptor(cfg, _ httpfilter.FilterConfig) (
 	}
 
 	// Create or reuse a refcounted channel to the external authorization server.
-	rc, err := cf.getOrCreateAuthzChannel(c.grpcService)
+	rc, err := cf.getOrCreateExternalServiceClient(c.grpcService)
 	if err != nil {
 		return nil, err
 	}
 
 	return &clientInterceptor{
-		config:          c,
-		authzClient:     rc,
-		metricsRecorder: cf.metricsRecorder,
-		target:          cf.target,
+		interceptor: interceptor{
+			config:          c,
+			authzClient:     rc,
+			metricsRecorder: cf.metricsRecorder,
+			metrics:         clientMetrics,
+			metricLabels:    []string{cf.target},
+		},
 	}, nil
 }
 
-type clientInterceptor struct {
+// interceptor holds the state and the logic shared by clientInterceptor and
+// serverInterceptor.
+type interceptor struct {
 	config          config
 	authzClient     *grpcsync.RefCounted[v3authgrpc.AuthorizationClient]
 	metricsRecorder estats.MetricsRecorder
-	target          string
-	closed          atomic.Bool
+	metrics         *rpcMetrics
+	metricLabels    []string
 }
 
-func (i *clientInterceptor) Close() {
-	if i.closed.CompareAndSwap(false, true) {
-		i.authzClient.Decrement()
+func (i *interceptor) Close() {
+	i.authzClient.Decrement()
+}
+
+type clientInterceptor struct {
+	interceptor
+}
+
+// randUint32N is overridden in tests.
+var randUint32N = rand.Uint32N
+
+// isExtAuthzEnabled checks if external authorization is enabled for this RPC.
+func (i *interceptor) isExtAuthzEnabled() bool {
+	fe := i.config.filterEnabled
+	// Skip the random draw in the common case where the filter applies to all
+	// RPCs, which is also the default when filter_enabled is unset.
+	if fe.PPM == 1000000 {
+		return true
 	}
+	return randUint32N(fe.Denominator) < fe.Numerator
 }
 
-func (i *clientInterceptor) recordMetric(handle *estats.Int64CountHandle) {
-	if i.metricsRecorder == nil {
-		return
-	}
-	handle.Record(i.metricsRecorder, 1, i.target)
-}
-
-// check sends a CheckRequest to the external authorization server and returns
-// the CheckResponse.
-func (i *clientInterceptor) check(ctx context.Context, ri resolver.RPCInfo, outgoingMD metadata.MD) (*v3authpb.CheckResponse, error) {
+// sendCheckRequest sends a CheckRequest to the external authorization server
+// and returns the CheckResponse.
+//
+// It takes the ctx, method name and metadata of the data plane RPC as
+// parameters, where md is the outgoing metadata on the client side and the
+// incoming metadata on the server side. Per gRFC A92, the source and
+// destination peers are set only on the server side, and are nil on the
+// client side. It returns the response from the external authorization server
+// containing the authorization decision (OK or Denied) and any header
+// mutations or an error if the Check RPC failed.
+func (i *interceptor) sendCheckRequest(ctx context.Context, method string, md metadata.MD, source, destination *v3authpb.AttributeContext_Peer) (*v3authpb.CheckResponse, error) {
 	// Construct the request header map for the CheckRequest, applying the
 	// allowed_headers and disallowed_headers filtering rules if configured.
-	headers := httpfilter.ConstructHeaderMap(outgoingMD, nil, i.config.allowedHeaders, i.config.disallowedHeaders).GetHeaders()
+	headers := httpfilter.ConstructHeaderMap(md, nil, i.config.allowedHeaders, i.config.disallowedHeaders).GetHeaders()
 
 	req := &v3authpb.CheckRequest{
 		Attributes: &v3authpb.AttributeContext{
+			Source:      source,
+			Destination: destination,
 			Request: &v3authpb.AttributeContext_Request{
 				Time: timestamppb.New(time.Now()),
 				Http: &v3authpb.AttributeContext_HttpRequest{
 					Method:    "POST",
 					HeaderMap: &v3corepb.HeaderMap{Headers: headers},
-					Path:      ri.Method,
+					Path:      method,
 					Size:      -1,
 					Protocol:  "HTTP/2",
 				},
@@ -464,8 +473,8 @@ func (i *clientInterceptor) check(ctx context.Context, ri resolver.RPCInfo, outg
 	// Prepare the context for the Check RPC by applying the configured timeout
 	// and attaching any configured initial metadata.
 	var extAuthzCtx context.Context
-	var cancel context.CancelFunc
 	if i.config.grpcService.Timeout != 0 {
+		var cancel context.CancelFunc
 		extAuthzCtx, cancel = context.WithTimeout(ctx, i.config.grpcService.Timeout)
 		defer cancel()
 	} else {
@@ -478,20 +487,96 @@ func (i *clientInterceptor) check(ctx context.Context, ri resolver.RPCInfo, outg
 	return authClient.Check(extAuthzCtx, req)
 }
 
-func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, newStream func(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStream, error), opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	// If the interceptor is already closed, no new streams should be created.
-	if i.closed.Load() {
-		return nil, status.Errorf(codes.Unavailable, "extauthz: interceptor is closed")
+// failureStatus returns the status error to fail the data plane RPC with for
+// an error encountered during external authorization, based on the
+// failure_mode_allow configuration. It always increments the failed_rpcs
+// metric, and:
+//   - If failure_mode_allow is false, the denied_rpcs metric is also
+//     incremented, and an error with statusOnError is returned.
+//   - If failure_mode_allow is true, the allowed_rpcs metric is also
+//     incremented, and nil is returned for the RPC to be allowed.
+func (i *interceptor) failureStatus(err error) error {
+	// Per gRFC A92, count the RPC as failed whether the ext_authz call-out
+	// itself failed or its response contained invalid or disallowed header
+	// mutations.
+	i.metrics.failedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+	if !i.config.failureModeAllow {
+		i.metrics.deniedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+		return status.Errorf(i.config.statusOnError, "extauthz: %v", err)
 	}
 
+	// Per gRFC A92, an RPC allowed due to failure_mode_allow is also counted as
+	// allowed, so that the other metrics reflect how traffic is handled
+	// independently of failures.
+	i.metrics.allowedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+	return nil
+}
+
+// handleFailure handles an error encountered during external authorization
+// based on the failure_mode_allow configuration. It always increments the
+// failed_rpcs metric, and:
+//   - If failure_mode_allow is false, the denied_rpcs metric is also
+//     incremented, and an error with statusOnError is returned.
+//   - If failure_mode_allow is true, the allowed_rpcs metric is also
+//     incremented, and ctx is returned with the failure mode header appended
+//     to its outgoing metadata (if configured) and a nil error.
+func (i *clientInterceptor) handleFailure(ctx context.Context, err error) (context.Context, error) {
+	if err := i.failureStatus(err); err != nil {
+		return nil, err
+	}
+	if i.config.failureModeAllowHeaderAdd {
+		// Since outgoingMD is a copy of the metadata in ctx, a new context is
+		// needed for the x-envoy-auth-failure-mode-allowed header added by
+		// handleFailure, if any, to be sent.
+		ctx = metadata.AppendToOutgoingContext(ctx, "x-envoy-auth-failure-mode-allowed", "true")
+	}
+
+	return ctx, nil
+}
+
+// applyHeaderMutations applies the request header additions and removals from
+// okResp to a copy of md, the metadata of the data plane RPC, and validates
+// the response headers to add against the configured header mutation rules.
+// It returns the mutated metadata along with the validated response headers
+// to add, or an error if any of the mutations fails or the response headers
+// to add are invalid.
+func (i *interceptor) applyHeaderMutations(okResp *v3authpb.OkHttpResponse, md metadata.MD) (metadata.MD, []*v3corepb.HeaderValueOption, error) {
+	// Apply the request header mutations to a copy of the metadata, so that md
+	// is left unmodified if any of the mutations fails.
+	mutatedMD := md.Copy()
+
+	// Apply the header additions specified by the external authorization
+	// server.
+	if err := i.config.decoderHeaderMutationRules.ApplyAdditions(okResp.GetHeaders(), mutatedMD); err != nil {
+		return nil, nil, fmt.Errorf("error applying header additions: %v", err)
+	}
+
+	// Apply the headers_to_remove specified by the external authorization
+	// server.
+	if err := i.config.decoderHeaderMutationRules.ApplyRemovals(okResp.GetHeadersToRemove(), mutatedMD); err != nil {
+		return nil, nil, fmt.Errorf("error applying header removals: %v", err)
+	}
+
+	// Validate response headers specified by the external authorization server
+	// against header mutation rules before the data plane RPC proceeds.
+	if err := i.config.decoderHeaderMutationRules.ApplyAdditions(okResp.GetResponseHeadersToAdd(), metadata.MD{}); err != nil {
+		return nil, nil, fmt.Errorf("header validation fails for response headers: %v", err)
+	}
+
+	return mutatedMD, okResp.GetResponseHeadersToAdd(), nil
+}
+
+func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, newStream func(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStream, error), opts ...grpc.CallOption) (grpc.ClientStream, error) {
 	// When the filter is disabled for this RPC based on runtime fraction:
 	// - If deny_at_disable is true, the RPC is denied with status_on_error.
 	// - Otherwise, external authorization is bypassed and the RPC proceeds.
-	if !isExtAuthzEnabled(i.config.filterEnabled) {
-		i.recordMetric(extAuthzClientFilterDisabledRPCsMetric)
+	if !i.isExtAuthzEnabled() {
+		i.metrics.filterDisabledRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
 		if i.config.denyAtDisable {
-			return nil, status.Errorf(i.config.statusOnError, "extauthz: RPC denied due to filter disabled")
+			i.metrics.deniedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+			return nil, status.Error(i.config.statusOnError, "extauthz: RPC denied due to the filter being disabled")
 		}
+		i.metrics.allowedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
 		return newStream(ctx, opts...)
 	}
 
@@ -501,7 +586,11 @@ func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, 
 	// TryIncrement returns false, the underlying authz client is closed, so
 	// we fail the RPC with an Unavailable status.
 	if !i.authzClient.TryIncrement() {
-		return nil, status.Errorf(codes.Unavailable, "extauthz: authz client is closed")
+		// The authz client is closed only once no interceptor or in-flight RPC
+		// holds a reference to it. No metric is recorded here because Check RPC
+		// is never attempted, so this is neither an ext_authz call-out failure
+		// nor a header mutation failure.
+		return nil, status.Error(codes.Unavailable, "extauthz: authz client is closed")
 	}
 	defer i.authzClient.Decrement()
 
@@ -510,22 +599,14 @@ func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, 
 		outgoingMD = metadata.MD{}
 	}
 
-	resp, err := i.check(ctx, ri, outgoingMD)
+	// Per gRFC A92, the source and destination peers are set only on the
+	// server side.
+	resp, err := i.sendCheckRequest(ctx, ri.Method, outgoingMD, nil, nil)
 	if err != nil {
-		i.recordMetric(extAuthzClientFailedRPCsMetric)
-		// If the RPC to the ext_authz service fails and the failure_mode_allow
-		// config field is set to false, the data plane RPC will be failed with
-		// the status derived from the StatusCodeOnError config field.
-		if !i.config.failureModeAllow {
-			return nil, status.Errorf(i.config.statusOnError, "extauthz: RPC denied due to error calling external authorization server: %v", err)
+		ctx, err = i.handleFailure(ctx, fmt.Errorf("RPC denied due to an error calling the external authorization server: %v", err))
+		if err != nil {
+			return nil, err
 		}
-
-		// Otherwise, the data plane RPC will be allowed. If the
-		// failure_mode_allow_header_add config field is true, then the filter
-		// will add a x-envoy-auth-failure-mode-allowed: true header to the data
-		// plane RPC.
-		appendFailureModeHeader(outgoingMD, i.config.failureModeAllowHeaderAdd)
-		ctx = metadata.NewOutgoingContext(ctx, outgoingMD)
 		return newStream(ctx, opts...)
 	}
 
@@ -533,68 +614,105 @@ func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, 
 	// a dataplane stream to the backend. Instead, we return a denied client
 	// stream wrapper that returns the denied error on stream operations.
 	if resp.GetStatus().GetCode() != int32(codes.OK) {
-		deniedResp, ok := resp.GetHttpResponse().(*v3authpb.CheckResponse_DeniedResponse)
-		if !ok {
-			i.recordMetric(extAuthzClientDeniedRPCsMetric)
-			// If the status in the response is not OK, and the response does not
-			// contain a DeniedResponse message, we fail the RPC with
-			// PERMISSION_DENIED.
-			return nil, status.Errorf(codes.PermissionDenied, "extauthz: RPC denied by external authorization server")
-		}
+		return i.handleDeniedResponse(ctx, resp, newStream, opts)
+	}
+	return i.handleOkResponse(ctx, resp, outgoingMD, newStream, opts)
+}
 
-		// Validate denied response headers.
-		trailers := metadata.MD{}
-		if headers := deniedResp.DeniedResponse.GetHeaders(); len(headers) > 0 {
-			if err := i.config.decoderHeaderMutationRules.ApplyAdditions(headers, trailers); err != nil {
-				i.recordMetric(extAuthzClientFailedRPCsMetric)
-				if !i.config.failureModeAllow {
-					return nil, status.Errorf(i.config.statusOnError, "extauthz: error applying header mutation rules on denied response: %v", err)
-				}
-				appendFailureModeHeader(outgoingMD, i.config.failureModeAllowHeaderAdd)
-				ctx = metadata.NewOutgoingContext(ctx, outgoingMD)
-				return newStream(ctx, opts...)
-			}
-		}
-
-		i.recordMetric(extAuthzClientDeniedRPCsMetric)
-
-		// Compute the status to return to the caller based on the status returned
-		// by the external authorization server.
-		code := codes.PermissionDenied
-		if st := deniedResp.DeniedResponse.GetStatus(); st != nil {
-			code = grpcStatusCode(int32(st.GetCode()))
-		}
-		msg := "extauthz: RPC denied by external authorization server"
-		if text := resp.GetStatus().GetMessage(); text != "" {
-			msg = fmt.Sprintf("extauthz: RPC denied by external authorization server: %s", text)
-		}
-		return newDeniedClientStream(ctx, status.Errorf(code, "%s", msg), trailers, opts), nil
+// deniedStatus returns the status to fail the data plane RPC with when the
+// external authorization server denies it, along with the trailers to send
+// with that status. It returns an error if the headers in the denied response
+// are invalid or disallowed by the header mutation rules.
+func (i *interceptor) deniedStatus(resp *v3authpb.CheckResponse) (*status.Status, metadata.MD, error) {
+	// Per gRFC A92, the status message from the CheckResponse, if set, is
+	// included in the error returned for the data plane RPC.
+	msg := "extauthz: RPC denied by external authorization server"
+	if text := resp.GetStatus().GetMessage(); text != "" {
+		msg = fmt.Sprintf("extauthz: RPC denied by external authorization server: %s", text)
 	}
 
-	var responseHeadersToAdd []*v3corepb.HeaderValueOption
-	okResp, _ := resp.GetHttpResponse().(*v3authpb.CheckResponse_OkResponse)
-	if okResp != nil {
-		var err error
-		responseHeadersToAdd, _, err = applyHeaderMutations(
-			okResp.OkResponse,
-			outgoingMD,
-			i.config,
-			func() { i.recordMetric(extAuthzClientFailedRPCsMetric) },
-			func() { i.recordMetric(extAuthzClientAllowedRPCsMetric) },
-		)
+	deniedResp, ok := resp.GetHttpResponse().(*v3authpb.CheckResponse_DeniedResponse)
+	if !ok {
+		// Per gRFC A92, the status code to fail the RPC with is derived
+		// from denied_response.status. If denied_response is omitted by the
+		// authorization server despite a non-OK decision, we default to
+		// PERMISSION_DENIED as the standard authorization rejection status.
+		return status.New(codes.PermissionDenied, msg), nil, nil
+	}
+
+	// Validate denied response headers.
+	trailers := metadata.MD{}
+	if hvos := deniedResp.DeniedResponse.GetHeaders(); len(hvos) > 0 {
+		if err := i.config.decoderHeaderMutationRules.ApplyAdditions(hvos, trailers); err != nil {
+			return nil, nil, fmt.Errorf("error applying header mutation rules on denied response: %v", err)
+		}
+	}
+
+	// Compute the status to return to the caller based on the status returned
+	// by the external authorization server.
+	code := codes.PermissionDenied
+	if st := deniedResp.DeniedResponse.GetStatus().GetCode(); st != 0 {
+		code = grpcStatusCode(int32(st))
+	}
+	return status.New(code, msg), trailers, nil
+}
+
+// handleDeniedResponse handles cases where the external authorization server
+// denies the RPC.
+func (i *clientInterceptor) handleDeniedResponse(ctx context.Context, resp *v3authpb.CheckResponse, newStream func(context.Context, ...grpc.CallOption) (grpc.ClientStream, error), opts []grpc.CallOption) (grpc.ClientStream, error) {
+	st, trailers, err := i.deniedStatus(resp)
+	if err != nil {
+		// The authorization server denied the RPC, but the headers in its
+		// denied response are invalid or disallowed by the header mutation
+		// rules. Per gRFC A92, this is treated as a failure to call the
+		// authorization server, and the denied response is discarded. As a
+		// result, if failure_mode_allow is true, the RPC is sent to the
+		// backend even though the authorization server denied it.
+		// Otherwise, it fails with status_on_error.
+		ctx, err = i.handleFailure(ctx, err)
 		if err != nil {
 			return nil, err
 		}
-	} else {
-		// If the response does not contain an OkResponse message despite having
-		// an OK status, we proceed to create the stream without making any header
-		// mutations.
-		i.recordMetric(extAuthzClientAllowedRPCsMetric)
+		return newStream(ctx, opts...)
 	}
 
-	// Create a new context with the mutated outgoing metadata. All subsequent
-	// Filters in the chain and the final RPC call will see this new context.
-	ctx = metadata.NewOutgoingContext(ctx, outgoingMD)
+	i.metrics.deniedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+
+	// A denied client stream is only needed to return the denied response
+	// headers as trailers. If there are none, fail the RPC right away.
+	if len(trailers) == 0 {
+		return nil, st.Err()
+	}
+	return newDeniedClientStream(ctx, st.Err(), trailers, opts), nil
+}
+
+// handleOkResponse handles cases where the external authorization server
+// allows the RPC.
+func (i *clientInterceptor) handleOkResponse(ctx context.Context, resp *v3authpb.CheckResponse, outgoingMD metadata.MD, newStream func(context.Context, ...grpc.CallOption) (grpc.ClientStream, error), opts []grpc.CallOption) (grpc.ClientStream, error) {
+	var responseHeadersToAdd []*v3corepb.HeaderValueOption
+	// If the response does not contain an OkResponse message despite having an
+	// OK status, we proceed to create the stream without making any header
+	// mutations.
+	if okResp, ok := resp.GetHttpResponse().(*v3authpb.CheckResponse_OkResponse); ok && okResp.OkResponse != nil {
+		mutatedMD, respHeaders, err := i.applyHeaderMutations(okResp.OkResponse, outgoingMD)
+		if err != nil {
+			ctx, err = i.handleFailure(ctx, err)
+			if err != nil {
+				return nil, err
+			}
+			return newStream(ctx, opts...)
+		}
+		// Create a new context with the mutated outgoing metadata. All
+		// subsequent Filters in the chain and the final RPC call will see this
+		// new context.
+		ctx = metadata.NewOutgoingContext(ctx, mutatedMD)
+		responseHeadersToAdd = respHeaders
+	}
+
+	// The external authorization server allowed the RPC, with or without an
+	// ok_response. This is recorded before creating the data plane stream,
+	// since failing to create it does not change the authorization decision.
+	i.metrics.allowedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
 
 	// Create the underlying gRPC stream.
 	stream, err := newStream(ctx, opts...)
@@ -607,9 +725,9 @@ func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, 
 	// response headers received from the server.
 	if len(responseHeadersToAdd) > 0 {
 		return &clientStream{
-			ClientStream:  stream,
-			headersToAdd:  responseHeadersToAdd,
-			mutationRules: i.config.decoderHeaderMutationRules,
+			ClientStream:         stream,
+			responseHeadersToAdd: responseHeadersToAdd,
+			mutationRules:        i.config.decoderHeaderMutationRules,
 		}, nil
 	}
 	return stream, nil
@@ -620,28 +738,51 @@ func (i *clientInterceptor) NewStream(ctx context.Context, ri resolver.RPCInfo, 
 // external authorization server.
 type clientStream struct {
 	grpc.ClientStream
-	// headersToAdd holds the response headers specified by the external
+	// responseHeadersToAdd holds the response headers specified by the external
 	// authorization server to be added to the server's response headers.
-	headersToAdd []*v3corepb.HeaderValueOption
+	responseHeadersToAdd []*v3corepb.HeaderValueOption
 	// mutationRules defines the rules governing which headers may be added or
 	// modified.
 	mutationRules httpfilter.HeaderMutationRules
+
+	// headerOnce ensures that the response headers are read from the
+	// underlying stream and mutated only once, even if Header is called
+	// multiple times, possibly concurrently.
+	headerOnce sync.Once
+	// header and headerErr hold the result of the first call to Header. They
+	// are only written inside headerOnce.
+	header    metadata.MD
+	headerErr error
 }
 
-// Header returns the header metadata received from the server if there
-// is any. It blocks if the metadata is not ready to read.
+// Header returns the header metadata received from the server, with the
+// response headers specified by the external authorization server added, if
+// there is any. It blocks if the metadata is not ready to read.
+//
+// The headers are read from the underlying stream and mutated only once, so
+// successive and concurrent calls all return the same headers.
 func (s *clientStream) Header() (metadata.MD, error) {
-	md, err := s.ClientStream.Header()
-	if err != nil {
-		return nil, err
+	s.headerOnce.Do(func() {
+		md, err := s.ClientStream.Header()
+		// Refer to the docstring on ClientStream.Header in stream.go
+		// for possible return values from this method.
+		if md == nil {
+			s.headerErr = err
+			return
+		}
+		// Mutate a copy, since the underlying stream may return the same
+		// metadata on every call.
+		s.header = md.Copy()
+		// Since response headers to add were validated in NewStream before
+		// wrapping the stream, ApplyAdditions will not fail here.
+		s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, s.header)
+	})
+	if s.header == nil {
+		return nil, s.headerErr
 	}
-	if md == nil {
-		return nil, nil
-	}
-	// Since response headers to add were validated in NewStream before
-	// wrapping the stream, ApplyAdditions will not fail here.
-	s.mutationRules.ApplyAdditions(s.headersToAdd, md)
-	return md, nil
+	// Return a copy, so that a caller modifying the returned metadata does not
+	// affect the headers returned to other callers.
+	return s.header.Copy(), nil
 }
 
 // newDeniedClientStream returns a synthetic ClientStream that immediately fails
@@ -657,26 +798,32 @@ func newDeniedClientStream(ctx context.Context, err error, trailers metadata.MD,
 		}
 	}
 
-	s := &deniedClientStream{
-		ctx:             ctx,
-		err:             err,
-		mutatedTrailers: trailers,
-		onFinish:        onFinish,
+	callOnFinish := func() {
+		for _, f := range onFinish {
+			f(err)
+		}
 	}
-
 	// Ensure onFinish callbacks are executed when the context is canceled or
 	// expires, even if the caller abandons the stream without invoking any
 	// stream methods.
-	go func() {
-		<-ctx.Done()
-		s.finish()
-	}()
-	return s
+	stop := context.AfterFunc(ctx, callOnFinish)
+
+	return &deniedClientStream{
+		ctx:             ctx,
+		err:             err,
+		mutatedTrailers: trailers,
+		finish: func() {
+			if stop() {
+				callOnFinish()
+			}
+		},
+	}
 }
 
 // deniedClientStream is a synthetic ClientStream returned when the external
-// authorization server denies the RPC. It intercepts the stream operations
-// to return error without creating a dataplane stream to the backend.
+// authorization server denies the RPC and specifies headers to return as
+// trailers. It intercepts the stream operations to return error without
+// creating a dataplane stream to the backend.
 type deniedClientStream struct {
 	// ctx is the context of the RPC call.
 	ctx context.Context
@@ -685,24 +832,17 @@ type deniedClientStream struct {
 	// mutatedTrailers holds response trailers specified by the external
 	// authorization server in the denied response.
 	mutatedTrailers metadata.MD
-	// onFinish stores OnFinishCallOption callbacks to execute when the stream
-	// finishes.
-	onFinish []func(error)
-	// once ensures onFinish callbacks are executed at most once.
-	once sync.Once
+	// finish unregisters the context cancellation callback and executes
+	// OnFinishCallOption callbacks at most once.
+	finish func()
 }
 
-func (s *deniedClientStream) finish() {
-	s.once.Do(func() {
-		for _, f := range s.onFinish {
-			f(s.err)
-		}
-	})
-}
-
+// Header returns nil metadata and a nil error because a denied RPC terminates
+// without headers. Per the grpc.ClientStream contract, the status is then
+// discovered by calling RecvMsg.
 func (s *deniedClientStream) Header() (metadata.MD, error) {
 	s.finish()
-	return nil, s.err
+	return nil, nil
 }
 
 func (s *deniedClientStream) Trailer() metadata.MD {
@@ -721,7 +861,7 @@ func (s *deniedClientStream) Context() context.Context {
 
 func (s *deniedClientStream) SendMsg(any) error {
 	s.finish()
-	return s.err
+	return io.EOF
 }
 
 func (s *deniedClientStream) RecvMsg(any) error {
@@ -730,11 +870,15 @@ func (s *deniedClientStream) RecvMsg(any) error {
 }
 
 type serverFilter struct {
-	// channelPool manages external authorization server channels, enabling
-	// connection sharing and refcounting across interceptors for this filter.
-	channelPool
+	// externalServicePool holds refcounted clients to external authorization
+	// servers, enabling connection sharing across interceptors.
+	externalServicePool
+
+	// metricsRecorder is used to record server-side ext_authz metrics.
 	metricsRecorder estats.MetricsRecorder
 }
+
+func (*serverFilter) Close() {}
 
 // BuildServerInterceptor builds a server interceptor for the external
 // authorization filter.
@@ -744,327 +888,342 @@ func (sf *serverFilter) BuildServerInterceptor(cfg, _ httpfilter.FilterConfig) (
 		return nil, fmt.Errorf("extauthz: incorrect config type provided (%T): %v", cfg, cfg)
 	}
 
-	rc, err := sf.getOrCreateAuthzChannel(c.grpcService)
+	// Create or reuse a refcounted channel to the external authorization server.
+	rc, err := sf.getOrCreateExternalServiceClient(c.grpcService)
 	if err != nil {
 		return nil, err
 	}
 
 	return &serverInterceptor{
-		config:          c,
-		authzClient:     rc,
-		metricsRecorder: sf.metricsRecorder,
+		interceptor: interceptor{
+			config:          c,
+			authzClient:     rc,
+			metricsRecorder: sf.metricsRecorder,
+			metrics:         serverMetrics,
+		},
 	}, nil
 }
 
 type serverInterceptor struct {
-	config          config
-	authzClient     *grpcsync.RefCounted[v3authgrpc.AuthorizationClient]
-	metricsRecorder estats.MetricsRecorder
-	closed          atomic.Bool
+	interceptor
 }
 
-func (i *serverInterceptor) Close() {
-	if i.closed.CompareAndSwap(false, true) {
-		i.authzClient.Decrement()
+// handleFailure handles an error encountered during external authorization
+// based on the failure_mode_allow configuration. It always increments the
+// failed_rpcs metric, and:
+//   - If failure_mode_allow is false, the denied_rpcs metric is also
+//     incremented, and an error with statusOnError is returned.
+//   - If failure_mode_allow is true, the allowed_rpcs metric is also
+//     incremented, and a stream is returned with the failure mode header
+//     appended to its incoming metadata (if configured) and a nil error.
+func (i *serverInterceptor) handleFailure(ss grpc.ServerStream, incomingMD metadata.MD, err error) (grpc.ServerStream, error) {
+	if err := i.failureStatus(err); err != nil {
+		return nil, err
 	}
-}
-
-func (i *serverInterceptor) recordMetric(handle *estats.Int64CountHandle) {
-	if i.metricsRecorder == nil {
-		return
-	}
-	handle.Record(i.metricsRecorder, 1)
-}
-
-// check sends a CheckRequest to the external authorization server and returns
-// the CheckResponse.
-func (i *serverInterceptor) check(ctx context.Context, incomingMD metadata.MD) (*v3authpb.CheckResponse, error) {
-	// Construct the request header map for the CheckRequest, applying the
-	// allowed_headers and disallowed_headers filtering rules if configured.
-	headers := httpfilter.ConstructHeaderMap(incomingMD, nil, i.config.allowedHeaders, i.config.disallowedHeaders).GetHeaders()
-
-	methodName, ok := grpc.Method(ctx)
-	if !ok {
-		return nil, fmt.Errorf("missing method in incoming context")
+	if !i.config.failureModeAllowHeaderAdd {
+		return ss, nil
 	}
 
-	var remoteAddr, localAddr, principal, peerCert string
-	var peerAuthInfo credentials.AuthInfo
-
-	if peerInfo, ok := peer.FromContext(ctx); ok && peerInfo != nil {
-		if peerInfo.Addr != nil {
-			remoteAddr = peerInfo.Addr.String()
-		}
-		if peerInfo.LocalAddr != nil {
-			localAddr = peerInfo.LocalAddr.String()
-		}
-		peerAuthInfo = peerInfo.AuthInfo
-
-		// Extract the peer certificates, if available.
-		if tlsInfo, ok := peerAuthInfo.(credentials.TLSInfo); ok && len(tlsInfo.State.PeerCertificates) > 0 {
-			leafCert := tlsInfo.State.PeerCertificates[0]
-			principal = principalFromCert(leafCert)
-
-			if i.config.includePeerCertificate {
-				pemBytes := pem.EncodeToMemory(&pem.Block{
-					Type:  "CERTIFICATE",
-					Bytes: leafCert.Raw,
-				})
-				if pemBytes != nil {
-					peerCert = url.QueryEscape(string(pemBytes))
-				}
-			}
-		}
-	}
-
-	req := &v3authpb.CheckRequest{
-		Attributes: &v3authpb.AttributeContext{
-			Source: &v3authpb.AttributeContext_Peer{
-				Address: &v3corepb.Address{
-					Address: &v3corepb.Address_SocketAddress{
-						SocketAddress: &v3corepb.SocketAddress{
-							Address: remoteAddr,
-						},
-					},
-				},
-				Principal:   principal,
-				Certificate: peerCert,
-			},
-			Destination: &v3authpb.AttributeContext_Peer{
-				Address: &v3corepb.Address{
-					Address: &v3corepb.Address_SocketAddress{
-						SocketAddress: &v3corepb.SocketAddress{
-							Address: localAddr,
-						},
-					},
-				},
-				// localPrincipalFromAuthInfo extracts the local principal from the
-				// server certificate on Go 1.27+; it returns an empty string on older
-				// Go versions where local certificates are not exposed.
-				Principal: localPrincipalFromAuthInfo(peerAuthInfo),
-			},
-			Request: &v3authpb.AttributeContext_Request{
-				Time: timestamppb.New(time.Now()),
-				Http: &v3authpb.AttributeContext_HttpRequest{
-					Method:    "POST",
-					HeaderMap: &v3corepb.HeaderMap{Headers: headers},
-					Path:      methodName,
-					Size:      -1,
-					Protocol:  "HTTP/2",
-				},
-			},
-		},
-	}
-
-	// Prepare the context for the Check RPC by applying the configured timeout
-	// and attaching any configured initial metadata.
-	var extAuthzCtx context.Context
-	var cancel context.CancelFunc
-	if i.config.grpcService.Timeout != 0 {
-		extAuthzCtx, cancel = context.WithTimeout(ctx, i.config.grpcService.Timeout)
-		defer cancel()
-	} else {
-		extAuthzCtx = ctx
-	}
-	// Append the initial metadata from the grpc_service configuration to the
-	// context used for the Check RPC.
-	extAuthzCtx = metadata.NewOutgoingContext(extAuthzCtx, i.config.grpcService.InitialMetadata)
-	authClient := i.authzClient.Value()
-	return authClient.Check(extAuthzCtx, req)
+	// Since incomingMD is a copy of the metadata in the context of ss, the
+	// stream is wrapped with a new context for the
+	// x-envoy-auth-failure-mode-allowed header to be seen by the handler.
+	incomingMD.Append("x-envoy-auth-failure-mode-allowed", "true")
+	return newServerStream(ss, incomingMD, nil, i.config.decoderHeaderMutationRules), nil
 }
 
 func (i *serverInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
-	// If the interceptor is already closed, no new streams should be created.
-	if i.closed.Load() {
-		return nil, status.Errorf(codes.Unavailable, "extauthz: interceptor is closed")
-	}
-
 	// When the filter is disabled for this RPC based on runtime fraction:
 	// - If deny_at_disable is true, the RPC is denied with status_on_error.
 	// - Otherwise, external authorization is bypassed and the RPC proceeds.
-	if !isExtAuthzEnabled(i.config.filterEnabled) {
-		i.recordMetric(extAuthzServerFilterDisabledRPCsMetric)
+	if !i.isExtAuthzEnabled() {
+		i.metrics.filterDisabledRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
 		if i.config.denyAtDisable {
-			return nil, status.Errorf(i.config.statusOnError, "extauthz: RPC denied due to filter disabled")
+			i.metrics.deniedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+			return nil, status.Error(i.config.statusOnError, "extauthz: RPC denied due to the filter being disabled")
 		}
+		i.metrics.allowedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
 		return ss, nil
 	}
 
 	// Try to increment authzClient's refcount so the Check RPC keeps the
 	// connection open even if the interceptor is closed concurrently. Decrement
-	// is deferred to release the reference when NewStream completes. If
+	// is deferred to release the reference when InterceptRPC completes. If
 	// TryIncrement returns false, the underlying authz client is closed, so
 	// we fail the RPC with an Unavailable status.
 	if !i.authzClient.TryIncrement() {
-		return nil, status.Errorf(codes.Unavailable, "extauthz: authz client is closed")
+		// The authz client is closed only once no interceptor or in-flight RPC
+		// holds a reference to it. No metric is recorded here because Check RPC
+		// is never attempted, so this is neither an ext_authz call-out failure
+		// nor a header mutation failure.
+		return nil, status.Error(codes.Unavailable, "extauthz: authz client is closed")
 	}
 	defer i.authzClient.Decrement()
 
 	ctx := ss.Context()
+	method, ok := grpc.Method(ctx)
+	if !ok {
+		// The method name is always present in the context of an RPC handled
+		// by a gRPC server. Fail the RPC rather than asking the external
+		// authorization server to authorize it without its path.
+		return nil, status.Error(codes.Internal, "extauthz: missing method name in incoming context")
+	}
 	incomingMD, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		incomingMD = metadata.MD{}
 	}
 
-	resp, err := i.check(ctx, incomingMD)
+	source, destination := peerAttributes(ctx, i.config.includePeerCertificate)
+	resp, err := i.sendCheckRequest(ctx, method, incomingMD, source, destination)
 	if err != nil {
-		i.recordMetric(extAuthzServerFailedRPCsMetric)
-		// If the RPC to the ext_authz service fails and the failure_mode_allow
-		// config field is set to false, the data plane RPC will be failed with
-		// the status derived from the StatusCodeOnError config field.
-		if !i.config.failureModeAllow {
-			return nil, status.Errorf(i.config.statusOnError, "extauthz: RPC denied due to error calling external authorization server: %v", err)
-		}
-		// Otherwise, the data plane RPC will be allowed. If the
-		// failure_mode_allow_header_add config field is true, then the filter
-		// will add a x-envoy-auth-failure-mode-allowed: true header to the data
-		// plane RPC.
-		appendFailureModeHeader(incomingMD, i.config.failureModeAllowHeaderAdd)
-		return newWrappedServerStream(metadata.NewIncomingContext(ctx, incomingMD), ss, nil), nil
+		return i.handleFailure(ss, incomingMD, fmt.Errorf("RPC denied due to an error calling the external authorization server: %v", err))
 	}
 
-	// When the external authorization server denies the RPC, we terminate the
-	// RPC immediately and return the status error and any configured response
-	// trailers to the client.
+	// When the external authorization server denies the RPC, we do not invoke
+	// the handler. Instead, we fail the RPC with the denied status, and send
+	// the denied response headers as trailers.
 	if resp.GetStatus().GetCode() != int32(codes.OK) {
-		deniedResp, ok := resp.GetHttpResponse().(*v3authpb.CheckResponse_DeniedResponse)
-		if !ok {
-			i.recordMetric(extAuthzServerDeniedRPCsMetric)
-			// If the status in the response is not OK, and the response does not
-			// contain a DeniedResponse message, we fail the RPC with
-			// PERMISSION_DENIED.
-			return nil, status.Errorf(codes.PermissionDenied, "extauthz: RPC denied by external authorization server")
-		}
+		return i.handleDeniedResponse(ss, resp, incomingMD)
+	}
+	return i.handleOkResponse(ss, resp, incomingMD)
+}
 
-		// Validate denied response headers.
-		if headers := deniedResp.DeniedResponse.GetHeaders(); len(headers) > 0 {
-			trailers := metadata.MD{}
-			if err := i.config.decoderHeaderMutationRules.ApplyAdditions(headers, trailers); err != nil {
-				i.recordMetric(extAuthzServerFailedRPCsMetric)
-				if !i.config.failureModeAllow {
-					return nil, status.Errorf(i.config.statusOnError, "extauthz: error applying header mutation rules on denied response: %v", err)
-				}
-				appendFailureModeHeader(incomingMD, i.config.failureModeAllowHeaderAdd)
-				return newWrappedServerStream(metadata.NewIncomingContext(ctx, incomingMD), ss, nil), nil
-			}
-			ss.SetTrailer(trailers)
-		}
-
-		i.recordMetric(extAuthzServerDeniedRPCsMetric)
-
-		// Compute the status to return to the caller based on the status returned
-		// by the external authorization server.
-		code := codes.PermissionDenied
-		if st := deniedResp.DeniedResponse.GetStatus(); st != nil {
-			code = grpcStatusCode(int32(st.GetCode()))
-		}
-		msg := "extauthz: RPC denied by external authorization server"
-		if text := resp.GetStatus().GetMessage(); text != "" {
-			msg = fmt.Sprintf("extauthz: RPC denied by external authorization server: %s", text)
-		}
-		return nil, status.Errorf(code, "%s", msg)
+// handleDeniedResponse handles cases where the external authorization server
+// denies the RPC.
+func (i *serverInterceptor) handleDeniedResponse(ss grpc.ServerStream, resp *v3authpb.CheckResponse, incomingMD metadata.MD) (grpc.ServerStream, error) {
+	st, trailers, err := i.deniedStatus(resp)
+	if err != nil {
+		// The authorization server denied the RPC, but the headers in its
+		// denied response are invalid or disallowed by the header mutation
+		// rules. Per gRFC A92, this is treated as a failure to call the
+		// authorization server, and the denied response is discarded. As a
+		// result, if failure_mode_allow is true, the RPC is passed to the
+		// handler even though the authorization server denied it.
+		// Otherwise, it fails with status_on_error.
+		return i.handleFailure(ss, incomingMD, err)
 	}
 
-	okResp, _ := resp.GetHttpResponse().(*v3authpb.CheckResponse_OkResponse)
-	if okResp != nil {
-		_, responseHeaders, err := applyHeaderMutations(
-			okResp.OkResponse,
-			incomingMD,
-			i.config,
-			func() { i.recordMetric(extAuthzServerFailedRPCsMetric) },
-			func() { i.recordMetric(extAuthzServerAllowedRPCsMetric) },
-		)
+	i.metrics.deniedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+
+	// Failing the RPC from the filter results in a Trailers-Only response, so
+	// the denied response headers are sent as trailers.
+	if len(trailers) > 0 {
+		ss.SetTrailer(trailers)
+	}
+	return nil, st.Err()
+}
+
+// handleOkResponse handles cases where the external authorization server
+// allows the RPC.
+func (i *serverInterceptor) handleOkResponse(ss grpc.ServerStream, resp *v3authpb.CheckResponse, incomingMD metadata.MD) (grpc.ServerStream, error) {
+	stream := ss
+	// If the response does not contain an OkResponse message despite having an
+	// OK status, the RPC proceeds on the original stream without any header
+	// mutations.
+	if okResp, ok := resp.GetHttpResponse().(*v3authpb.CheckResponse_OkResponse); ok && okResp.OkResponse != nil {
+		mutatedMD, respHeaders, err := i.applyHeaderMutations(okResp.OkResponse, incomingMD)
 		if err != nil {
-			return nil, err
+			return i.handleFailure(ss, incomingMD, err)
 		}
-		// Return a wrapped server stream with mutated incoming metadata and
-		// lazy response header injection for subsequent handlers.
-		return newWrappedServerStream(metadata.NewIncomingContext(ctx, incomingMD), ss, responseHeaders), nil
+		// Wrap the stream with a new context carrying the mutated incoming
+		// metadata. All subsequent Filters in the chain and the handler will
+		// see this new context. If valid response headers to add were
+		// specified by the external authorization server, the wrapped stream
+		// also adds them to the response headers of the RPC.
+		stream = newServerStream(ss, mutatedMD, respHeaders, i.config.decoderHeaderMutationRules)
 	}
 
-	// If the response does not contain an OkResponse message despite having
-	// an OK status, we proceed without making any header mutations.
-	i.recordMetric(extAuthzServerAllowedRPCsMetric)
-	return ss, nil
+	// The external authorization server allowed the RPC, with or without an
+	// ok_response.
+	i.metrics.allowedRPCs.Record(i.metricsRecorder, 1, i.metricLabels...)
+	return stream, nil
 }
 
-// wrappedServerTransportStream wraps grpc.ServerTransportStream to apply
-// ext_authz response header mutations when a unary handler calls grpc.SendHeader.
-type wrappedServerTransportStream struct {
-	grpc.ServerTransportStream
-	setResponseHeaders func()
-}
-
-func (w *wrappedServerTransportStream) SendHeader(md metadata.MD) error {
-	w.setResponseHeaders()
-	return w.ServerTransportStream.SendHeader(md)
-}
-
-// wrappedServerStream is a wrapper around grpc.ServerStream that provides the
-// mutated incoming metadata context to downstream handlers and applies
-// response header mutations returned by the external authorization server when
-// headers or messages are sent on the stream.
-type wrappedServerStream struct {
+// serverStream is a wrapper around grpc.ServerStream that provides the
+// incoming metadata mutated by the external authorization server to the
+// subsequent filters and to the handler, and adds the response headers
+// specified by the external authorization server to the response headers of
+// the RPC.
+//
+// The response headers are added right before the handler sets non-empty
+// response headers, sends the response headers, or sends the first message,
+// whichever happens first. This way, they are not added to a Trailers-Only
+// response, which the RPC results in when the handler does none of these.
+//
+// TODO: Per gRFC A92, the response headers to add should be applied to the
+// trailers of a Trailers-Only response instead. This needs a way to intercept
+// the trailers when the handler returns.
+//
+// Unlike on the client side, the response headers set by the handler are not
+// available to the filter. The response headers to add are therefore applied
+// to an initially empty set of headers, which is then merged with the headers
+// set by the handler. As a result, append actions that depend on the headers
+// already present (e.g. OVERWRITE_IF_EXISTS) do not take the headers set by
+// the handler into account.
+type serverStream struct {
 	grpc.ServerStream
-	// ctx is the wrapped incoming context containing mutated incoming request
-	// metadata as well as a wrapped ServerTransportStream to intercept response
-	// headers sent by unary handlers via grpc.SendHeader.
+	// ctx is the context of the stream, carrying the mutated incoming
+	// metadata. If there are response headers to add, it also carries a
+	// serverTransportStream wrapping the one of the underlying stream.
 	ctx context.Context
-	// responseHeaders holds the validated response headers returned by the
-	// external authorization server to be sent with the server's response.
-	responseHeaders metadata.MD
-	// headerOnce ensures response headers are applied to the underlying stream
-	// at most once.
+	// responseHeadersToAdd holds the response headers specified by the external
+	// authorization server to be added to the server's response headers.
+	responseHeadersToAdd []*v3corepb.HeaderValueOption
+	// mutationRules defines the rules governing which headers may be added or
+	// modified.
+	mutationRules httpfilter.HeaderMutationRules
+
+	// headerOnce ensures that the response headers to add are set on the
+	// underlying stream only once.
 	headerOnce sync.Once
 }
 
-// Context returns the context of the stream containing mutated incoming
-// request metadata and the wrapped ServerTransportStream.
-func (w *wrappedServerStream) Context() context.Context {
-	return w.ctx
+// newServerStream returns a serverStream wrapping ss, whose context carries
+// incomingMD as the incoming metadata of the RPC, and which adds
+// responseHeadersToAdd, if any, to the response headers of the RPC.
+func newServerStream(ss grpc.ServerStream, incomingMD metadata.MD, responseHeadersToAdd []*v3corepb.HeaderValueOption, mutationRules httpfilter.HeaderMutationRules) *serverStream {
+	s := &serverStream{
+		ServerStream:         ss,
+		responseHeadersToAdd: responseHeadersToAdd,
+		mutationRules:        mutationRules,
+	}
+	ctx := metadata.NewIncomingContext(ss.Context(), incomingMD)
+	// grpc.SetHeader and grpc.SendHeader, typically used by unary handlers,
+	// act on the ServerTransportStream in the context instead of the
+	// grpc.ServerStream, so it has to be wrapped as well for the response
+	// headers to be added. This is done only if there are response headers to
+	// add, since grpc.SetSendCompressor and grpc.ClientSupportedCompressors do
+	// not work with a wrapped ServerTransportStream.
+	if len(responseHeadersToAdd) > 0 {
+		if sts := grpc.ServerTransportStreamFromContext(ctx); sts != nil {
+			ctx = grpc.NewContextWithServerTransportStream(ctx, &serverTransportStream{ServerTransportStream: sts, stream: s})
+		}
+	}
+	s.ctx = ctx
+	return s
 }
 
-// setResponseHeaders applies response header to the underlying stream
-// via SetHeader before headers or messages are sent.
-func (w *wrappedServerStream) setResponseHeaders() {
-	w.headerOnce.Do(func() {
-		if len(w.responseHeaders) > 0 {
-			w.ServerStream.SetHeader(w.responseHeaders)
-		}
+// Context returns the context of the stream, carrying the incoming metadata
+// mutated by the external authorization server.
+func (s *serverStream) Context() context.Context {
+	return s.ctx
+}
+
+// addResponseHeaders sets the response headers specified by the external
+// authorization server, if any, on the underlying stream. It does so only
+// once, no matter how many times it is called.
+func (s *serverStream) addResponseHeaders() {
+	if len(s.responseHeadersToAdd) == 0 {
+		return
+	}
+	s.headerOnce.Do(func() {
+		md := metadata.MD{}
+		// Since response headers to add were validated in InterceptRPC before
+		// wrapping the stream, ApplyAdditions will not fail here.
+		s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, md)
+		s.ServerStream.SetHeader(md)
 	})
 }
 
-// SendHeader applies response header mutations before delegating to the
-// underlying ServerStream.SendHeader.
-func (w *wrappedServerStream) SendHeader(md metadata.MD) error {
-	w.setResponseHeaders()
-	return w.ServerStream.SendHeader(md)
+// SetHeader sets the response headers of the RPC, after adding the response
+// headers specified by the external authorization server, if any.
+func (s *serverStream) SetHeader(md metadata.MD) error {
+	// Setting empty response headers does not cause response headers to be
+	// sent, so the RPC may still result in a Trailers-Only response.
+	if md.Len() > 0 {
+		s.addResponseHeaders()
+	}
+	return s.ServerStream.SetHeader(md)
 }
 
-// SendMsg applies response header mutations before sending the first message
-// on the underlying stream.
-func (w *wrappedServerStream) SendMsg(m any) error {
-	w.setResponseHeaders()
-	return w.ServerStream.SendMsg(m)
+// SendHeader sends the response headers of the RPC, after adding the response
+// headers specified by the external authorization server, if any.
+func (s *serverStream) SendHeader(md metadata.MD) error {
+	s.addResponseHeaders()
+	return s.ServerStream.SendHeader(md)
 }
 
-// newWrappedServerStream creates a wrappedServerStream with the provided
-// stream, context, and response headers to apply. If a ServerTransportStream
-// is present in the incoming context, it is wrapped so that unary RPC handlers
-// calling grpc.SendHeader will also trigger ext_authz response header mutations.
-func newWrappedServerStream(ctx context.Context, ss grpc.ServerStream, responseHeaders metadata.MD) *wrappedServerStream {
-	w := &wrappedServerStream{
-		ServerStream:    ss,
-		responseHeaders: responseHeaders,
+// SendMsg sends a message, after adding the response headers specified by the
+// external authorization server, if any, since the response headers are sent
+// along with the first message if they were not sent before.
+func (s *serverStream) SendMsg(m any) error {
+	s.addResponseHeaders()
+	return s.ServerStream.SendMsg(m)
+}
+
+// serverTransportStream is a wrapper around grpc.ServerTransportStream that
+// adds the response headers specified by the external authorization server
+// when the handler sets or sends response headers via grpc.SetHeader or
+// grpc.SendHeader.
+type serverTransportStream struct {
+	grpc.ServerTransportStream
+	// stream is the serverStream that the response headers specified by the
+	// external authorization server are added through.
+	stream *serverStream
+}
+
+func (s *serverTransportStream) SetHeader(md metadata.MD) error {
+	// Setting empty response headers does not cause response headers to be
+	// sent, so the RPC may still result in a Trailers-Only response.
+	if md.Len() > 0 {
+		s.stream.addResponseHeaders()
 	}
-	if sts := grpc.ServerTransportStreamFromContext(ctx); sts != nil {
-		ctx = grpc.NewContextWithServerTransportStream(ctx, &wrappedServerTransportStream{
-			ServerTransportStream: sts,
-			setResponseHeaders:    w.setResponseHeaders,
-		})
+	return s.ServerTransportStream.SetHeader(md)
+}
+
+func (s *serverTransportStream) SendHeader(md metadata.MD) error {
+	s.stream.addResponseHeaders()
+	return s.ServerTransportStream.SendHeader(md)
+}
+
+// peerAttributes returns the source and destination peers to send in the
+// CheckRequest for the RPC with the given ctx, which are the two ends of the
+// connection that the RPC came in on. Per gRFC A92:
+//   - The addresses are the remote and local addresses of the connection.
+//   - If TLS is used, the principals are derived from the certificates
+//     presented by the client, if any, and by the server.
+//   - The certificate presented by the client is included in the source peer
+//     only if includePeerCertificate is true.
+func peerAttributes(ctx context.Context, includePeerCertificate bool) (source, destination *v3authpb.AttributeContext_Peer) {
+	source, destination = &v3authpb.AttributeContext_Peer{}, &v3authpb.AttributeContext_Peer{}
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return source, destination
 	}
-	w.ctx = ctx
-	return w
+	source.Address = socketAddress(p.Addr)
+	destination.Address = socketAddress(p.LocalAddr)
+
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return source, destination
+	}
+	if certs := tlsInfo.State.PeerCertificates; len(certs) > 0 {
+		source.Principal = principalFromCert(certs[0])
+		if includePeerCertificate {
+			source.Certificate = urlEncodedCertificate(certs[0])
+		}
+	}
+	// localPrincipalFromAuthInfo extracts the local principal from the server
+	// certificate on Go 1.27+; it returns an empty string on older Go versions
+	// where local certificates are not exposed.
+	destination.Principal = localPrincipalFromAuthInfo(tlsInfo)
+	return source, destination
+}
+
+// socketAddress converts addr to a socket address proto, with the IP address
+// and the port in separate fields. If addr is not of the form "host:port", it
+// is set as the address as is. It returns nil if addr is nil.
+func socketAddress(addr net.Addr) *v3corepb.Address {
+	if addr == nil {
+		return nil
+	}
+	sa := &v3corepb.SocketAddress{Address: addr.String()}
+	if host, port, err := net.SplitHostPort(addr.String()); err == nil {
+		if p, err := strconv.ParseUint(port, 10, 16); err == nil {
+			sa.Address = host
+			sa.PortSpecifier = &v3corepb.SocketAddress_PortValue{PortValue: uint32(p)}
+		}
+	}
+	return &v3corepb.Address{Address: &v3corepb.Address_SocketAddress{SocketAddress: sa}}
 }
 
 // principalFromCert extracts the principal from the given certificate. This
@@ -1079,6 +1238,19 @@ func principalFromCert(cert *x509.Certificate) string {
 		return cert.DNSNames[0]
 	}
 	return cert.Subject.String()
+}
+
+// urlEncodedCertificate returns cert in the format of the certificate field
+// of a peer in the CheckRequest: PEM encoded, and then URL encoded.
+func urlEncodedCertificate(cert *x509.Certificate) string {
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	// url.QueryEscape encodes spaces as "+", whereas Envoy percent-encodes
+	// them in this field. Encode them as "%20" as well, so that the
+	// certificate is decoded correctly whether or not the external
+	// authorization server treats "+" as an encoded space. The "+" characters
+	// of the PEM encoding itself are encoded as "%2B" by url.QueryEscape, so
+	// only encoded spaces are replaced here.
+	return strings.ReplaceAll(url.QueryEscape(string(pemBytes)), "+", "%20")
 }
 
 // grpcStatusCode converts an HTTP status code to a gRPC status code using the

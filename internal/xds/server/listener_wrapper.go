@@ -29,16 +29,15 @@ import (
 
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/connectivity"
+	estats "google.golang.org/grpc/experimental/stats"
 	"google.golang.org/grpc/grpclog"
+	internalbackoff "google.golang.org/grpc/internal/backoff"
+	internalgrpclog "google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/xds/bootstrap"
 	"google.golang.org/grpc/internal/xds/clients/xdsclient"
 	"google.golang.org/grpc/internal/xds/httpfilter"
 	"google.golang.org/grpc/internal/xds/xdsclient/xdsresource"
-
-	estats "google.golang.org/grpc/experimental/stats"
-	internalbackoff "google.golang.org/grpc/internal/backoff"
-	internalgrpclog "google.golang.org/grpc/internal/grpclog"
 )
 
 var (
@@ -77,7 +76,8 @@ type ListenerWrapperParams struct {
 	XDSClient XDSClient
 	// ModeCallback is the callback to invoke when the serving mode changes.
 	ModeCallback ServingModeCallback
-	// MetricsRecorder is the metrics recorder to capture metrics for the server.
+	// MetricsRecorder is the metrics recorder passed to the HTTP filters
+	// instantiated for this listener.
 	MetricsRecorder estats.MetricsRecorder
 }
 

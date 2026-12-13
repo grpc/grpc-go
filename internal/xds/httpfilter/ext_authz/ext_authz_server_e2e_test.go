@@ -19,16 +19,23 @@
 package extauthz_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"strconv"
+	"net/url"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/uuid"
@@ -36,16 +43,19 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/internal/grpcsync"
+	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/stubserver"
 	"google.golang.org/grpc/internal/testutils"
 	"google.golang.org/grpc/internal/testutils/xds/e2e"
 	"google.golang.org/grpc/internal/testutils/xds/e2e/setup"
 	"google.golang.org/grpc/internal/xds/bootstrap"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/testdata"
 	"google.golang.org/grpc/xds"
+	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -56,11 +66,10 @@ import (
 	teststats "google.golang.org/grpc/internal/testutils/stats"
 
 	mutationpb "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
-	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3listenerpb "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	v3routepb "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	v3extauthzfilterpb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
-	v3routerpb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	v3httppb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	v3authpb "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	matcherpb "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
@@ -70,218 +79,199 @@ import (
 	testpb "google.golang.org/grpc/interop/grpc_testing"
 )
 
-// acceptNotifyingListener wraps a listener and notifies users when a server
-// calls the Listener.Accept() method. This can be used to ensure that the
-// server is ready before requests are sent to it.
-type acceptNotifyingListener struct {
-	net.Listener
-	serverReady grpcsync.Event
+// startServerSideTestAuthzServer is like startTestAuthzServer, but enables the
+// ext_authz filter through the server-side environment variable only.
+func startServerSideTestAuthzServer(t *testing.T, checkFunc func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error)) string {
+	t.Helper()
+	return startTestAuthzServerWithEnv(t, &envconfig.XDSServerExtAuthzEnabled, checkFunc)
 }
 
-func (l *acceptNotifyingListener) Accept() (net.Conn, error) {
-	l.serverReady.Fire()
-	return l.Listener.Accept()
-}
-
-// hostPortFromListener extracts the host string and uint32 port from the
-// listener's address.
-func hostPortFromListener(lis net.Listener) (string, uint32, error) {
-	host, p, err := net.SplitHostPort(lis.Addr().String())
-	if err != nil {
-		return "", 0, fmt.Errorf("net.SplitHostPort(%s) failed: %v", lis.Addr().String(), err)
-	}
-	port, err := strconv.ParseInt(p, 10, 32)
-	if err != nil {
-		return "", 0, fmt.Errorf("strconv.ParseInt(%s, 10, 32) failed: %v", p, err)
-	}
-	return host, uint32(port), nil
-}
-
-// buildServerListener creates an inbound xDS Listener resource configured with
-// the specified host, port, HTTP filters, and virtual hosts.
-func buildServerListener(t *testing.T, host string, port uint32, httpFilters []*v3httppb.HttpFilter, vhs []*v3routepb.VirtualHost) *v3listenerpb.Listener {
+// testServerListener returns an xDS Listener resource for an xDS-enabled
+// server listening on host:port, with the given HTTP filters configured, in
+// order, ahead of the router filter. If vhs is non-empty, it replaces the
+// default virtual host of the listener, which routes all RPCs.
+func testServerListener(t *testing.T, host string, port uint32, secLevel e2e.SecurityLevel, filters []*v3httppb.HttpFilter, vhs []*v3routepb.VirtualHost) *v3listenerpb.Listener {
 	t.Helper()
 
-	return &v3listenerpb.Listener{
-		Name: fmt.Sprintf(e2e.ServerListenerResourceNameTemplate, net.JoinHostPort(host, strconv.Itoa(int(port)))),
-		Address: &v3corepb.Address{
-			Address: &v3corepb.Address_SocketAddress{
-				SocketAddress: &v3corepb.SocketAddress{
-					Address: host,
-					PortSpecifier: &v3corepb.SocketAddress_PortValue{
-						PortValue: port,
-					},
-				},
-			},
-		},
-		FilterChains: []*v3listenerpb.FilterChain{
-			{
-				Name: "v4-wildcard",
-				FilterChainMatch: &v3listenerpb.FilterChainMatch{
-					PrefixRanges: []*v3corepb.CidrRange{
-						{
-							AddressPrefix: "0.0.0.0",
-							PrefixLen: &wrapperspb.UInt32Value{
-								Value: uint32(0),
-							},
-						},
-					},
-					SourceType: v3listenerpb.FilterChainMatch_SAME_IP_OR_LOOPBACK,
-					SourcePrefixRanges: []*v3corepb.CidrRange{
-						{
-							AddressPrefix: "0.0.0.0",
-							PrefixLen: &wrapperspb.UInt32Value{
-								Value: uint32(0),
-							},
-						},
-					},
-				},
-				Filters: []*v3listenerpb.Filter{
-					{
-						Name: "filter-1",
-						ConfigType: &v3listenerpb.Filter_TypedConfig{
-							TypedConfig: testutils.MarshalAny(t, &v3httppb.HttpConnectionManager{
-								HttpFilters: httpFilters,
-								RouteSpecifier: &v3httppb.HttpConnectionManager_RouteConfig{
-									RouteConfig: &v3routepb.RouteConfiguration{
-										Name:         "routeName",
-										VirtualHosts: vhs,
-									},
-								},
-							}),
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-// setupXDSListenerAndClient starts an xDS management server and a gRPC server,
-// configures the management server with an inbound listener containing the
-// specified httpFilters, dials the server using xDS, waits for the server to
-// enter SERVING mode, and returns a ClientConn.
-func setupXDSListenerAndClient(t *testing.T, stub *stubserver.StubServer, httpFilters ...*v3httppb.HttpFilter) *grpc.ClientConn {
-	return setupXDSListenerAndClientWithServerOptions(t, stub, nil, httpFilters...)
-}
-
-func setupXDSListenerAndClientWithServerOptions(t *testing.T, stub *stubserver.StubServer, serverOpts []grpc.ServerOption, httpFilters ...*v3httppb.HttpFilter) *grpc.ClientConn {
-	t.Helper()
-
-	mgmtServer, nodeID, bootstrapContents, xdsResolver := setup.ManagementServerAndResolver(t)
-
-	servingCh := make(chan struct{})
-	servingModeOpt := xds.ServingModeCallback(func(_ net.Addr, args xds.ServingModeChangeArgs) {
-		if args.Mode == connectivity.ServingModeServing {
-			select {
-			case <-servingCh:
-			default:
-				close(servingCh)
+	lis := e2e.DefaultServerListener(host, port, secLevel, "routeName")
+	for _, fc := range lis.GetFilterChains() {
+		for _, f := range fc.GetFilters() {
+			hcm := new(v3httppb.HttpConnectionManager)
+			if err := f.GetTypedConfig().UnmarshalTo(hcm); err != nil {
+				t.Fatalf("Failed to unmarshal HttpConnectionManager: %v", err)
 			}
+			hcm.HttpFilters = slices.Concat(filters, hcm.HttpFilters)
+			if len(vhs) > 0 {
+				hcm.GetRouteConfig().VirtualHosts = vhs
+			}
+			f.ConfigType = &v3listenerpb.Filter_TypedConfig{TypedConfig: testutils.MarshalAny(t, hcm)}
+		}
+	}
+	return lis
+}
+
+// testServerParams wraps the arguments to be passed to
+// setupTestServerWithParams.
+type testServerParams struct {
+	// mgmtServer is the xDS management server to configure with the xDS
+	// resources for the server and the client.
+	mgmtServer *e2e.ManagementServer
+	// nodeID is the node ID used by the server and the client when talking to
+	// the management server.
+	nodeID string
+	// bootstrapContents is the bootstrap configuration of the server.
+	bootstrapContents []byte
+	// resolverBuilder is the xDS resolver of the client.
+	resolverBuilder resolver.Builder
+	// secLevel is the security configuration of the connections between the
+	// client and the server.
+	secLevel e2e.SecurityLevel
+	// filters are the HTTP filters to configure on the server-side listener,
+	// in order, ahead of the router filter.
+	filters []*v3httppb.HttpFilter
+	// virtualHosts are the virtual hosts to configure on the server-side
+	// listener. If empty, a virtual host that routes all RPCs is configured.
+	virtualHosts []*v3routepb.VirtualHost
+	// backend is the test service backend to start as an xDS-enabled server.
+	// It must not have been started.
+	backend *stubserver.StubServer
+	// serverOpts are additional server options for the xDS-enabled server.
+	serverOpts []grpc.ServerOption
+}
+
+// setupTestServer starts the given test service backend as an xDS-enabled
+// server, configures the management server with xDS resources that include
+// the ext_authz filter on the server-side listener, and creates a new gRPC
+// client for the server that is closed when the test completes. It returns
+// once the server is serving, and fails the test on any error.
+func setupTestServer(t *testing.T, authServerAddr string, extAuthzConfig *v3extauthzfilterpb.ExtAuthz, backend *stubserver.StubServer, opts ...grpc.ServerOption) *grpc.ClientConn {
+	t.Helper()
+	return setupTestServerWithFilters(t, []*v3httppb.HttpFilter{extAuthzHTTPFilter(authServerAddr, extAuthzConfig)}, backend, opts...)
+}
+
+// setupTestServerWithFilters is like setupTestServer, but configures the given
+// HTTP filters, in order, ahead of the router filter.
+func setupTestServerWithFilters(t *testing.T, filters []*v3httppb.HttpFilter, backend *stubserver.StubServer, opts ...grpc.ServerOption) *grpc.ClientConn {
+	t.Helper()
+	mgmtServer, nodeID, bootstrapContents, resolverBuilder := setup.ManagementServerAndResolver(t)
+	return setupTestServerWithParams(t, testServerParams{
+		mgmtServer:        mgmtServer,
+		nodeID:            nodeID,
+		bootstrapContents: bootstrapContents,
+		resolverBuilder:   resolverBuilder,
+		filters:           filters,
+		backend:           backend,
+		serverOpts:        opts,
+	})
+}
+
+// setupTestServerWithParams is like setupTestServerWithFilters, but lets the
+// caller choose the management server and the bootstrap configuration, as well
+// as the security configuration and the virtual hosts of the server-side
+// listener.
+func setupTestServerWithParams(t *testing.T, p testServerParams) *grpc.ClientConn {
+	t.Helper()
+
+	// The server closes the connections that it accepts until it enters
+	// SERVING mode, so RPCs must not be made before then.
+	servingCh := make(chan struct{})
+	var servingOnce sync.Once
+	cc := startTestServerWithParams(t, p, func(args xds.ServingModeChangeArgs) {
+		if args.Mode == connectivity.ServingModeServing {
+			servingOnce.Do(func() { close(servingCh) })
 		}
 	})
 
-	// Configure xDS credentials to be used on the server-side.
-	creds, err := xdscreds.NewServerCredentials(xdscreds.ServerOptions{
-		FallbackCreds: insecure.NewCredentials(),
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	select {
+	case <-servingCh:
+	case <-ctx.Done():
+		t.Fatalf("Timeout when waiting for the server to enter SERVING mode")
+	}
+	return cc
+}
+
+// startTestServerWithParams is like setupTestServerWithParams, but returns
+// without waiting for the server to be serving. It invokes modeCallback for
+// every serving mode change reported by the server.
+func startTestServerWithParams(t *testing.T, p testServerParams, modeCallback func(xds.ServingModeChangeArgs)) *grpc.ClientConn {
+	t.Helper()
+
+	servingModeOpt := xds.ServingModeCallback(func(_ net.Addr, args xds.ServingModeChangeArgs) {
+		modeCallback(args)
 	})
+
+	// Configure xDS credentials to be used on the server side.
+	creds, err := xdscreds.NewServerCredentials(xdscreds.ServerOptions{FallbackCreds: insecure.NewCredentials()})
 	if err != nil {
-		t.Fatalf("xdscreds.NewServerCredentials failed: %v", err)
+		t.Fatalf("Failed to create server-side xDS credentials: %v", err)
 	}
-
-	sOpts := append([]grpc.ServerOption{
-		grpc.Creds(creds),
-		servingModeOpt,
-		xds.BootstrapContentsForTesting(bootstrapContents),
-	}, serverOpts...)
-
-	if stub.S, err = xds.NewGRPCServer(sOpts...); err != nil {
-		t.Fatalf("Failed to create xDS enabled server: %v", err)
+	sopts := append([]grpc.ServerOption{grpc.Creds(creds), servingModeOpt, xds.BootstrapContentsForTesting(p.bootstrapContents)}, p.serverOpts...)
+	server, err := xds.NewGRPCServer(sopts...)
+	if err != nil {
+		t.Fatalf("Failed to create an xDS-enabled gRPC server: %v", err)
 	}
-
 	lis, err := testutils.LocalTCPListener()
 	if err != nil {
 		t.Fatalf("LocalTCPListener() failed: %v", err)
 	}
-	readyLis := &acceptNotifyingListener{
-		Listener:    lis,
-		serverReady: *grpcsync.NewEvent(),
-	}
-	stub.Listener = readyLis
-	stubserver.StartTestService(t, stub)
-	t.Cleanup(stub.S.Stop)
+	p.backend.S = server
+	p.backend.Listener = lis
+	stubserver.StartTestService(t, p.backend)
+	t.Cleanup(p.backend.Stop)
 
-	// Wait for the server to start running.
-	select {
-	case <-readyLis.serverReady.Done():
-	case <-time.After(defaultTestTimeout):
-		t.Fatalf("Timed out waiting for server listener to accept")
-	}
-
-	host, port, err := hostPortFromListener(lis)
+	host, _, err := net.SplitHostPort(lis.Addr().String())
 	if err != nil {
-		t.Fatalf("hostPortFromListener failed: %v", err)
+		t.Fatalf("Failed to parse the address %q of the server: %v", lis.Addr(), err)
 	}
-
-	filters := make([]*v3httppb.HttpFilter, 0, len(httpFilters)+1)
-	filters = append(filters, httpFilters...)
-	filters = append(filters, e2e.HTTPFilter("router", &v3routerpb.Router{}))
-
-	vhs := []*v3routepb.VirtualHost{
-		{
-			Domains: []string{"*"},
-			Routes: []*v3routepb.Route{
-				{
-					Match: &v3routepb.RouteMatch{
-						PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: "/"},
-					},
-					Action: &v3routepb.Route_NonForwardingAction{},
-				},
-			},
-		},
-	}
+	port := testutils.ParsePort(t, lis.Addr().String())
 
 	const serviceName = "service-name"
 	resources := e2e.DefaultClientResources(e2e.ResourceParams{
 		DialTarget: serviceName,
-		NodeID:     nodeID,
+		NodeID:     p.nodeID,
 		Host:       host,
 		Port:       port,
-		SecLevel:   e2e.SecurityLevelNone,
+		SecLevel:   p.secLevel,
 	})
-
-	inboundLis := buildServerListener(t, host, port, filters, vhs)
-	resources.Listeners = append(resources.Listeners, inboundLis)
+	resources.Listeners = append(resources.Listeners, testServerListener(t, host, port, p.secLevel, p.filters, p.virtualHosts))
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
-	if err := mgmtServer.Update(ctx, resources); err != nil {
-		t.Fatalf("mgmtServer.Update() failed: %v", err)
+	if err := p.mgmtServer.Update(ctx, resources); err != nil {
+		t.Fatalf("Failed to update management server with resources: %v", err)
 	}
 
-	clientCreds, err := xdscreds.NewClientCredentials(xdscreds.ClientOptions{
-		FallbackCreds: insecure.NewCredentials(),
-	})
+	// Configure xDS credentials to be used on the client side.
+	clientCreds, err := xdscreds.NewClientCredentials(xdscreds.ClientOptions{FallbackCreds: insecure.NewCredentials()})
 	if err != nil {
-		t.Fatalf("xdscreds.NewClientCredentials failed: %v", err)
+		t.Fatalf("Failed to create client-side xDS credentials: %v", err)
 	}
-
-	cc, err := grpc.NewClient(fmt.Sprintf("xds:///%s", serviceName), grpc.WithTransportCredentials(clientCreds), grpc.WithResolvers(xdsResolver))
+	cc, err := grpc.NewClient("xds:///"+serviceName, grpc.WithTransportCredentials(clientCreds), grpc.WithResolvers(p.resolverBuilder))
 	if err != nil {
-		t.Fatalf("grpc.NewClient failed: %v", err)
+		t.Fatalf("Failed to create a gRPC client: %v", err)
 	}
 	t.Cleanup(func() { cc.Close() })
-
-	select {
-	case <-servingCh:
-	case <-time.After(defaultTestTimeout):
-		t.Fatalf("Timed out waiting for server to enter SERVING mode")
-	}
-
 	return cc
 }
 
-// Test verifies the scenarios where external authorization is not enabled on the server.
+// tcpSocketAddress returns the socket address proto expected in a CheckRequest
+// for the given address, which must be a TCP address.
+func tcpSocketAddress(t *testing.T, addr net.Addr) *corepb.Address {
+	t.Helper()
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("Address %v is of type %T, want *net.TCPAddr", addr, addr)
+	}
+	return &corepb.Address{Address: &corepb.Address_SocketAddress{SocketAddress: &corepb.SocketAddress{
+		Address:       tcpAddr.IP.String(),
+		PortSpecifier: &corepb.SocketAddress_PortValue{PortValue: uint32(tcpAddr.Port)},
+	}}}
+}
+
+// Test verifies the scenarios where external authorization is not enabled on
+// the server.
 func (s) TestServerExtAuthz_FilterNotEnabled(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -309,22 +299,21 @@ func (s) TestServerExtAuthz_FilterNotEnabled(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			backend, _, _ := startTestServiceBackend(t)
-			var checkCalled atomic.Bool
-			authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-				checkCalled.Store(true)
+			backend, _, _ := newTestServiceBackend(t, nil)
+			var checkCount atomic.Int32
+			authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				checkCount.Add(1)
 				return &v3authpb.CheckResponse{Status: &statuspb.Status{Code: int32(codes.OK)}}, nil
 			})
-			defer stopAuth()
 
 			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-				FilterEnabled: &v3corepb.RuntimeFractionalPercent{
+				FilterEnabled: &corepb.RuntimeFractionalPercent{
 					DefaultValue: &v3typepb.FractionalPercent{
 						Numerator:   0,
 						Denominator: v3typepb.FractionalPercent_HUNDRED,
 					},
 				},
-				DenyAtDisable: &v3corepb.RuntimeFeatureFlag{
+				DenyAtDisable: &corepb.RuntimeFeatureFlag{
 					DefaultValue: wrapperspb.Bool(tt.denyAtDisable),
 				},
 			}
@@ -333,99 +322,51 @@ func (s) TestServerExtAuthz_FilterNotEnabled(t *testing.T) {
 					Code: v3typepb.StatusCode(tt.statusOnError),
 				}
 			}
-			cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+
+			cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
 
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 			defer cancel()
 
-			makeUnaryRPC(ctx, t, cc, tt.wantCode, nil, nil, nil)
-			makeStreamingRPC(ctx, t, cc, tt.wantCode, nil, nil, nil)
+			verifyUnaryRPC(ctx, t, cc, tt.wantCode, nil, nil, nil, nil)
+			makeStreamingRPC(ctx, t, cc, tt.wantCode, nil, nil, nil, nil)
+
+			if got := checkCount.Load(); got != 0 {
+				t.Fatalf("External authorization server received %d Check RPCs when the filter is not enabled, want 0", got)
+			}
 		})
 	}
 }
 
-// Test verifies the scenarios where the external authorization RPC times out
-// because the configured server timeout is very low.
-func (s) TestServerExtAuthz_AuthzRPC_Timeout(t *testing.T) {
-	tests := []struct {
-		name                      string
-		failureModeAllow          bool
-		failureModeAllowHeaderAdd bool
-		statusOnError             int32
-		wantCode                  codes.Code
-		wantHeaders               metadata.MD
+// Test verifies the scenarios where the call to the external authorization
+// server fails, either because the server returns an error or because the
+// call exceeds the configured timeout. If failure_mode_allow is false, the
+// data plane RPC fails with the status derived from status_on_error.
+// Otherwise, the data plane RPC is allowed, and the
+// x-envoy-auth-failure-mode-allowed header is added if
+// failure_mode_allow_header_add is true.
+func (s) TestServerExtAuthz_AuthzRPC_Failure(t *testing.T) {
+	authzFailures := []struct {
+		name               string
+		checkFunc          func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error)
+		grpcServiceTimeout *durationpb.Duration
 	}{
 		{
-			name:             "FailureModeAllow_False_StatusCodeOnError_Default",
-			failureModeAllow: false,
-			statusOnError:    0, // Use default status code (403 Forbidden -> codes.PermissionDenied).
-			wantCode:         codes.PermissionDenied,
+			name: "AuthzServer_Error",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return nil, status.Error(codes.Internal, "internal server error")
+			},
 		},
 		{
-			name:             "FailureModeAllow_False_StatusCodeOnError_Unauthorized",
-			failureModeAllow: false,
-			statusOnError:    http.StatusUnauthorized, // Unauthorized (401) translates to codes.Unauthenticated.
-			wantCode:         codes.Unauthenticated,
-		},
-		{
-			name:             "FailureModeAllow_True",
-			failureModeAllow: true,
-			wantCode:         codes.OK,
-			wantHeaders:      metadata.Pairs(":authority", "service-name"),
-		},
-		{
-			name:                      "FailureModeAllow_True_HeaderAdd",
-			failureModeAllow:          true,
-			failureModeAllowHeaderAdd: true,
-			wantCode:                  codes.OK,
-			wantHeaders:               metadata.Pairs(":authority", "service-name", "x-envoy-auth-failure-mode-allowed", "true"),
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
-			authAddr, stopAuth := startTestAuthServer(t, func(ctx context.Context, _ *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+			name: "AuthzServer_Timeout",
+			checkFunc: func(ctx context.Context, _ *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				// Wait until context is done to simulate a timeout on the ext_authz RPC.
 				<-ctx.Done()
 				return nil, ctx.Err()
-			})
-			defer stopAuth()
-
-			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-				Services: &v3extauthzfilterpb.ExtAuthz_GrpcService{
-					GrpcService: &v3corepb.GrpcService{
-						Timeout: durationpb.New(defaultTestShortTimeout),
-					},
-				},
-				FailureModeAllow:          tt.failureModeAllow,
-				FailureModeAllowHeaderAdd: tt.failureModeAllowHeaderAdd,
-				FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-					DefaultValue: &v3typepb.FractionalPercent{
-						Numerator:   100,
-						Denominator: v3typepb.FractionalPercent_HUNDRED,
-					},
-				},
-			}
-			if tt.statusOnError != 0 {
-				extAuthzCfg.StatusOnError = &v3typepb.HttpStatus{
-					Code: v3typepb.StatusCode(tt.statusOnError),
-				}
-			}
-
-			cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-
-			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-			defer cancel()
-
-			makeUnaryRPC(ctx, t, cc, tt.wantCode, nil, gotUnaryMD, tt.wantHeaders)
-			makeStreamingRPC(ctx, t, cc, tt.wantCode, nil, gotStreamingMD, tt.wantHeaders)
-		})
+			},
+			grpcServiceTimeout: durationpb.New(defaultTestShortTimeout),
+		},
 	}
-}
-
-// Test verifies scenarios where the external authorization RPC fails
-// (returns an error).
-func (s) TestServerExtAuthz_AuthzRPC_Failure(t *testing.T) {
 	tests := []struct {
 		name                      string
 		failureModeAllow          bool
@@ -460,42 +401,41 @@ func (s) TestServerExtAuthz_AuthzRPC_Failure(t *testing.T) {
 			wantHeaders:               metadata.Pairs(":authority", "service-name", "x-envoy-auth-failure-mode-allowed", "true"),
 		},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
-			authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-				return nil, status.Error(codes.Internal, "internal server error")
-			})
-			defer stopAuth()
+	for _, failure := range authzFailures {
+		t.Run(failure.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
+					authAddr := startServerSideTestAuthzServer(t, failure.checkFunc)
 
-			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-				FailureModeAllow:          tt.failureModeAllow,
-				FailureModeAllowHeaderAdd: tt.failureModeAllowHeaderAdd,
-				FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-					DefaultValue: &v3typepb.FractionalPercent{
-						Numerator:   100,
-						Denominator: v3typepb.FractionalPercent_HUNDRED,
-					},
-				},
+					extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
+						Services: &v3extauthzfilterpb.ExtAuthz_GrpcService{
+							GrpcService: &corepb.GrpcService{Timeout: failure.grpcServiceTimeout},
+						},
+						FailureModeAllow:          tt.failureModeAllow,
+						FailureModeAllowHeaderAdd: tt.failureModeAllowHeaderAdd,
+					}
+					if tt.statusOnError != 0 {
+						extAuthzCfg.StatusOnError = &v3typepb.HttpStatus{
+							Code: v3typepb.StatusCode(tt.statusOnError),
+						}
+					}
+
+					cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
+					ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+					defer cancel()
+
+					verifyUnaryRPC(ctx, t, cc, tt.wantCode, nil, nil, gotUnaryMD, tt.wantHeaders)
+					makeStreamingRPC(ctx, t, cc, tt.wantCode, nil, nil, gotStreamingMD, tt.wantHeaders)
+				})
 			}
-			if tt.statusOnError != 0 {
-				extAuthzCfg.StatusOnError = &v3typepb.HttpStatus{
-					Code: v3typepb.StatusCode(tt.statusOnError),
-				}
-			}
-
-			cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-			defer cancel()
-
-			makeUnaryRPC(ctx, t, cc, tt.wantCode, nil, gotUnaryMD, tt.wantHeaders)
-			makeStreamingRPC(ctx, t, cc, tt.wantCode, nil, gotStreamingMD, tt.wantHeaders)
 		})
 	}
 }
 
-// Test verifies cases where the external authorization server denies a
-// data plane RPC on the server.
+// Test verifies cases where the external authorization server denies a data
+// plane RPC on the server.
 func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 	tests := []struct {
 		name                       string
@@ -546,23 +486,6 @@ func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 			wantStatus: codes.PermissionDenied,
 		},
 		{
-			name: "WithDeniedResponse_CustomMessage",
-			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-				return &v3authpb.CheckResponse{
-					Status: &statuspb.Status{
-						Code:    int32(codes.PermissionDenied),
-						Message: "custom denial reason",
-					},
-					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
-						DeniedResponse: &v3authpb.DeniedHttpResponse{
-							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-						},
-					},
-				}, nil
-			},
-			wantStatus: codes.PermissionDenied,
-		},
-		{
 			name: "WithDeniedResponse_Headers",
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
@@ -570,8 +493,8 @@ func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
 						DeniedResponse: &v3authpb.DeniedHttpResponse{
 							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "custom-denied-header", Value: "custom-val"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "custom-denied-header", Value: "custom-val"}},
 							},
 						},
 					},
@@ -588,8 +511,8 @@ func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
 						DeniedResponse: &v3authpb.DeniedHttpResponse{
 							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
 							},
 						},
 					},
@@ -609,8 +532,8 @@ func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
 						DeniedResponse: &v3authpb.DeniedHttpResponse{
 							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
 							},
 						},
 					},
@@ -633,8 +556,8 @@ func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
 						DeniedResponse: &v3authpb.DeniedHttpResponse{
 							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
 							},
 						},
 					},
@@ -652,42 +575,70 @@ func (s) TestServerExtAuthz_DeniedResponse(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
-			authAddr, stopAuth := startTestAuthServer(t, tt.checkFunc)
-			defer stopAuth()
+			backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
+			authAddr := startServerSideTestAuthzServer(t, tt.checkFunc)
 
 			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-				FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-					DefaultValue: &v3typepb.FractionalPercent{
-						Numerator:   100,
-						Denominator: v3typepb.FractionalPercent_HUNDRED,
-					},
-				},
 				DecoderHeaderMutationRules: tt.decoderHeaderMutationRules,
 				FailureModeAllow:           tt.failureModeAllow,
 				FailureModeAllowHeaderAdd:  tt.failureModeAllowHeaderAdd,
 			}
 
-			cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+			cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 			defer cancel()
 
-			makeUnaryRPC(ctx, t, cc, tt.wantStatus, tt.wantTrailer, gotUnaryMD, tt.wantHeaders)
-			makeStreamingRPC(ctx, t, cc, tt.wantStatus, tt.wantTrailer, gotStreamingMD, tt.wantHeaders)
+			verifyUnaryRPC(ctx, t, cc, tt.wantStatus, nil, tt.wantTrailer, gotUnaryMD, tt.wantHeaders)
+			makeStreamingRPC(ctx, t, cc, tt.wantStatus, nil, tt.wantTrailer, gotStreamingMD, tt.wantHeaders)
 		})
+	}
+}
+
+// Test verifies that when the external authorization server denies a data
+// plane RPC with a status message in its CheckResponse, the message is
+// included in the status returned to the client.
+func (s) TestServerExtAuthz_DeniedResponse_CustomMessage(t *testing.T) {
+	const customMsg = "custom denial reason"
+	backend, _, _ := newTestServiceBackend(t, nil)
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+		return &v3authpb.CheckResponse{
+			Status: &statuspb.Status{
+				Code:    int32(codes.PermissionDenied),
+				Message: customMsg,
+			},
+			HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
+				DeniedResponse: &v3authpb.DeniedHttpResponse{
+					Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
+				},
+			},
+		}, nil
+	})
+	cc := setupTestServer(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, backend)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	err := verifyUnaryRPC(ctx, t, cc, codes.PermissionDenied, nil, nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), customMsg) {
+		t.Errorf("EmptyCall RPC returned error %v, want its status message to contain %q", err, customMsg)
+	}
+	err = makeStreamingRPC(ctx, t, cc, codes.PermissionDenied, nil, nil, nil, nil)
+	if err == nil || !strings.Contains(err.Error(), customMsg) {
+		t.Errorf("FullDuplexCall RPC returned error %v, want its status message to contain %q", err, customMsg)
 	}
 }
 
 // Tests verifies the cases where the ext_authz server allows the data plane
 // RPC, but does not specify any headers or response headers to add. Verifies
-// that the RPC is sent to the backend without modification and that it
+// that the RPC is passed to the handler without modification and that it
 // eventually succeeds.
 func (s) TestServerExtAuthz_Allowed_NoHTTPResponse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
 	initialMetadata := metadata.Pairs("key1", "value1")
-	authAddr, stopAuth := startTestAuthServer(t, func(ctx context.Context, _ *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authAddr := startServerSideTestAuthzServer(t, func(ctx context.Context, _ *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		md, ok := metadata.FromIncomingContext(ctx)
 		if !ok {
 			return nil, status.Errorf(codes.Internal, "metadata not found in incoming context")
@@ -698,70 +649,57 @@ func (s) TestServerExtAuthz_Allowed_NoHTTPResponse(t *testing.T) {
 		st := &statuspb.Status{Code: int32(codes.OK)}
 		return &v3authpb.CheckResponse{Status: st}, nil
 	})
-	defer stopAuth()
 
-	backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
+	backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
 
 	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
 		Services: &v3extauthzfilterpb.ExtAuthz_GrpcService{
-			GrpcService: &v3corepb.GrpcService{
-				InitialMetadata: []*v3corepb.HeaderValue{
+			GrpcService: &corepb.GrpcService{
+				InitialMetadata: []*corepb.HeaderValue{
 					{Key: "key1", Value: "value1"},
 				},
 			},
 		},
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
 	}
 
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+	cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
 	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("test-key", "test-value"))
 	wantHeaders := metadata.Pairs(":authority", "service-name", "test-key", "test-value")
 
-	makeUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, gotUnaryMD, wantHeaders)
-	makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, gotStreamingMD, wantHeaders)
+	verifyUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotUnaryMD, wantHeaders)
+	makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotStreamingMD, wantHeaders)
 }
 
 // Tests verifies the case where the ext_authz server allows the data plane RPC
 // and specifies headers to be added and removed from the data plane RPC.
-// Verifies that the RPC is sent to the backend with the expected headers and
+// Verifies that the RPC is passed to the handler with the expected headers and
 // that it eventually succeeds.
 func (s) TestServerExtAuthz_Allowed_WithHeaders(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
 	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		st := &statuspb.Status{Code: int32(codes.OK)}
 		return &v3authpb.CheckResponse{
 			Status: st,
 			HttpResponse: &v3authpb.CheckResponse_OkResponse{
 				OkResponse: &v3authpb.OkHttpResponse{
-					Headers: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
+					Headers: []*corepb.HeaderValueOption{
+						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
+						{Header: &corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
+						{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
 					},
 					HeadersToRemove: []string{"k-test-header-to-be-removed"},
 				},
 			},
 		}, nil
 	})
-	defer stopAuth()
 
-	backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
+	backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
 
 	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
 		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
 			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
 			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
@@ -769,52 +707,47 @@ func (s) TestServerExtAuthz_Allowed_WithHeaders(t *testing.T) {
 		},
 	}
 
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+	cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
 	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
 	wantHeaders := metadata.Pairs(":authority", "service-name", "k1", "v1", "k2-bin", "\x00\x01\x02\x03")
 
-	makeUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, gotUnaryMD, wantHeaders)
-	makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, gotStreamingMD, wantHeaders)
+	verifyUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotUnaryMD, wantHeaders)
+	makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotStreamingMD, wantHeaders)
 }
 
 // Test verifies the case where the ext_authz server allows the data plane RPC
 // and specifies headers to be added and removed from the data plane RPC. One
 // of the specified header mutations is not allowed by the configuration.
-// Verifies that the RPC is failed with error code PermissionDenied.
+// Verifies that the RPC is failed with the status derived from
+// status_on_error.
 func (s) TestServerExtAuthz_Allowed_WithHeaders_MutationFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
 	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		st := &statuspb.Status{Code: int32(codes.OK)}
 		return &v3authpb.CheckResponse{
 			Status: st,
 			HttpResponse: &v3authpb.CheckResponse_OkResponse{
 				OkResponse: &v3authpb.OkHttpResponse{
-					Headers: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
+					Headers: []*corepb.HeaderValueOption{
+						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
+						{Header: &corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
+						{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
 					},
 					HeadersToRemove: []string{"k-test-header-to-be-removed"},
 				},
 			},
 		}, nil
 	})
-	defer stopAuth()
 
-	backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
+	backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
 
 	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
 		StatusOnError: &v3typepb.HttpStatus{
-			Code: v3typepb.StatusCode_Unauthorized, // 401 Unauthorized
+			Code: v3typepb.StatusCode_Unauthorized, // Unauthorized (401) translates to codes.Unauthenticated.
 		},
 		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
 			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
@@ -823,75 +756,78 @@ func (s) TestServerExtAuthz_Allowed_WithHeaders_MutationFails(t *testing.T) {
 		},
 	}
 
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+	cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
 	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
 
-	makeUnaryRPC(outgoingCtx, t, cc, codes.Unauthenticated, nil, gotUnaryMD, nil)
-	makeStreamingRPC(outgoingCtx, t, cc, codes.Unauthenticated, nil, gotStreamingMD, nil)
+	verifyUnaryRPC(outgoingCtx, t, cc, codes.Unauthenticated, nil, nil, gotUnaryMD, nil)
+	makeStreamingRPC(outgoingCtx, t, cc, codes.Unauthenticated, nil, nil, gotStreamingMD, nil)
 }
 
 // Test verifies the case where the ext_authz server allows the data plane RPC
 // and specifies headers to be added and removed from the data plane RPC. One
 // of the specified header mutations is not allowed by the configuration, but
-// failure_mode_allow is set to true. Verifies that the header mutation error
-// is ignored, no partial header mutations are applied, and that the data plane
+// failure_mode_allow is set to true. Verifies that the header mutation error is
+// ignored, no partial header mutations are applied, and that the data plane
 // RPC succeeds with unmutated headers.
-func (s) TestServerExtAuthz_AllowedWithHeaders_MutationFails_FailureModeAllow(t *testing.T) {
-	allowedHeaders := []*v3corepb.HeaderValueOption{
-		{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},
-		{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}},
+func (s) TestServerExtAuthz_Allowed_WithHeaders_MutationFails_FailureModeAllow(t *testing.T) {
+	allowedHeaders := []*corepb.HeaderValueOption{
+		{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
+		{Header: &corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}},
 	}
-	disallowedHeader := &v3corepb.HeaderValueOption{
-		Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"},
+	disallowedHeader := &corepb.HeaderValueOption{
+		Header: &corepb.HeaderValue{Key: "a1", Value: "v1"},
 	}
 
 	tests := []struct {
 		name                      string
 		failureModeAllowHeaderAdd bool
-		headersToAdd              []*v3corepb.HeaderValueOption
+		headersToAdd              []*corepb.HeaderValueOption
 		headersToRemove           []string
+		responseHeadersToAdd      []*corepb.HeaderValueOption
 		outgoingHeaders           metadata.MD
-		wantHeaders               func(serviceName string) metadata.MD
+		wantHeaders               metadata.MD
 	}{
 		{
-			name:                      "OnlyHeaderAddFails_FailureModeHeaderAdd_False",
+			name:                      "OnlyHeaderAddFails_HeaderAdd_False",
 			failureModeAllowHeaderAdd: false,
 			headersToAdd:              append(allowedHeaders, disallowedHeader),
 			headersToRemove:           []string{"k-test-header-to-be-removed"},
 			outgoingHeaders:           metadata.Pairs("k-test-header-to-be-removed", "true"),
-			wantHeaders: func(serviceName string) metadata.MD {
-				return metadata.Pairs(":authority", serviceName)
-			},
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "k-test-header-to-be-removed", "true"),
 		},
 		{
-			name:                      "OnlyHeaderAddFails_FailureModeHeaderAdd_True",
+			name:                      "OnlyHeaderAddFails_HeaderAdd_True",
 			failureModeAllowHeaderAdd: true,
 			headersToAdd:              append(allowedHeaders, disallowedHeader),
 			headersToRemove:           []string{"k-test-header-to-be-removed"},
 			outgoingHeaders:           metadata.Pairs("k-test-header-to-be-removed", "true"),
-			wantHeaders: func(serviceName string) metadata.MD {
-				return metadata.Pairs(":authority", serviceName, "x-envoy-auth-failure-mode-allowed", "true")
-			},
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "k-test-header-to-be-removed", "true", "x-envoy-auth-failure-mode-allowed", "true"),
 		},
 		{
-			name:                      "OnlyHeaderRemoveFails_FailureModeHeaderAdd_True",
+			name:                      "OnlyHeaderRemoveFails_HeaderAdd_True",
 			failureModeAllowHeaderAdd: true,
 			headersToAdd:              allowedHeaders,
 			headersToRemove:           []string{"a2-header-to-be-removed"},
 			outgoingHeaders:           metadata.Pairs("a2-header-to-be-removed", "true"),
-			wantHeaders: func(serviceName string) metadata.MD {
-				return metadata.Pairs(":authority", serviceName, "k1", "v1", "k2-bin", "\x00\x01\x02\x03", "a2-header-to-be-removed", "true", "x-envoy-auth-failure-mode-allowed", "true")
-			},
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "a2-header-to-be-removed", "true", "x-envoy-auth-failure-mode-allowed", "true"),
 		},
 		{
-			name:                      "BothMutationsFail_FailureModeHeaderAdd_True",
+			name:                      "BothMutationsFail_HeaderAdd_True",
 			failureModeAllowHeaderAdd: true,
 			headersToAdd:              append(allowedHeaders, disallowedHeader),
 			headersToRemove:           []string{"a2-header-to-be-removed"},
 			outgoingHeaders:           metadata.Pairs("a2-header-to-be-removed", "true"),
-			wantHeaders: func(serviceName string) metadata.MD {
-				return metadata.Pairs(":authority", serviceName, "a2-header-to-be-removed", "true", "x-envoy-auth-failure-mode-allowed", "true")
-			},
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "a2-header-to-be-removed", "true", "x-envoy-auth-failure-mode-allowed", "true"),
+		},
+		{
+			name:                      "OnlyResponseHeaderAddFails_HeaderAdd_True",
+			failureModeAllowHeaderAdd: true,
+			headersToAdd:              allowedHeaders,
+			headersToRemove:           []string{"k-test-header-to-be-removed"},
+			responseHeadersToAdd:      []*corepb.HeaderValueOption{disallowedHeader},
+			outgoingHeaders:           metadata.Pairs("k-test-header-to-be-removed", "true"),
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "k-test-header-to-be-removed", "true", "x-envoy-auth-failure-mode-allowed", "true"),
 		},
 	}
 	for _, tt := range tests {
@@ -900,31 +836,25 @@ func (s) TestServerExtAuthz_AllowedWithHeaders_MutationFails_FailureModeAllow(t 
 			defer cancel()
 
 			// Start a test ext_authz server that allows the data plane RPC.
-			authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+			authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				st := &statuspb.Status{Code: int32(codes.OK)}
 				return &v3authpb.CheckResponse{
 					Status: st,
 					HttpResponse: &v3authpb.CheckResponse_OkResponse{
 						OkResponse: &v3authpb.OkHttpResponse{
-							Headers:         tt.headersToAdd,
-							HeadersToRemove: tt.headersToRemove,
+							Headers:              tt.headersToAdd,
+							HeadersToRemove:      tt.headersToRemove,
+							ResponseHeadersToAdd: tt.responseHeadersToAdd,
 						},
 					},
 				}, nil
 			})
-			defer stopAuth()
 
-			backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
+			backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
 
 			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
 				FailureModeAllow:          true,
 				FailureModeAllowHeaderAdd: tt.failureModeAllowHeaderAdd,
-				FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-					DefaultValue: &v3typepb.FractionalPercent{
-						Numerator:   100,
-						Denominator: v3typepb.FractionalPercent_HUNDRED,
-					},
-				},
 				DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
 					AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
 					DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a[0-9].*"},
@@ -932,193 +862,300 @@ func (s) TestServerExtAuthz_AllowedWithHeaders_MutationFails_FailureModeAllow(t 
 				},
 			}
 
-			cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-			outgoingCtx := metadata.NewOutgoingContext(ctx, tt.outgoingHeaders)
-			wantHeaders := tt.wantHeaders("service-name")
+			cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
 
-			makeUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, gotUnaryMD, wantHeaders)
-			makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, gotStreamingMD, wantHeaders)
+			outgoingCtx := metadata.NewOutgoingContext(ctx, tt.outgoingHeaders)
+			verifyUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotUnaryMD, tt.wantHeaders)
+			makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotStreamingMD, tt.wantHeaders)
 		})
 	}
 }
 
-// Test verifies the case where the ext_authz server allows a unary data plane
-// RPC and specifies response headers to be added and removed from the data
-// plane RPC. Verifies that the unary data plane RPC succeeds with expected
-// response headers.
-func (s) TestServerExtAuthz_Allowed_WithResponseHeadersMutations_UnaryRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
+// Test verifies the cases where the ext_authz server allows the data plane RPC
+// and specifies response headers to be added to it. Verifies the status of the
+// data plane RPCs, the request headers received by the handler, and the
+// response headers received by the client.
+func (s) TestServerExtAuthz_Allowed_WithResponseHeaders(t *testing.T) {
+	allowedHeader := &corepb.HeaderValueOption{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}}
+	allowedBinaryHeader := &corepb.HeaderValueOption{Header: &corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}
+	disallowedHeader := &corepb.HeaderValueOption{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}}
 
-	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
+	tests := []struct {
+		name                      string
+		headersToAdd              []*corepb.HeaderValueOption
+		headersToRemove           []string
+		responseHeadersToAdd      []*corepb.HeaderValueOption
+		disallowIsError           bool
+		failureModeAllow          bool
+		failureModeAllowHeaderAdd bool
+		outgoingHeaders           metadata.MD
+		backendRespHeaders        metadata.MD
+		wantStatus                codes.Code
+		wantHeaders               metadata.MD
+		wantRespHeaders           metadata.MD
+	}{
+		{
+			// Allowed response headers are added ahead of the response headers
+			// sent by the handler, and the disallowed one is silently ignored.
+			name:                 "MutationFails_IsDisallowedHeader_False",
+			headersToRemove:      []string{"k-test-header-to-be-removed"},
+			responseHeadersToAdd: []*corepb.HeaderValueOption{allowedHeader, allowedBinaryHeader, disallowedHeader},
+			disallowIsError:      false, // Disallowed header mutations are silently ignored.
+			outgoingHeaders:      metadata.Pairs("k-test-header-to-be-removed", "true"),
+			backendRespHeaders:   metadata.Pairs("test-trailer-key", "test-trailer-value", "k1", "test-trailer-v1"),
+			wantStatus:           codes.OK,
+			wantHeaders:          metadata.Pairs(":authority", "service-name"),
+			wantRespHeaders: metadata.Pairs(
+				"test-trailer-key", "test-trailer-value",
+				"k1", "v1",
+				"k1", "test-trailer-v1",
+				"k2-bin", "\x00\x01\x02\x03",
+			),
+		},
+		{
+			// One of the response header mutations is not allowed by the
+			// configuration, and the data plane RPC fails with
+			// PermissionDenied.
+			name:                 "MutationFails",
+			headersToRemove:      []string{"k-test-header-to-be-removed"},
+			responseHeadersToAdd: []*corepb.HeaderValueOption{allowedHeader, allowedBinaryHeader, disallowedHeader},
+			disallowIsError:      true, // Disallowed header mutations result in RPC failures.
+			outgoingHeaders:      metadata.Pairs("k-test-header-to-be-removed", "true"),
+			backendRespHeaders:   metadata.Pairs("test-trailer-key", "test-trailer-value"),
+			wantStatus:           codes.PermissionDenied,
+		},
+		{
+			// The response header mutation fails validation, but
+			// failure_mode_allow is true. The data plane RPC succeeds with the
+			// failure mode header added to the request headers, and the
+			// invalid response header is not added.
+			name:                      "MutationFails_FailureModeAllow",
+			responseHeadersToAdd:      []*corepb.HeaderValueOption{disallowedHeader},
+			disallowIsError:           true,
+			failureModeAllow:          true,
+			failureModeAllowHeaderAdd: true,
+			backendRespHeaders:        metadata.Pairs("test-header-key", "test-header-value"),
+			wantStatus:                codes.OK,
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "x-envoy-auth-failure-mode-allowed", "true"),
+			wantRespHeaders:           metadata.Pairs("test-header-key", "test-header-value"),
+		},
+		{
+			// Both request and response header mutations are allowed and
+			// applied to the data plane RPC.
+			name:                 "MutationsSucceed",
+			headersToAdd:         []*corepb.HeaderValueOption{allowedHeader},
+			headersToRemove:      []string{"k-test-header-to-be-removed"},
+			responseHeadersToAdd: []*corepb.HeaderValueOption{allowedBinaryHeader},
+			disallowIsError:      true, // Disallowed header mutations result in RPC failures.
+			outgoingHeaders:      metadata.Pairs("k-test-header-to-be-removed", "true"),
+			backendRespHeaders:   metadata.Pairs("test-trailer-key", "test-trailer-value"),
+			wantStatus:           codes.OK,
+			wantHeaders:          metadata.Pairs(":authority", "service-name", "k1", "v1"),
+			wantRespHeaders: metadata.Pairs(
+				"test-trailer-key", "test-trailer-value",
+				"k2-bin", "\x00\x01\x02\x03",
+			),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+
+			// Start a test ext_authz server that allows the data plane RPC.
+			authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							Headers:              tt.headersToAdd,
+							HeadersToRemove:      tt.headersToRemove,
+							ResponseHeadersToAdd: tt.responseHeadersToAdd,
+						},
 					},
-					HeadersToRemove: []string{"k-test-header-to-be-removed"},
+				}, nil
+			})
+
+			backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, tt.backendRespHeaders)
+
+			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
+				FailureModeAllow:          tt.failureModeAllow,
+				FailureModeAllowHeaderAdd: tt.failureModeAllowHeaderAdd,
+				DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
+					AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
+					DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
+					DisallowIsError:    wrapperspb.Bool(tt.disallowIsError),
 				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	// Start a test backend that verifies request headers and sends response headers.
-	respHeaders := metadata.Pairs("test-trailer-key", "test-trailer-value", "k1", "test-trailer-v1")
-	backend := &stubserver.StubServer{
-		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
-			gotReqMD, _ := metadata.FromIncomingContext(ctx)
-			wantReqHeaders := metadata.Pairs(":authority", "service-name")
-			if err := compareMetadata(gotReqMD, wantReqHeaders); err != nil {
-				return nil, status.Errorf(codes.Internal, "Unexpected headers metadata received by the server: %v", err)
 			}
-			if err := grpc.SendHeader(ctx, respHeaders); err != nil {
-				return nil, err
-			}
-			return &testpb.Empty{}, nil
-		},
-	}
 
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(false), // Disallowed header mutations are silently ignored.
-		},
-	}
+			cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
 
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
-
-	wantRespHeaders := metadata.Pairs(
-		"test-trailer-key", "test-trailer-value",
-		"k1", "v1",
-		"k1", "test-trailer-v1",
-		"k2-bin", "\x00\x01\x02\x03",
-	)
-
-	client := testgrpc.NewTestServiceClient(cc)
-	var gotHeaders metadata.MD
-	if _, err := client.EmptyCall(outgoingCtx, &testpb.Empty{}, grpc.Header(&gotHeaders)); err != nil {
-		t.Fatalf("EmptyCall() failed: %v", err)
-	}
-	if err := compareMetadata(gotHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected headers metadata received by the client: %v", err)
-	}
-}
-
-// Test verifies the case where the ext_authz server allows a streaming data
-// plane RPC and specifies response headers to be added and removed from the
-// data plane RPC. Verifies that the streaming data plane RPC succeeds with
-// expected response headers.
-func (s) TestServerExtAuthz_Allowed_WithResponseHeadersMutations_StreamingRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
-					},
-					HeadersToRemove: []string{"k-test-header-to-be-removed"},
-				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	// Start a test backend that verifies request headers and sends response headers.
-	respHeaders := metadata.Pairs("test-trailer-key", "test-trailer-value", "k1", "test-trailer-v1")
-	backend := &stubserver.StubServer{
-		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
-			gotReqMD, _ := metadata.FromIncomingContext(stream.Context())
-			wantReqHeaders := metadata.Pairs(":authority", "service-name")
-			if err := compareMetadata(gotReqMD, wantReqHeaders); err != nil {
-				return status.Errorf(codes.Internal, "Unexpected headers metadata received by the server: %v", err)
-			}
-			return stream.SendHeader(respHeaders)
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(false), // Disallowed header mutations are silently ignored.
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
-
-	wantRespHeaders := metadata.Pairs(
-		"test-trailer-key", "test-trailer-value",
-		"k1", "v1",
-		"k1", "test-trailer-v1",
-		"k2-bin", "\x00\x01\x02\x03",
-	)
-
-	client := testgrpc.NewTestServiceClient(cc)
-	stream, err := client.FullDuplexCall(outgoingCtx)
-	if err != nil {
-		t.Fatalf("FullDuplexCall() failed: %v", err)
-	}
-	gotHeaders, err := stream.Header()
-	if err != nil {
-		t.Fatalf("stream.Header() failed: %v", err)
-	}
-	if err := compareMetadata(gotHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected headers metadata received by the client: %v", err)
+			outgoingCtx := metadata.NewOutgoingContext(ctx, tt.outgoingHeaders)
+			verifyUnaryRPC(outgoingCtx, t, cc, tt.wantStatus, tt.wantRespHeaders, nil, gotUnaryMD, tt.wantHeaders)
+			makeStreamingRPC(outgoingCtx, t, cc, tt.wantStatus, tt.wantRespHeaders, nil, gotStreamingMD, tt.wantHeaders)
+		})
 	}
 }
 
 // Test verifies the case where the ext_authz server allows the data plane RPC
-// and specifies response headers to add, but the backend sends a Trailers-Only
+// and specifies response headers to add, and the handler sets response headers
+// without sending them or a message. The response headers are then sent along
+// with the status of the RPC, in a response that is not Trailers-Only.
+// Verifies that the response headers specified by the ext_authz server are
+// added ahead of the ones set by the handler.
+func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_HandlerSetsHeaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+		return &v3authpb.CheckResponse{
+			Status: &statuspb.Status{Code: int32(codes.OK)},
+			HttpResponse: &v3authpb.CheckResponse_OkResponse{
+				OkResponse: &v3authpb.OkHttpResponse{
+					ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
+					},
+				},
+			},
+		}, nil
+	})
+
+	handlerHeaders := metadata.Pairs("handler-key", "handler-value", "k1", "handler-v1")
+	backend := &stubserver.StubServer{
+		// The unary handler sets response headers and fails the RPC.
+		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
+			if err := grpc.SetHeader(ctx, handlerHeaders); err != nil {
+				return nil, status.Errorf(codes.Internal, "grpc.SetHeader() failed: %v", err)
+			}
+			return nil, status.Error(codes.Aborted, "handler error")
+		},
+		// The streaming handler sets response headers and completes the RPC
+		// without sending a message.
+		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+			if err := stream.SetHeader(handlerHeaders); err != nil {
+				return status.Errorf(codes.Internal, "stream.SetHeader() failed: %v", err)
+			}
+			return nil
+		},
+	}
+
+	cc := setupTestServer(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, backend)
+
+	wantRespHeaders := metadata.Pairs("handler-key", "handler-value", "k1", "v1", "k1", "handler-v1")
+
+	client := testgrpc.NewTestServiceClient(cc)
+	var gotRespHeaders metadata.MD
+	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Header(&gotRespHeaders)); status.Code(err) != codes.Aborted {
+		t.Fatalf("EmptyCall RPC returned status code: %s, want: %s (error: %v)", status.Code(err), codes.Aborted, err)
+	}
+	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
+		t.Fatalf("Unexpected header metadata received by the client for the unary RPC: %v", err)
+	}
+
+	stream, err := client.FullDuplexCall(ctx)
+	if err != nil {
+		t.Fatalf("FullDuplexCall() failed: %v", err)
+	}
+	gotRespHeaders, err = stream.Header()
+	if err != nil {
+		t.Fatalf("stream.Header() failed: %v", err)
+	}
+	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
+		t.Fatalf("Unexpected header metadata received by the client for the streaming RPC: %v", err)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("stream.Recv() returned error: %v, want: %v", err, io.EOF)
+	}
+}
+
+// Test verifies the case where the ext_authz server allows the data plane RPC
+// and specifies response headers to add, and the handler sends a message
+// without setting or sending response headers itself, which is how most
+// handlers behave. The response headers are then sent implicitly, along with
+// the first message. Verifies that the response headers specified by the
+// ext_authz server are received by the client.
+func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_HandlerSendsMessageOnly(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+		return &v3authpb.CheckResponse{
+			Status: &statuspb.Status{Code: int32(codes.OK)},
+			HttpResponse: &v3authpb.CheckResponse_OkResponse{
+				OkResponse: &v3authpb.OkHttpResponse{
+					ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
+						{Header: &corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}},
+					},
+				},
+			},
+		}, nil
+	})
+
+	backend := &stubserver.StubServer{
+		// The unary handler only returns its response message.
+		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
+			return &testpb.Empty{}, nil
+		},
+		// The streaming handler only sends a response message.
+		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+			return stream.Send(&testpb.StreamingOutputCallResponse{})
+		},
+	}
+
+	cc := setupTestServer(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, backend)
+
+	wantRespHeaders := metadata.Pairs("k1", "v1", "k2-bin", "\x00\x01\x02\x03")
+
+	client := testgrpc.NewTestServiceClient(cc)
+	var gotRespHeaders metadata.MD
+	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Header(&gotRespHeaders)); err != nil {
+		t.Fatalf("EmptyCall() failed: %v", err)
+	}
+	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
+		t.Fatalf("Unexpected header metadata received by the client for the unary RPC: %v", err)
+	}
+
+	stream, err := client.FullDuplexCall(ctx)
+	if err != nil {
+		t.Fatalf("FullDuplexCall() failed: %v", err)
+	}
+	gotRespHeaders, err = stream.Header()
+	if err != nil {
+		t.Fatalf("stream.Header() failed: %v", err)
+	}
+	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
+		t.Fatalf("Unexpected header metadata received by the client for the streaming RPC: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("stream.Recv() failed: %v", err)
+	}
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("stream.Recv() returned error: %v, want: %v", err, io.EOF)
+	}
+}
+
+// Test verifies the case where the ext_authz server allows the data plane RPC
+// and specifies response headers to add, but the handler sends a Trailers-Only
 // response (no response headers). Verifies that response headers are empty/nil
 // and response header mutations are safely ignored without error.
 func (s) TestServerExtAuthz_Allowed_TrailersOnlyResponse_HeaderMutationSkipped(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		st := &statuspb.Status{Code: int32(codes.OK)}
 		return &v3authpb.CheckResponse{
 			Status: st,
 			HttpResponse: &v3authpb.CheckResponse_OkResponse{
 				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},
+					ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
 					},
 				},
 			},
 		}, nil
 	})
-	defer stopAuth()
 
 	// Backend returns without sending initial headers (trailers-only response).
 	backend := &stubserver.StubServer{
@@ -1127,16 +1164,10 @@ func (s) TestServerExtAuthz_Allowed_TrailersOnlyResponse_HeaderMutationSkipped(t
 		},
 	}
 
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-	}
+	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{}
 
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+	cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
 	client := testgrpc.NewTestServiceClient(cc)
 	stream, err := client.FullDuplexCall(ctx)
 	if err != nil {
@@ -1152,412 +1183,78 @@ func (s) TestServerExtAuthz_Allowed_TrailersOnlyResponse_HeaderMutationSkipped(t
 	}
 }
 
-// Test verifies the case where the ext_authz server allows a unary data plane
-// RPC and specifies response headers to be added and removed from the data
-// plane RPC. One of the response header mutations is not allowed by the
-// configuration. Verifies that the server rejects the unary RPC with
-// PermissionDenied.
-func (s) TestServerExtAuthz_Allowed_ResponseHeaderMutationFailed_UnaryRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
+// Test verifies the cases where the ext_authz server does not specify response
+// headers to add, but the stream of the data plane RPC is still wrapped by the
+// filter to provide mutated request headers to the handler. Verifies that the
+// handler can still use the APIs that require the ServerTransportStream of the
+// RPC itself to be in its context, such as grpc.ClientSupportedCompressors.
+func (s) TestServerExtAuthz_Allowed_NoResponseHeaders_ServerTransportStreamNotWrapped(t *testing.T) {
+	tests := []struct {
+		name                      string
+		checkFunc                 func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error)
+		failureModeAllow          bool
+		failureModeAllowHeaderAdd bool
+		wantHeaders               metadata.MD
+	}{
+		{
+			name: "RequestHeaderMutation",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
+							},
+						},
 					},
-					HeadersToRemove: []string{"k-test-header-to-be-removed"},
+				}, nil
+			},
+			wantHeaders: metadata.Pairs(":authority", "service-name", "k1", "v1"),
+		},
+		{
+			name: "FailureModeAllow_HeaderAdd",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return nil, status.Error(codes.Internal, "internal server error")
+			},
+			failureModeAllow:          true,
+			failureModeAllowHeaderAdd: true,
+			wantHeaders:               metadata.Pairs(":authority", "service-name", "x-envoy-auth-failure-mode-allowed", "true"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			authAddr := startServerSideTestAuthzServer(t, tt.checkFunc)
+
+			backend := &stubserver.StubServer{
+				EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
+					// Verify that the handler runs with the stream wrapped by
+					// the filter, by checking the mutated request headers.
+					md, _ := metadata.FromIncomingContext(ctx)
+					if err := compareMetadata(md, tt.wantHeaders); err != nil {
+						return nil, status.Errorf(codes.Internal, "Unexpected header metadata received by the server handler: %v", err)
+					}
+					if _, err := grpc.ClientSupportedCompressors(ctx); err != nil {
+						return nil, status.Errorf(codes.Internal, "grpc.ClientSupportedCompressors() failed: %v", err)
+					}
+					return &testpb.Empty{}, nil
 				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	// Start a test backend that sends response headers.
-	respHeaders := metadata.Pairs("test-trailer-key", "test-trailer-value")
-	backend := &stubserver.StubServer{
-		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
-			if err := grpc.SendHeader(ctx, respHeaders); err != nil {
-				return nil, err
 			}
-			return &testpb.Empty{}, nil
-		},
-	}
 
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(true), // Disallowed header mutations result in RPC failures.
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
-
-	client := testgrpc.NewTestServiceClient(cc)
-	if _, err := client.EmptyCall(outgoingCtx, &testpb.Empty{}); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("EmptyCall() status = %v, want %v (error: %v)", status.Code(err), codes.PermissionDenied, err)
-	}
-}
-
-// Test verifies the case where the ext_authz server allows a streaming data
-// plane RPC and specifies response headers to be added and removed from the
-// data plane RPC. One of the response header mutations is not allowed by the
-// configuration. Verifies that the server rejects the streaming RPC with
-// PermissionDenied.
-func (s) TestServerExtAuthz_Allowed_ResponseHeaderMutationFailed_StreamingRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}},                                   // Allowed.
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},                                   // Disallowed.
-					},
-					HeadersToRemove: []string{"k-test-header-to-be-removed"},
-				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	// Start a test backend that sends response headers.
-	respHeaders := metadata.Pairs("test-trailer-key", "test-trailer-value")
-	backend := &stubserver.StubServer{
-		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
-			return stream.SendHeader(respHeaders)
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(true), // Disallowed header mutations result in RPC failures.
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
-
-	client := testgrpc.NewTestServiceClient(cc)
-	stream, err := client.FullDuplexCall(outgoingCtx)
-	if err != nil {
-		t.Fatalf("Failed to start streaming RPC: %v", err)
-	}
-	if _, err := stream.Recv(); status.Code(err) != codes.PermissionDenied {
-		t.Fatalf("FullDuplexCall stream.Recv() failed with status code = %v, want %v (error: %v)", status.Code(err), codes.PermissionDenied, err)
-	}
-}
-
-// Test verifies the case where the ext_authz server specifies a response
-// header mutation for a unary data plane RPC that fails validation, but
-// failure_mode_allow is set to true. Verifies that the unary data plane RPC
-// succeeds and the invalid response header is not added.
-func (s) TestServerExtAuthz_Allowed_ResponseHeaderMutationFailed_FailureModeAllow_UnaryRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}}, // Disallowed response header.
-					},
-				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	respHeaders := metadata.Pairs("test-header-key", "test-header-value")
-	backend := &stubserver.StubServer{
-		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
-			gotMD, _ := metadata.FromIncomingContext(ctx)
-			wantIncomingHeaders := metadata.Pairs(":authority", "service-name", "x-envoy-auth-failure-mode-allowed", "true")
-			if err := compareMetadata(gotMD, wantIncomingHeaders); err != nil {
-				return nil, status.Errorf(codes.Internal, "Unexpected headers metadata received by the server: %v", err)
+			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
+				FailureModeAllow:          tt.failureModeAllow,
+				FailureModeAllowHeaderAdd: tt.failureModeAllowHeaderAdd,
 			}
-			if err := grpc.SendHeader(ctx, respHeaders); err != nil {
-				return nil, err
+			cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+
+			client := testgrpc.NewTestServiceClient(cc)
+			if _, err := client.EmptyCall(ctx, &testpb.Empty{}); err != nil {
+				t.Fatalf("EmptyCall() failed: %v", err)
 			}
-			return &testpb.Empty{}, nil
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FailureModeAllow:          true,
-		FailureModeAllowHeaderAdd: true,
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(true),
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	wantRespHeaders := metadata.Pairs("test-header-key", "test-header-value")
-
-	client := testgrpc.NewTestServiceClient(cc)
-	var gotHeaders metadata.MD
-	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Header(&gotHeaders)); err != nil {
-		t.Fatalf("EmptyCall() failed: %v", err)
-	}
-	if err := compareMetadata(gotHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Response header mismatch: %v", err)
-	}
-}
-
-// Test verifies the case where the ext_authz server specifies a response
-// header mutation for a streaming data plane RPC that fails validation, but
-// failure_mode_allow is set to true. Verifies that the streaming data plane
-// RPC succeeds and the invalid response header is not added.
-func (s) TestServerExtAuthz_Allowed_ResponseHeaderMutationFailed_FailureModeAllow_StreamingRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}}, // Disallowed response header.
-					},
-				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	respHeaders := metadata.Pairs("test-header-key", "test-header-value")
-	backend := &stubserver.StubServer{
-		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
-			gotMD, _ := metadata.FromIncomingContext(stream.Context())
-			wantIncomingHeaders := metadata.Pairs(":authority", "service-name", "x-envoy-auth-failure-mode-allowed", "true")
-			if err := compareMetadata(gotMD, wantIncomingHeaders); err != nil {
-				return status.Errorf(codes.Internal, "Unexpected headers metadata received by the server: %v", err)
-			}
-			return stream.SendHeader(respHeaders)
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FailureModeAllow:          true,
-		FailureModeAllowHeaderAdd: true,
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(true),
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	wantRespHeaders := metadata.Pairs("test-header-key", "test-header-value")
-
-	client := testgrpc.NewTestServiceClient(cc)
-	stream, err := client.FullDuplexCall(ctx)
-	if err != nil {
-		t.Fatalf("FullDuplexCall() failed: %v", err)
-	}
-	hdr, err := stream.Header()
-	if err != nil {
-		t.Fatalf("stream.Header() failed: %v", err)
-	}
-	if err := compareMetadata(hdr, wantRespHeaders); err != nil {
-		t.Fatalf("Response header mismatch: %v", err)
-	}
-}
-
-// Test verifies the case where the ext_authz server allows a unary data plane
-// RPC and specifies both header and response header mutations that are
-// expected to succeed. Verifies that the unary data plane RPC succeeds.
-func (s) TestServerExtAuthz_Allowed_WithRequestAndResponseHeadersMutations_UnaryRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					Headers: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}}, // Allowed.
-					},
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-					},
-					HeadersToRemove: []string{"k-test-header-to-be-removed"},
-				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	// Start a test backend that verifies request headers and sends response headers.
-	respHeaders := metadata.Pairs("test-trailer-key", "test-trailer-value")
-	backend := &stubserver.StubServer{
-		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
-			gotReqMD, _ := metadata.FromIncomingContext(ctx)
-			wantReqHeaders := metadata.Pairs(":authority", "service-name", "k1", "v1")
-			if err := compareMetadata(gotReqMD, wantReqHeaders); err != nil {
-				return nil, status.Errorf(codes.Internal, "Unexpected headers metadata received by the server: %v", err)
-			}
-			if err := grpc.SendHeader(ctx, respHeaders); err != nil {
-				return nil, err
-			}
-			return &testpb.Empty{}, nil
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(true), // Disallowed header mutations result in RPC failures.
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
-	wantRespHeaders := metadata.Pairs(
-		"test-trailer-key", "test-trailer-value",
-		"k2-bin", "\x00\x01\x02\x03",
-	)
-
-	client := testgrpc.NewTestServiceClient(cc)
-	var gotHeaders metadata.MD
-	if _, err := client.EmptyCall(outgoingCtx, &testpb.Empty{}, grpc.Header(&gotHeaders)); err != nil {
-		t.Fatalf("EmptyCall() failed: %v", err)
-	}
-	if err := compareMetadata(gotHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected headers metadata received by the client: %v", err)
-	}
-}
-
-// Test verifies the case where the ext_authz server allows a streaming data
-// plane RPC and specifies both header and response header mutations that are
-// expected to succeed. Verifies that the streaming data plane RPC succeeds.
-func (s) TestServerExtAuthz_Allowed_WithRequestAndResponseHeadersMutations_StreamingRPC(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	// Start a test ext_authz server that allows the data plane RPC.
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					Headers: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}}, // Allowed.
-					},
-					ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}}, // Allowed binary header.
-					},
-					HeadersToRemove: []string{"k-test-header-to-be-removed"},
-				},
-			},
-		}, nil
-	})
-	defer stopAuth()
-
-	// Start a test backend that verifies request headers and sends response headers.
-	respHeaders := metadata.Pairs("test-trailer-key", "test-trailer-value")
-	backend := &stubserver.StubServer{
-		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
-			gotReqMD, _ := metadata.FromIncomingContext(stream.Context())
-			wantReqHeaders := metadata.Pairs(":authority", "service-name", "k1", "v1")
-			if err := compareMetadata(gotReqMD, wantReqHeaders); err != nil {
-				return status.Errorf(codes.Internal, "Unexpected headers metadata received by the server: %v", err)
-			}
-			return stream.SendHeader(respHeaders)
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
-		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
-			AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
-			DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
-			DisallowIsError:    wrapperspb.Bool(true), // Disallowed header mutations result in RPC failures.
-		},
-	}
-
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
-	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("k-test-header-to-be-removed", "true"))
-	wantRespHeaders := metadata.Pairs(
-		"test-trailer-key", "test-trailer-value",
-		"k2-bin", "\x00\x01\x02\x03",
-	)
-
-	client := testgrpc.NewTestServiceClient(cc)
-	stream, err := client.FullDuplexCall(outgoingCtx)
-	if err != nil {
-		t.Fatalf("FullDuplexCall() failed: %v", err)
-	}
-	gotHeaders, err := stream.Header()
-	if err != nil {
-		t.Fatalf("stream.Header() failed: %v", err)
-	}
-	if err := compareMetadata(gotHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected headers metadata received by the client: %v", err)
+		})
 	}
 }
 
@@ -1569,7 +1266,7 @@ func (s) TestServerExtAuthz_RequestHeaderFiltering(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
-	authAddr, stopAuth := startTestAuthServer(t, func(_ context.Context, req *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authAddr := startServerSideTestAuthzServer(t, func(_ context.Context, req *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		gotCheckMD := metadata.MD{}
 		for _, h := range req.GetAttributes().GetRequest().GetHttp().GetHeaderMap().GetHeaders() {
 			gotCheckMD.Append(h.GetKey(), string(h.GetRawValue()))
@@ -1583,17 +1280,10 @@ func (s) TestServerExtAuthz_RequestHeaderFiltering(t *testing.T) {
 		}
 		return &v3authpb.CheckResponse{Status: &statuspb.Status{Code: int32(codes.OK)}}, nil
 	})
-	defer stopAuth()
 
-	backend, _, _ := startTestServiceBackend(t)
+	backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
 
 	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
-			},
-		},
 		AllowedHeaders: &matcherpb.ListStringMatcher{
 			Patterns: []*matcherpb.StringMatcher{
 				{MatchPattern: &matcherpb.StringMatcher_Prefix{Prefix: "allow-"}},
@@ -1607,21 +1297,34 @@ func (s) TestServerExtAuthz_RequestHeaderFiltering(t *testing.T) {
 		},
 	}
 
-	cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+	cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
+
 	outgoingCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(
 		"allow-header-1", "val1",
 		"exact-header", "val2",
 		"allow-disallowed-header", "val3",
 		"random-header", "val4",
 	))
+	wantHeaders := metadata.Pairs(
+		":authority", "service-name",
+		"allow-header-1", "val1",
+		"exact-header", "val2",
+		"allow-disallowed-header", "val3",
+		"random-header", "val4",
+	)
 
-	makeUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, nil, nil)
-	makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, nil, nil)
+	verifyUnaryRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotUnaryMD, wantHeaders)
+	makeStreamingRPC(outgoingCtx, t, cc, codes.OK, nil, nil, gotStreamingMD, wantHeaders)
 }
 
-// Test verifies that the CheckRequest received by the external authorization
-// server accurately reflects the incoming request method, path, headers,
-// client source address, and server destination address.
+// Test verifies that the CheckRequest sent to the authorization server contains
+// the expected attributes (HTTP method, path, protocol, size, time, headers)
+// for both Unary and Streaming RPCs, and that the server-side source and
+// destination peers carry the addresses of the two ends of the connection that
+// the RPC came in on, with the IP address and the port in separate fields, per
+// gRFC A92. It also verifies that the grpc_service initial_metadata is sent
+// only as Check RPC metadata (and not in the header_map), and that data plane
+// headers are sent only in the header_map (and not as Check RPC metadata).
 func (s) TestServerExtAuthz_CheckRequestAttributes(t *testing.T) {
 	for _, tc := range []struct {
 		rpcType  string
@@ -1656,8 +1359,11 @@ func (s) TestServerExtAuthz_CheckRequestAttributes(t *testing.T) {
 	} {
 		t.Run(tc.rpcType, func(t *testing.T) {
 			var capturedReq atomic.Pointer[v3authpb.CheckRequest]
+			var capturedCheckMD atomic.Pointer[metadata.MD]
 
-			authServerAddr, stopAuth := startTestAuthServer(t, func(_ context.Context, req *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+			authServerAddr := startServerSideTestAuthzServer(t, func(ctx context.Context, req *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				md, _ := metadata.FromIncomingContext(ctx)
+				capturedCheckMD.Store(&md)
 				capturedReq.Store(req)
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.OK)},
@@ -1666,12 +1372,45 @@ func (s) TestServerExtAuthz_CheckRequestAttributes(t *testing.T) {
 					},
 				}, nil
 			})
-			defer stopAuth()
 
-			backend, _, _ := startTestServiceBackend(t)
+			// The handlers capture the peer of the data plane RPC, whose
+			// address is that of the client as seen by the server.
+			var capturedPeer atomic.Pointer[peer.Peer]
+			backend := &stubserver.StubServer{
+				EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
+					p, _ := peer.FromContext(ctx)
+					capturedPeer.Store(p)
+					return &testpb.Empty{}, nil
+				},
+				FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+					p, _ := peer.FromContext(stream.Context())
+					capturedPeer.Store(p)
+					for {
+						_, err := stream.Recv()
+						if errors.Is(err, io.EOF) {
+							return nil
+						}
+						if err != nil {
+							return err
+						}
+					}
+				},
+			}
 
-			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{}
-			cc := setupXDSListenerAndClient(t, backend, extAuthzHTTPFilter(authServerAddr, extAuthzCfg))
+			const initialMDKey, initialMDValue = "initial-md-key", "initial-md-value"
+			extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
+				Services: &v3extauthzfilterpb.ExtAuthz_GrpcService{
+					GrpcService: &corepb.GrpcService{
+						InitialMetadata: []*corepb.HeaderValue{
+							{Key: initialMDKey, Value: initialMDValue},
+						},
+					},
+				},
+				// The peers of the connection have no certificates to include,
+				// since the connection is not secured.
+				IncludePeerCertificate: true,
+			}
+			cc := setupTestServer(t, authServerAddr, extAuthzCfg, backend)
 
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 			defer cancel()
@@ -1692,7 +1431,7 @@ func (s) TestServerExtAuthz_CheckRequestAttributes(t *testing.T) {
 				t.Fatal("ExtAuthz CheckRPC attributes is nil")
 			}
 
-			// Verify Request HTTP fields
+			// Verify Request HTTP fields.
 			reqHTTP := attrs.GetRequest().GetHttp()
 			if reqHTTP == nil {
 				t.Fatal("Request.Http is nil")
@@ -1706,38 +1445,161 @@ func (s) TestServerExtAuthz_CheckRequestAttributes(t *testing.T) {
 			if reqHTTP.GetProtocol() != "HTTP/2" {
 				t.Errorf("Protocol = %v, want HTTP/2", reqHTTP.GetProtocol())
 			}
+			if reqHTTP.GetSize() != -1 {
+				t.Errorf("Size = %v, want -1", reqHTTP.GetSize())
+			}
+			if attrs.GetRequest().GetTime() == nil {
+				t.Error("Request.Time is nil, want non-nil")
+			}
 
-			gotCheckMD := metadata.MD{}
+			gotCheckHeaders := metadata.MD{}
 			for _, h := range reqHTTP.GetHeaderMap().GetHeaders() {
-				gotCheckMD.Append(h.GetKey(), string(h.GetRawValue()))
+				gotCheckHeaders.Append(h.GetKey(), string(h.GetRawValue()))
+			}
+			// The grpc_service initial_metadata is metadata for the Check RPC
+			// itself and must not leak into the data plane header_map.
+			if v := gotCheckHeaders.Get(initialMDKey); len(v) != 0 {
+				t.Errorf("CheckRequest header_map contains grpc_service initial_metadata %q: %v", initialMDKey, v)
 			}
 			wantCheckHeaders := metadata.Pairs(
 				":authority", "service-name",
 				"custom-client-header", "client-header-value",
 			)
-			if err := compareMetadata(gotCheckMD, wantCheckHeaders); err != nil {
+			if err := compareMetadata(gotCheckHeaders, wantCheckHeaders); err != nil {
 				t.Errorf("Unexpected headers in CheckRequest: %v", err)
 			}
 
-			// Verify Source and Destination
-			if src := attrs.GetSource(); src == nil || src.GetAddress() == nil {
-				t.Errorf("Source address is nil: %v", src)
+			// Verify the metadata of the Check RPC itself: it must carry the
+			// grpc_service initial_metadata, but not the data plane headers
+			// (which belong only in the header_map).
+			checkMD := *capturedCheckMD.Load()
+			if got := checkMD.Get(initialMDKey); len(got) != 1 || got[0] != initialMDValue {
+				t.Errorf("Check RPC metadata %q = %v, want [%q]", initialMDKey, got, initialMDValue)
 			}
-			if dst := attrs.GetDestination(); dst == nil || dst.GetAddress() == nil {
-				t.Errorf("Destination address is nil: %v", dst)
+			if got := checkMD.Get("custom-client-header"); len(got) != 0 {
+				t.Errorf("Check RPC metadata contains data plane header %q: %v", "custom-client-header", got)
+			}
+
+			// Per gRFC A92, on the server side the source and the destination
+			// are the two ends of the connection that the RPC came in on: the
+			// source address is the address of the client, and the destination
+			// address is the address that the server is listening on. The
+			// principals and the certificate are unset, since the connection
+			// is not secured.
+			p := capturedPeer.Load()
+			if p == nil {
+				t.Fatal("The handler did not capture the peer of the data plane RPC")
+			}
+			serverAddr, err := net.ResolveTCPAddr("tcp", backend.Address)
+			if err != nil {
+				t.Fatalf("Failed to parse the address %q of the server: %v", backend.Address, err)
+			}
+			wantSource := &v3authpb.AttributeContext_Peer{Address: tcpSocketAddress(t, p.Addr)}
+			if diff := cmp.Diff(wantSource, attrs.GetSource(), protocmp.Transform()); diff != "" {
+				t.Errorf("Unexpected source in CheckRequest (-want, +got):\n%s", diff)
+			}
+			wantDestination := &v3authpb.AttributeContext_Peer{Address: tcpSocketAddress(t, serverAddr)}
+			if diff := cmp.Diff(wantDestination, attrs.GetDestination(), protocmp.Transform()); diff != "" {
+				t.Errorf("Unexpected destination in CheckRequest (-want, +got):\n%s", diff)
 			}
 		})
 	}
 }
 
+// Test verifies the source and destination peers in the CheckRequest sent to
+// the authorization server when the connection that the data plane RPC came
+// in on is secured with mTLS. Per gRFC A92:
+//   - The source principal is derived from the certificate of the client, and
+//     that certificate is included since include_peer_certificate is set.
+//   - The destination principal is derived from the certificate of the server,
+//     whose certificate is never included.
+func (s) TestServerExtAuthz_CheckRequestAttributes_MTLS(t *testing.T) {
+	var capturedReq atomic.Pointer[v3authpb.CheckRequest]
+	authServerAddr := startServerSideTestAuthzServer(t, func(_ context.Context, req *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+		capturedReq.Store(req)
+		return &v3authpb.CheckResponse{Status: &statuspb.Status{Code: int32(codes.OK)}}, nil
+	})
+
+	backend, _, _ := newTestServiceBackend(t, nil)
+
+	// The default bootstrap configuration contains the certificate providers
+	// needed for mTLS: the client presents x509/client1_cert.pem and the
+	// server presents x509/server1_cert.pem.
+	mgmtServer, nodeID, bootstrapContents, resolverBuilder := setup.ManagementServerAndResolver(t)
+	cc := setupTestServerWithParams(t, testServerParams{
+		mgmtServer:        mgmtServer,
+		nodeID:            nodeID,
+		bootstrapContents: bootstrapContents,
+		resolverBuilder:   resolverBuilder,
+		secLevel:          e2e.SecurityLevelMTLS,
+		filters:           []*v3httppb.HttpFilter{extAuthzHTTPFilter(authServerAddr, &v3extauthzfilterpb.ExtAuthz{IncludePeerCertificate: true})},
+		backend:           backend,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	verifyUnaryRPC(ctx, t, cc, codes.OK, nil, nil, nil, nil)
+
+	req := capturedReq.Load()
+	if req == nil {
+		t.Fatal("ExtAuthz CheckRPC was not invoked")
+	}
+	source, destination := req.GetAttributes().GetSource(), req.GetAttributes().GetDestination()
+
+	// The certificate of the client has no SAN, so the principal is its
+	// subject in RFC 2253 format.
+	if got, want := source.GetPrincipal(), "CN=test-client1,O=gRPC,L=SVL,ST=CA,C=US"; got != want {
+		t.Errorf("Source principal in CheckRequest = %q, want %q", got, want)
+	}
+
+	// The certificate of the client is PEM encoded and then URL encoded. It is
+	// decoded here with a decoder that, unlike a query string decoder, does
+	// not treat "+" as an encoded space, which is how the external
+	// authorization server may decode it.
+	clientCertPEM, err := os.ReadFile(testdata.Path("x509/client1_cert.pem"))
+	if err != nil {
+		t.Fatalf("Failed to read the certificate of the client: %v", err)
+	}
+	wantCert, _ := pem.Decode(clientCertPEM)
+	if wantCert == nil {
+		t.Fatal("Failed to decode the PEM block of the certificate of the client")
+	}
+	decoded, err := url.PathUnescape(source.GetCertificate())
+	if err != nil {
+		t.Fatalf("Failed to URL decode the source certificate %q in CheckRequest: %v", source.GetCertificate(), err)
+	}
+	gotCert, _ := pem.Decode([]byte(decoded))
+	if gotCert == nil {
+		t.Fatalf("Failed to decode the PEM block of the source certificate in CheckRequest: %q", decoded)
+	}
+	if gotCert.Type != "CERTIFICATE" || !bytes.Equal(gotCert.Bytes, wantCert.Bytes) {
+		t.Errorf("Source certificate in CheckRequest is a %q block that does not match the certificate of the client", gotCert.Type)
+	}
+
+	// The certificate of the server has a DNS SAN and no URI SAN, so the
+	// principal is its DNS SAN. The certificate presented by the server is
+	// available only on Go versions where tls.ConnectionState has a
+	// LocalCertificate field (Go 1.27+); the principal is unset otherwise.
+	wantDestinationPrincipal := ""
+	if _, ok := reflect.TypeOf(tls.ConnectionState{}).FieldByName("LocalCertificate"); ok {
+		wantDestinationPrincipal = "*.test.example.com"
+	}
+	if got := destination.GetPrincipal(); got != wantDestinationPrincipal {
+		t.Errorf("Destination principal in CheckRequest = %q, want %q", got, wantDestinationPrincipal)
+	}
+	if got := destination.GetCertificate(); got != "" {
+		t.Errorf("Destination certificate in CheckRequest = %q, want it to be unset", got)
+	}
+}
+
 // Test verifies that a per-route configuration can disable the ExtAuthz filter
-// on a specific route while other routes remain protected.
+// on a specific route on the server side while other routes remain protected.
 func (s) TestServerExtAuthz_PerRouteOverride(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
 	// Authz server denies all requests
-	authServerAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authServerAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		return &v3authpb.CheckResponse{
 			Status: &statuspb.Status{Code: int32(codes.PermissionDenied)},
 			HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
@@ -1747,71 +1609,10 @@ func (s) TestServerExtAuthz_PerRouteOverride(t *testing.T) {
 			},
 		}, nil
 	})
-	defer stopAuth()
 
-	mgmtServer, nodeID, bootstrapContents, xdsResolver := setup.ManagementServerAndResolver(t)
+	backend, _, _ := newTestServiceBackend(t, nil)
 
-	creds, err := xdscreds.NewServerCredentials(xdscreds.ServerOptions{
-		FallbackCreds: insecure.NewCredentials(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	stub, _, _ := startTestServiceBackend(t)
-
-	servingCh := make(chan struct{})
-	servingModeOpt := xds.ServingModeCallback(func(_ net.Addr, args xds.ServingModeChangeArgs) {
-		if args.Mode == connectivity.ServingModeServing {
-			select {
-			case <-servingCh:
-			default:
-				close(servingCh)
-			}
-		}
-	})
-
-	opts := []grpc.ServerOption{
-		grpc.Creds(creds),
-		servingModeOpt,
-		xds.BootstrapContentsForTesting(bootstrapContents),
-	}
-	if stub.S, err = xds.NewGRPCServer(opts...); err != nil {
-		t.Fatalf("Failed to create xDS enabled server: %v", err)
-	}
-
-	lis, err := testutils.LocalTCPListener()
-	if err != nil {
-		t.Fatalf("LocalTCPListener() failed: %v", err)
-	}
-	readyLis := &acceptNotifyingListener{
-		Listener:    lis,
-		serverReady: *grpcsync.NewEvent(),
-	}
-	stub.Listener = readyLis
-	stubserver.StartTestService(t, stub)
-	defer stub.S.Stop()
-
-	select {
-	case <-readyLis.serverReady.Done():
-	case <-time.After(defaultTestTimeout):
-		t.Fatalf("Timed out waiting for server to start")
-	}
-
-	host, port, err := hostPortFromListener(lis)
-	if err != nil {
-		t.Fatalf("hostPortFromListener failed: %v", err)
-	}
-
-	const serviceName = "my-service-ext-authz-route-override"
-	resources := e2e.DefaultClientResources(e2e.ResourceParams{
-		DialTarget: serviceName,
-		NodeID:     nodeID,
-		Host:       host,
-		Port:       port,
-		SecLevel:   e2e.SecurityLevelNone,
-	})
-
+	// Configure Routes on the server-side Listener.
 	vhs := []*v3routepb.VirtualHost{
 		{
 			Domains: []string{"*"},
@@ -1870,103 +1671,139 @@ func (s) TestServerExtAuthz_PerRouteOverride(t *testing.T) {
 		},
 	}
 
-	inboundLis := buildServerListener(t, host, port, []*v3httppb.HttpFilter{
-		extAuthzHTTPFilter(authServerAddr, &v3extauthzfilterpb.ExtAuthz{}),
-		e2e.HTTPFilter("router", &v3routerpb.Router{}),
-	}, vhs)
-	resources.Listeners = append(resources.Listeners, inboundLis)
-
-	if err := mgmtServer.Update(ctx, resources); err != nil {
-		t.Fatal(err)
-	}
-
-	clientCreds, err := xdscreds.NewClientCredentials(xdscreds.ClientOptions{
-		FallbackCreds: insecure.NewCredentials(),
+	mgmtServer, nodeID, bootstrapContents, resolverBuilder := setup.ManagementServerAndResolver(t)
+	cc := setupTestServerWithParams(t, testServerParams{
+		mgmtServer:        mgmtServer,
+		nodeID:            nodeID,
+		bootstrapContents: bootstrapContents,
+		resolverBuilder:   resolverBuilder,
+		filters:           []*v3httppb.HttpFilter{extAuthzHTTPFilter(authServerAddr, &v3extauthzfilterpb.ExtAuthz{})},
+		virtualHosts:      vhs,
+		backend:           backend,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	cc, err := grpc.NewClient(fmt.Sprintf("xds:///%s", serviceName), grpc.WithTransportCredentials(clientCreds), grpc.WithResolvers(xdsResolver))
-	if err != nil {
-		t.Fatalf("grpc.NewClient failed: %v", err)
-	}
-	defer cc.Close()
-
-	select {
-	case <-servingCh:
-	case <-time.After(defaultTestTimeout):
-		t.Fatalf("Timed out waiting for server to enter SERVING mode")
-	}
 
 	// Protected routes: EmptyCall and FullDuplexCall hit Routes 3 & 4 -> Denied by ExtAuthz
-	makeUnaryRPC(ctx, t, cc, codes.PermissionDenied, nil, nil, nil)
-	makeStreamingRPC(ctx, t, cc, codes.PermissionDenied, nil, nil, nil)
+	verifyUnaryRPC(ctx, t, cc, codes.PermissionDenied, nil, nil, nil, nil)
+	makeStreamingRPC(ctx, t, cc, codes.PermissionDenied, nil, nil, nil, nil)
 
 	// Disabled routes: EmptyCall and FullDuplexCall with header hit Routes 1 & 2 -> Filter disabled on route -> Succeeded
 	disabledCtx := metadata.AppendToOutgoingContext(ctx, "x-disable-ext-authz", "true")
-	makeUnaryRPC(disabledCtx, t, cc, codes.OK, nil, nil, nil)
-	makeStreamingRPC(disabledCtx, t, cc, codes.OK, nil, nil, nil)
+	verifyUnaryRPC(disabledCtx, t, cc, codes.OK, nil, nil, nil, nil)
+	makeStreamingRPC(disabledCtx, t, cc, codes.OK, nil, nil, nil, nil)
 }
 
 // Test verifies that server-side metrics are emitted correctly during RPC
-// execution across different authorization outcomes.
+// execution across different authorization outcomes. Each subtest makes a
+// single RPC, so every expected metric is checked to have been recorded
+// exactly once, with a value of 1.
 func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
+	const (
+		allowedRPCs        = "grpc.server_ext_authz.allowed_rpcs"
+		deniedRPCs         = "grpc.server_ext_authz.denied_rpcs"
+		filterDisabledRPCs = "grpc.server_ext_authz.filter_disabled_rpcs"
+		failedRPCs         = "grpc.server_ext_authz.failed_rpcs"
+	)
 	tests := []struct {
 		name                       string
 		checkFunc                  func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error)
-		filterEnabled              *v3corepb.RuntimeFractionalPercent
+		filterEnabled              *corepb.RuntimeFractionalPercent
+		denyAtDisable              *corepb.RuntimeFeatureFlag
 		decoderHeaderMutationRules *mutationpb.HeaderMutationRules
 		failureModeAllow           bool
-		wantMetric                 string
-		wantNotMetric              string
+		wantCode                   codes.Code
+		// wantMetrics lists the ext_authz metrics expected to be recorded for
+		// the RPC. None of the other ext_authz metrics may be recorded.
+		wantMetrics []string
 	}{
 		{
 			name: "Allowed_RPCs",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.OK)},
 				}, nil
 			},
-			wantMetric: "grpc.server_ext_authz.allowed_rpcs",
+			wantCode:    codes.OK,
+			wantMetrics: []string{allowedRPCs},
+		},
+		{
+			name: "Allowed_RPCs_WithHeaderMutations",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
+							},
+							HeadersToRemove: []string{"k2"},
+							ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "k3", Value: "v3"}},
+							},
+						},
+					},
+				}, nil
+			},
+			decoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
+				AllowExpression:    &matcherpb.RegexMatcher{Regex: "^k.*"},
+				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
+				DisallowIsError:    wrapperspb.Bool(true),
+			},
+			wantCode:    codes.OK,
+			wantMetrics: []string{allowedRPCs},
 		},
 		{
 			name: "Denied_RPCs",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.PermissionDenied)},
 				}, nil
 			},
-			wantMetric: "grpc.server_ext_authz.denied_rpcs",
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs},
 		},
 		{
-			name: "Failed_RPCs_DeniedHeaderMutationFailed",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
+			name: "Denied_RPCs_WithDeniedResponse",
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.PermissionDenied)},
 					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
 						DeniedResponse: &v3authpb.DeniedHttpResponse{
 							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
+						},
+					},
+				}, nil
+			},
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs},
+		},
+		{
+			name: "Denied_RPCs_WithDeniedResponseHeaders",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.PermissionDenied)},
+					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
+						DeniedResponse: &v3authpb.DeniedHttpResponse{
+							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "custom-denied-header", Value: "custom-val"}},
+							},
+						},
+					},
+				}, nil
+			},
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs},
+		},
+		{
+			name: "Failed_RPCs_DeniedHeaderMutationFailed",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.PermissionDenied)},
+					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
+						DeniedResponse: &v3authpb.DeniedHttpResponse{
+							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
 							},
 						},
 					},
@@ -1976,25 +1813,19 @@ func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
 				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^disallowed-header$"},
 				DisallowIsError:    wrapperspb.Bool(true),
 			},
-			wantMetric:    "grpc.server_ext_authz.failed_rpcs",
-			wantNotMetric: "grpc.server_ext_authz.denied_rpcs",
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs, failedRPCs},
 		},
 		{
 			name: "Failed_RPCs_DeniedHeaderMutationFailed_FailureModeAllow",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.PermissionDenied)},
 					HttpResponse: &v3authpb.CheckResponse_DeniedResponse{
 						DeniedResponse: &v3authpb.DeniedHttpResponse{
 							Status: &v3typepb.HttpStatus{Code: v3typepb.StatusCode_Forbidden},
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "disallowed-header", Value: "val"}},
 							},
 						},
 					},
@@ -2005,47 +1836,58 @@ func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
 				DisallowIsError:    wrapperspb.Bool(true),
 			},
 			failureModeAllow: true,
-			wantMetric:       "grpc.server_ext_authz.failed_rpcs",
-			wantNotMetric:    "grpc.server_ext_authz.denied_rpcs",
+			wantCode:         codes.OK,
+			wantMetrics:      []string{failedRPCs, allowedRPCs},
 		},
 		{
 			name: "FilterDisabled_RPCs",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
+			filterEnabled: &corepb.RuntimeFractionalPercent{
 				DefaultValue: &v3typepb.FractionalPercent{
 					Numerator:   0,
 					Denominator: v3typepb.FractionalPercent_HUNDRED,
 				},
 			},
-			wantMetric: "grpc.server_ext_authz.filter_disabled_rpcs",
+			wantCode:    codes.OK,
+			wantMetrics: []string{allowedRPCs, filterDisabledRPCs},
+		},
+		{
+			name: "FilterDisabled_RPCs_DenyAtDisable",
+			filterEnabled: &corepb.RuntimeFractionalPercent{
+				DefaultValue: &v3typepb.FractionalPercent{
+					Numerator:   0,
+					Denominator: v3typepb.FractionalPercent_HUNDRED,
+				},
+			},
+			denyAtDisable: &corepb.RuntimeFeatureFlag{DefaultValue: wrapperspb.Bool(true)},
+			wantCode:      codes.PermissionDenied,
+			wantMetrics:   []string{deniedRPCs, filterDisabledRPCs},
 		},
 		{
 			name: "Failed_RPCs",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return nil, status.Error(codes.Internal, "internal server error")
 			},
-			wantMetric: "grpc.server_ext_authz.failed_rpcs",
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs, failedRPCs},
+		},
+		{
+			name: "Failed_RPCs_FailureModeAllow",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return nil, status.Error(codes.Internal, "internal server error")
+			},
+			failureModeAllow: true,
+			wantCode:         codes.OK,
+			wantMetrics:      []string{failedRPCs, allowedRPCs},
 		},
 		{
 			name: "Failed_RPCs_HeaderMutationFailed",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.OK)},
 					HttpResponse: &v3authpb.CheckResponse_OkResponse{
 						OkResponse: &v3authpb.OkHttpResponse{
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}},
 							},
 						},
 					},
@@ -2055,24 +1897,18 @@ func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
 				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
 				DisallowIsError:    wrapperspb.Bool(true),
 			},
-			wantMetric:    "grpc.server_ext_authz.failed_rpcs",
-			wantNotMetric: "grpc.server_ext_authz.allowed_rpcs",
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs, failedRPCs},
 		},
 		{
 			name: "Failed_RPCs_HeaderMutationFailed_FailureModeAllow",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.OK)},
 					HttpResponse: &v3authpb.CheckResponse_OkResponse{
 						OkResponse: &v3authpb.OkHttpResponse{
-							Headers: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},
+							Headers: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}},
 							},
 						},
 					},
@@ -2083,24 +1919,57 @@ func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
 				DisallowIsError:    wrapperspb.Bool(true),
 			},
 			failureModeAllow: true,
-			wantMetric:       "grpc.server_ext_authz.failed_rpcs",
-			wantNotMetric:    "grpc.server_ext_authz.allowed_rpcs",
+			wantCode:         codes.OK,
+			wantMetrics:      []string{failedRPCs, allowedRPCs},
 		},
 		{
-			name: "Failed_RPCs_ResponseHeaderMutationFailed",
-			filterEnabled: &v3corepb.RuntimeFractionalPercent{
-				DefaultValue: &v3typepb.FractionalPercent{
-					Numerator:   100,
-					Denominator: v3typepb.FractionalPercent_HUNDRED,
-				},
-			},
+			name: "Failed_RPCs_HeadersToRemoveFailed",
 			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 				return &v3authpb.CheckResponse{
 					Status: &statuspb.Status{Code: int32(codes.OK)},
 					HttpResponse: &v3authpb.CheckResponse_OkResponse{
 						OkResponse: &v3authpb.OkHttpResponse{
-							ResponseHeadersToAdd: []*v3corepb.HeaderValueOption{
-								{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}},
+							HeadersToRemove: []string{"a1"},
+						},
+					},
+				}, nil
+			},
+			decoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
+				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
+				DisallowIsError:    wrapperspb.Bool(true),
+			},
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs, failedRPCs},
+		},
+		{
+			name: "Failed_RPCs_HeadersToRemoveFailed_FailureModeAllow",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							HeadersToRemove: []string{"a1"},
+						},
+					},
+				}, nil
+			},
+			decoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
+				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
+				DisallowIsError:    wrapperspb.Bool(true),
+			},
+			failureModeAllow: true,
+			wantCode:         codes.OK,
+			wantMetrics:      []string{failedRPCs, allowedRPCs},
+		},
+		{
+			name: "Failed_RPCs_ResponseHeaderMutationFailed",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}},
 							},
 						},
 					},
@@ -2110,65 +1979,94 @@ func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
 				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
 				DisallowIsError:    wrapperspb.Bool(true),
 			},
-			wantMetric:    "grpc.server_ext_authz.failed_rpcs",
-			wantNotMetric: "grpc.server_ext_authz.allowed_rpcs",
+			wantCode:    codes.PermissionDenied,
+			wantMetrics: []string{deniedRPCs, failedRPCs},
+		},
+		{
+			name: "Failed_RPCs_ResponseHeaderMutationFailed_FailureModeAllow",
+			checkFunc: func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "a1", Value: "v1"}},
+							},
+						},
+					},
+				}, nil
+			},
+			decoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
+				DisallowExpression: &matcherpb.RegexMatcher{Regex: "^a1$"},
+				DisallowIsError:    wrapperspb.Bool(true),
+			},
+			failureModeAllow: true,
+			wantCode:         codes.OK,
+			wantMetrics:      []string{failedRPCs, allowedRPCs},
 		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			for _, rpcType := range []string{"Unary", "Streaming"} {
 				t.Run(rpcType, func(t *testing.T) {
-					authAddr, stop := startTestAuthServer(t, test.checkFunc)
-					defer stop()
+					authAddr := startServerSideTestAuthzServer(t, test.checkFunc)
 
-					backend, _, _ := startTestServiceBackend(t)
+					backend, _, _ := newTestServiceBackend(t, nil)
+
 					extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{
 						FilterEnabled:              test.filterEnabled,
+						DenyAtDisable:              test.denyAtDisable,
 						DecoderHeaderMutationRules: test.decoderHeaderMutationRules,
 						FailureModeAllow:           test.failureModeAllow,
 					}
 
 					tmr := teststats.NewTestMetricsRecorder()
-					cc := setupXDSListenerAndClientWithServerOptions(t, backend, []grpc.ServerOption{grpc.StatsHandler(tmr)}, extAuthzHTTPFilter(authAddr, extAuthzCfg))
+					cc := setupTestServer(t, authAddr, extAuthzCfg, backend, grpc.StatsHandler(tmr))
+
+					client := testgrpc.NewTestServiceClient(cc)
 					ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 					defer cancel()
 
-					client := testgrpc.NewTestServiceClient(cc)
 					if rpcType == "Unary" {
-						client.EmptyCall(ctx, &testpb.Empty{}, grpc.WaitForReady(true))
+						if _, err := client.EmptyCall(ctx, &testpb.Empty{}); status.Code(err) != test.wantCode {
+							t.Fatalf("EmptyCall RPC returned status code %v, want %v", status.Code(err), test.wantCode)
+						}
 					} else {
 						stream, err := client.FullDuplexCall(ctx)
 						if err == nil {
+							// Send one empty message and close the sending
+							// side. Ignore the errors from the send and close,
+							// and rely on the error returned from recv.
 							stream.Send(&testpb.StreamingOutputCallRequest{})
 							stream.CloseSend()
-							stream.Recv()
-						}
-					}
-
-					wantData := teststats.MetricsData{
-						Handle:    estats.DescriptorForMetric(test.wantMetric),
-						IntIncr:   1,
-						LabelKeys: nil,
-						LabelVals: nil,
-					}
-					// Poll until the specific metric is recorded, then assert ALL fields with cmp.Diff
-					for {
-						if got, ok := tmr.MetricsData(test.wantMetric); ok {
-							if diff := cmp.Diff(wantData, got); diff != "" {
-								t.Fatalf("MetricsData mismatch (-want, +got):\n%s", diff)
+							if _, err = stream.Recv(); errors.Is(err, io.EOF) {
+								err = nil
 							}
-							break
 						}
-						select {
-						case <-ctx.Done():
-							t.Fatalf("Timed out waiting for metric %q: %v", test.wantMetric, ctx.Err())
-						case <-time.After(10 * time.Millisecond):
+						if status.Code(err) != test.wantCode {
+							t.Fatalf("FullDuplexCall RPC returned status code %v, want %v", status.Code(err), test.wantCode)
 						}
 					}
 
-					if test.wantNotMetric != "" {
-						if got, ok := tmr.MetricsData(test.wantNotMetric); ok {
-							t.Fatalf("Unexpected metric recorded %q: %v", test.wantNotMetric, got)
+					// The interceptor records metrics before the RPC is passed
+					// to the handler or failed, so they are all recorded by
+					// the time the client receives the status of the RPC
+					// above. Per gRFC A92, server-side metrics have no labels.
+					for _, name := range []string{allowedRPCs, deniedRPCs, filterDisabledRPCs, failedRPCs} {
+						got := tmr.MetricsData(name)
+						if !slices.Contains(test.wantMetrics, name) {
+							if got != nil {
+								t.Errorf("Unexpected metric %q recorded", name)
+							}
+							continue
+						}
+						want := &teststats.MetricsData{
+							Handle:      estats.DescriptorForMetric(name),
+							IntIncr:     1,
+							RecordCount: 1,
+						}
+						if diff := cmp.Diff(want, got); diff != "" {
+							t.Errorf("Metric %q mismatch (-want, +got):\n%s", name, diff)
 						}
 					}
 				})
@@ -2177,33 +2075,32 @@ func (s) TestServerExtAuthz_ServerMetrics(t *testing.T) {
 	}
 }
 
-// Test verifies the ext_authz filter when the xDS server is not configured
-// with the trusted_xds_server feature. On this path the credentials in the
-// GrpcService proto are ignored, and the filter config is accepted only
-// because the external authorization server's target is present in the
-// bootstrap allowed_grpc_services map, whose credentials are used for the
-// side channel (gRFC A102). Verifies that a data-plane RPC flows through
+// Test verifies the ext_authz filter on the server side when the xDS server is
+// not configured with the trusted_xds_server feature. On this path the
+// credentials in the GrpcService proto are ignored, and the filter config is
+// accepted only because the external authorization server's target is present
+// in the bootstrap allowed_grpc_services map, whose credentials are used for
+// the side channel (gRFC A102). Verifies that a data-plane RPC flows through
 // the external authorization server end-to-end.
 func (s) TestServerExtAuthz_UntrustedServerAllowedGRPCServices(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
 	const mutatedHeader = "request-mutated"
-	authAddr, stopAuth := startTestAuthServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
 		return &v3authpb.CheckResponse{
 			Status: &statuspb.Status{Code: int32(codes.OK)},
 			HttpResponse: &v3authpb.CheckResponse_OkResponse{
 				OkResponse: &v3authpb.OkHttpResponse{
-					Headers: []*v3corepb.HeaderValueOption{
-						{Header: &v3corepb.HeaderValue{Key: mutatedHeader, Value: "true"}},
+					Headers: []*corepb.HeaderValueOption{
+						{Header: &corepb.HeaderValue{Key: mutatedHeader, Value: "true"}},
 					},
 				},
 			},
 		}, nil
 	})
-	defer stopAuth()
 
-	backend, gotUnaryMD, gotStreamingMD := startTestServiceBackend(t)
+	backend, gotUnaryMD, gotStreamingMD := newTestServiceBackend(t, nil)
 
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{AllowResourceSubset: true})
 	nodeID := uuid.New().String()
@@ -2221,70 +2118,14 @@ func (s) TestServerExtAuthz_UntrustedServerAllowedGRPCServices(t *testing.T) {
 		t.Fatalf("Failed to create xDS resolver: %v", err)
 	}
 
-	creds, err := xdscreds.NewServerCredentials(xdscreds.ServerOptions{
-		FallbackCreds: insecure.NewCredentials(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	opts := []grpc.ServerOption{
-		grpc.Creds(creds),
-		xds.ServingModeCallback(func(addr net.Addr, args xds.ServingModeChangeArgs) {
-			t.Logf("Serving mode for listener %q changed to %q, err: %v", addr.String(), args.Mode, args.Err)
-		}),
-		xds.BootstrapContentsForTesting(bc),
-	}
-	if backend.S, err = xds.NewGRPCServer(opts...); err != nil {
-		t.Fatalf("Failed to create xDS enabled server: %v", err)
-	}
-
-	lis, err := testutils.LocalTCPListener()
-	if err != nil {
-		t.Fatalf("LocalTCPListener() failed: %v", err)
-	}
-	readyLis := &acceptNotifyingListener{
-		Listener:    lis,
-		serverReady: *grpcsync.NewEvent(),
-	}
-	backend.Listener = readyLis
-	stubserver.StartTestService(t, backend)
-	defer backend.S.Stop()
-
-	select {
-	case <-readyLis.serverReady.Done():
-	case <-time.After(defaultTestTimeout):
-		t.Fatalf("Timed out waiting for server to start")
-	}
-
-	host, port, err := hostPortFromListener(lis)
-	if err != nil {
-		t.Fatalf("hostPortFromListener failed: %v", err)
-	}
-
-	const serviceName = "service-untrusted"
-	resources := e2e.DefaultClientResources(e2e.ResourceParams{
-		DialTarget: serviceName,
-		NodeID:     nodeID,
-		Host:       host,
-		Port:       port,
-		SecLevel:   e2e.SecurityLevelNone,
-	})
-
 	extAuthzConfig := &v3extauthzfilterpb.ExtAuthz{
 		Services: &v3extauthzfilterpb.ExtAuthz_GrpcService{
-			GrpcService: &v3corepb.GrpcService{
-				TargetSpecifier: &v3corepb.GrpcService_GoogleGrpc_{
-					GoogleGrpc: &v3corepb.GrpcService_GoogleGrpc{
+			GrpcService: &corepb.GrpcService{
+				TargetSpecifier: &corepb.GrpcService_GoogleGrpc_{
+					GoogleGrpc: &corepb.GrpcService_GoogleGrpc{
 						TargetUri: authAddr,
 					},
 				},
-			},
-		},
-		FilterEnabled: &v3corepb.RuntimeFractionalPercent{
-			DefaultValue: &v3typepb.FractionalPercent{
-				Numerator:   100,
-				Denominator: v3typepb.FractionalPercent_HUNDRED,
 			},
 		},
 		DecoderHeaderMutationRules: &mutationpb.HeaderMutationRules{
@@ -2292,47 +2133,62 @@ func (s) TestServerExtAuthz_UntrustedServerAllowedGRPCServices(t *testing.T) {
 		},
 	}
 
-	vhs := []*v3routepb.VirtualHost{
-		{
-			Domains: []string{"*"},
-			Routes: []*v3routepb.Route{
-				{
-					Match: &v3routepb.RouteMatch{
-						PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: "/"},
-					},
-					Action: &v3routepb.Route_NonForwardingAction{},
-				},
-			},
-		},
-	}
-
-	inboundLis := buildServerListener(t, host, port, []*v3httppb.HttpFilter{
-		e2e.HTTPFilter("com.google.grpc.ext_authz", extAuthzConfig),
-		e2e.HTTPFilter("router", &v3routerpb.Router{}),
-	}, vhs)
-	resources.Listeners = append(resources.Listeners, inboundLis)
-
-	updateCtx, updateCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer updateCancel()
-	if err := managementServer.Update(updateCtx, resources); err != nil {
-		t.Fatalf("managementServer.Update() failed: %v", err)
-	}
-
-	clientCreds, err := xdscreds.NewClientCredentials(xdscreds.ClientOptions{
-		FallbackCreds: insecure.NewCredentials(),
+	cc := setupTestServerWithParams(t, testServerParams{
+		mgmtServer:        managementServer,
+		nodeID:            nodeID,
+		bootstrapContents: bc,
+		resolverBuilder:   xdsResolver,
+		filters:           []*v3httppb.HttpFilter{e2e.HTTPFilter("com.google.grpc.ext_authz", extAuthzConfig)},
+		backend:           backend,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 
-	dopts := []grpc.DialOption{grpc.WithTransportCredentials(clientCreds), grpc.WithResolvers(xdsResolver)}
-	cc, err := grpc.NewClient("xds:///"+serviceName, dopts...)
-	if err != nil {
-		t.Fatalf("Failed to create a gRPC client: %v", err)
-	}
-	defer cc.Close()
+	wantHeaders := metadata.Pairs(":authority", "service-name", mutatedHeader, "true")
+	verifyUnaryRPC(ctx, t, cc, codes.OK, nil, nil, gotUnaryMD, wantHeaders)
+	makeStreamingRPC(ctx, t, cc, codes.OK, nil, nil, gotStreamingMD, wantHeaders)
+}
 
-	wantHeaders := metadata.Pairs(":authority", serviceName, mutatedHeader, "true")
-	makeUnaryRPC(ctx, t, cc, codes.OK, nil, gotUnaryMD, wantHeaders)
-	makeStreamingRPC(ctx, t, cc, codes.OK, nil, gotStreamingMD, wantHeaders)
+// Test verifies that the filter is not supported on the server side when it is
+// enabled only on the client side, since gRFC A92 guards each side with its
+// own environment variable. Verifies that the server rejects a Listener
+// resource that configures the filter, and reports that it is not serving
+// with that error.
+func (s) TestServerExtAuthz_EnabledOnClientOnly_ListenerRejected(t *testing.T) {
+	// Enable the filter on the client side only.
+	testutils.SetEnvConfig(t, &envconfig.XDSServerExtAuthzEnabled, false)
+	authAddr := startTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+		return &v3authpb.CheckResponse{Status: &statuspb.Status{Code: int32(codes.OK)}}, nil
+	})
+
+	backend, _, _ := newTestServiceBackend(t, nil)
+
+	// The server reports the first change of its serving mode on modeCh, and
+	// drops the subsequent ones.
+	modeCh := make(chan xds.ServingModeChangeArgs, 1)
+	mgmtServer, nodeID, bootstrapContents, resolverBuilder := setup.ManagementServerAndResolver(t)
+	startTestServerWithParams(t, testServerParams{
+		mgmtServer:        mgmtServer,
+		nodeID:            nodeID,
+		bootstrapContents: bootstrapContents,
+		resolverBuilder:   resolverBuilder,
+		filters:           []*v3httppb.HttpFilter{extAuthzHTTPFilter(authAddr, &v3extauthzfilterpb.ExtAuthz{})},
+		backend:           backend,
+	}, func(args xds.ServingModeChangeArgs) {
+		select {
+		case modeCh <- args:
+		default:
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	const wantErr = `HTTP filter "com.google.grpc.ext_authz" not supported server-side`
+	select {
+	case args := <-modeCh:
+		if args.Mode != connectivity.ServingModeNotServing || args.Err == nil || !strings.Contains(args.Err.Error(), wantErr) {
+			t.Fatalf("Server reported serving mode %q with error: %v, want serving mode %q with an error containing %q", args.Mode, args.Err, connectivity.ServingModeNotServing, wantErr)
+		}
+	case <-ctx.Done():
+		t.Fatalf("Timeout when waiting for the server to report its serving mode")
+	}
 }

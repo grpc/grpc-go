@@ -30,11 +30,13 @@ var (
 	// the given config, returning the client connection and a cleanup function
 	// to close it. This can be overridden for testing purposes.
 	CreateExtAuthzChannel = func(server *grpcservice.Config) (grpc.ClientConnInterface, func(), error) {
-		return httpfilter.DialgRPCService(server)
+		return httpfilter.DialGRPCService(server)
 	}
 
 	// RegisterForTesting registers the external authorization HTTP Filter for
-	// testing purposes.
+	// testing purposes. The filter is registered for the sides on which it is
+	// enabled through the corresponding environment variables at the time of
+	// the call, and is not registered if it is enabled on neither side.
 	RegisterForTesting func()
 
 	// UnregisterForTesting unregisters the external authorization HTTP Filter for

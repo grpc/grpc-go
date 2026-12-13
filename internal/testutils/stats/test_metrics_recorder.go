@@ -43,12 +43,10 @@ type TestMetricsRecorder struct {
 	intGaugeCh       *testutils.Channel
 	intUpDownCountCh *testutils.Channel
 
-	// mu protects data and metricsData.
+	// mu protects data.
 	mu sync.Mutex
 	// data is the most recent update for each metric name.
-	data map[string]float64
-	// metricsData is the most recent MetricsData for each metric name.
-	metricsData map[string]MetricsData
+	data map[string]*MetricsData
 }
 
 // NewTestMetricsRecorder returns a new TestMetricsRecorder.
@@ -61,8 +59,7 @@ func NewTestMetricsRecorder() *TestMetricsRecorder {
 		intGaugeCh:       testutils.NewChannelWithSize(10),
 		intUpDownCountCh: testutils.NewChannelWithSize(10),
 
-		data:        make(map[string]float64),
-		metricsData: make(map[string]MetricsData),
+		data: make(map[string]*MetricsData),
 	}
 }
 
@@ -71,25 +68,31 @@ func NewTestMetricsRecorder() *TestMetricsRecorder {
 func (r *TestMetricsRecorder) Metric(name string) (float64, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	data, ok := r.data[name]
-	return data, ok
+	md, ok := r.data[name]
+	if !ok {
+		return 0, false
+	}
+	switch md.Handle.Type {
+	case estats.MetricTypeFloatCount, estats.MetricTypeFloatHisto:
+		return md.FloatIncr, true
+	default:
+		return float64(md.IntIncr), true
+	}
 }
 
-// MetricsData returns the most recent MetricsData for a metric, and whether
-// this recorder has received data for that metric.
-func (r *TestMetricsRecorder) MetricsData(name string) (MetricsData, bool) {
+// MetricsData returns the most recent data recorded for the named metric, or
+// nil if none has been recorded.
+func (r *TestMetricsRecorder) MetricsData(name string) *MetricsData {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	d, ok := r.metricsData[name]
-	return d, ok
+	return r.data[name]
 }
 
 // ClearMetrics clears the metrics data store of the test metrics recorder.
 func (r *TestMetricsRecorder) ClearMetrics() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.data = make(map[string]float64)
-	r.metricsData = make(map[string]MetricsData)
+	r.data = make(map[string]*MetricsData)
 }
 
 // MetricsData represents data associated with a metric.
@@ -164,34 +167,17 @@ func (r *TestMetricsRecorder) RecordInt64Count(handle *estats.Int64CountHandle, 
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
 	})
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = float64(incr)
-	r.metricsData[handle.Name] = MetricsData{
-		Handle:    handle.Descriptor(),
-		IntIncr:   incr,
-		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
-		LabelVals: labels,
-	}
 }
 
 // RecordInt64UpDownCount sends the metrics data to the intUpDownCountCh channel and updates
 // the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordInt64UpDownCount(handle *estats.Int64UpDownCountHandle, incr int64, labels ...string) {
-	r.intUpDownCountCh.ReceiveOrFail()
-	md := MetricsData{
+	r.record(r.intUpDownCountCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		IntIncr:   incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
-	}
-	r.intUpDownCountCh.Send(md)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = float64(incr)
-	r.metricsData[handle.Name] = md
+	})
 }
 
 // WaitForFloat64Count waits for a float count metric to be recorded and
@@ -212,19 +198,12 @@ func (r *TestMetricsRecorder) WaitForFloat64Count(ctx context.Context, metricsDa
 // RecordFloat64Count sends the metrics data to the floatCountCh channel and
 // updates the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordFloat64Count(handle *estats.Float64CountHandle, incr float64, labels ...string) {
-	md := MetricsData{
+	r.record(r.floatCountCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		FloatIncr: incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
-	}
-	r.floatCountCh.ReceiveOrFail()
-	r.floatCountCh.Send(md)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = incr
-	r.metricsData[handle.Name] = md
+	})
 }
 
 // WaitForInt64Histo waits for an int histo metric to be recorded and verifies
@@ -245,19 +224,12 @@ func (r *TestMetricsRecorder) WaitForInt64Histo(ctx context.Context, metricsData
 // RecordInt64Histo sends the metrics data to the intHistoCh channel and updates
 // the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordInt64Histo(handle *estats.Int64HistoHandle, incr int64, labels ...string) {
-	md := MetricsData{
+	r.record(r.intHistoCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		IntIncr:   incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
-	}
-	r.intHistoCh.ReceiveOrFail()
-	r.intHistoCh.Send(md)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = float64(incr)
-	r.metricsData[handle.Name] = md
+	})
 }
 
 // WaitForFloat64Histo waits for a float histo metric to be recorded and
@@ -278,19 +250,12 @@ func (r *TestMetricsRecorder) WaitForFloat64Histo(ctx context.Context, metricsDa
 // RecordFloat64Histo sends the metrics data to the floatHistoCh channel and
 // updates the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordFloat64Histo(handle *estats.Float64HistoHandle, incr float64, labels ...string) {
-	md := MetricsData{
+	r.record(r.floatHistoCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		FloatIncr: incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
-	}
-	r.floatHistoCh.ReceiveOrFail()
-	r.floatHistoCh.Send(md)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = incr
-	r.metricsData[handle.Name] = md
+	})
 }
 
 // WaitForInt64Gauge waits for a int gauge metric to be recorded and verifies
@@ -310,19 +275,12 @@ func (r *TestMetricsRecorder) WaitForInt64Gauge(ctx context.Context, metricsData
 // RecordInt64Gauge sends the metrics data to the intGaugeCh channel and updates
 // the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordInt64Gauge(handle *estats.Int64GaugeHandle, incr int64, labels ...string) {
-	md := MetricsData{
+	r.record(r.intGaugeCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		IntIncr:   incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
-	}
-	r.intGaugeCh.ReceiveOrFail()
-	r.intGaugeCh.Send(md)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = float64(incr)
-	r.metricsData[handle.Name] = md
+	})
 }
 
 // To implement a estats.AsyncMetricsRecorder, which allows it to be used in async metrics:
@@ -330,19 +288,12 @@ func (r *TestMetricsRecorder) RecordInt64Gauge(handle *estats.Int64GaugeHandle, 
 // RecordInt64AsyncGauge sends the metrics data to the intGaugeCh channel and updates
 // the internal data map with the recorded value.
 func (r *TestMetricsRecorder) RecordInt64AsyncGauge(handle *estats.Int64AsyncGaugeHandle, incr int64, labels ...string) {
-	md := MetricsData{
+	r.record(r.intGaugeCh, MetricsData{
 		Handle:    handle.Descriptor(),
 		IntIncr:   incr,
 		LabelKeys: append(handle.Labels, handle.OptionalLabels...),
 		LabelVals: labels,
-	}
-	r.intGaugeCh.ReceiveOrFail()
-	r.intGaugeCh.Send(md)
-
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.data[handle.Name] = float64(incr)
-	r.metricsData[handle.Name] = md
+	})
 }
 
 // ReadFloat64Histo waits for a float64 histogram metric to be recorded and returns its data.

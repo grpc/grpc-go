@@ -28,6 +28,9 @@ import (
 
 // localPrincipalFromAuthInfo extracts the principal from the local (server)
 // certificate presented during the TLS handshake, available in Go 1.27+.
+//
+// The local certificate is only available for connections whose TLS session
+// was not resumed, so an empty string is returned for resumed sessions.
 func localPrincipalFromAuthInfo(authInfo credentials.AuthInfo) string {
 	tlsInfo, ok := authInfo.(credentials.TLSInfo)
 	if !ok {

@@ -21,8 +21,6 @@ package extauthz
 import (
 	"context"
 	"encoding/json"
-	"context"
-	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -30,17 +28,12 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpctest"
 	"google.golang.org/grpc/internal/resolver"
-	"google.golang.org/grpc/internal/resolver"
 	"google.golang.org/grpc/internal/testutils"
-	"google.golang.org/grpc/internal/xds/bootstrap"
 	"google.golang.org/grpc/internal/xds/bootstrap"
 	"google.golang.org/grpc/internal/xds/grpcservice"
 	"google.golang.org/grpc/internal/xds/httpfilter"
@@ -50,9 +43,6 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
-
-	xdscreds "google.golang.org/grpc/internal/xds/credentials"
-	iextauthz "google.golang.org/grpc/internal/xds/httpfilter/ext_authz/internal"
 
 	xdscreds "google.golang.org/grpc/internal/xds/credentials"
 	iextauthz "google.golang.org/grpc/internal/xds/httpfilter/ext_authz/internal"
@@ -105,39 +95,6 @@ func testParseOptions(t *testing.T, targets ...string) httpfilter.ParseOptions {
 	allowedJSON, err := json.Marshal(allowed)
 	if err != nil {
 		t.Fatalf("Failed to marshal allowed_grpc_services: %v", err)
-// allowlistInsecureCreds carries the identity of the insecure channel
-// credentials configured for allowlisted targets by testParseOptions; want
-// configs compare against it by identity. It carries a real insecure bundle
-// so that configs built from it can be dialed.
-var allowlistInsecureCreds = xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "insecure"}, nil)
-
-// testPerRPCCreds is a no-op PerRPCCredentials for fixtures whose configs are
-// dialed for real.
-type testPerRPCCreds struct{}
-
-func (testPerRPCCreds) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return nil, nil
-}
-
-func (testPerRPCCreds) RequireTransportSecurity() bool { return false }
-
-// testParseOptions returns ParseOptions whose bootstrap
-// configuration allowlists the given side-channel targets with insecure
-// channel credentials. The returned options carry a ServerConfig without the
-// trusted_xds_server feature, so the delivering server is untrusted and
-// GrpcService parsing takes the allowed_grpc_services path.
-func testParseOptions(t *testing.T, targets ...string) httpfilter.ParseOptions {
-	t.Helper()
-
-	testutils.SetEnvConfig(t, &envconfig.XDSClientExtAuthzEnabled, true)
-
-	allowed := make(map[string]json.RawMessage, len(targets))
-	for _, target := range targets {
-		allowed[target] = json.RawMessage(`{"channel_creds": [{"type": "insecure"}]}`)
-	}
-	allowedJSON, err := json.Marshal(allowed)
-	if err != nil {
-		t.Fatalf("Failed to marshal allowed_grpc_services: %v", err)
 	}
 	contents, err := bootstrap.NewContentsForTesting(bootstrap.ConfigOptionsForTesting{
 		Servers:             []byte(`[{"server_uri": "passthrough:///unused", "channel_creds": [{"type": "insecure"}]}]`),
@@ -150,23 +107,7 @@ func testParseOptions(t *testing.T, targets ...string) httpfilter.ParseOptions {
 	config, err := bootstrap.NewConfigFromContents(contents)
 	if err != nil {
 		t.Fatalf("Failed to parse bootstrap contents: %v", err)
-	contents, err := bootstrap.NewContentsForTesting(bootstrap.ConfigOptionsForTesting{
-		Servers:             []byte(`[{"server_uri": "passthrough:///unused", "channel_creds": [{"type": "insecure"}]}]`),
-		Node:                []byte(`{"id": "test-node"}`),
-		AllowedGRPCServices: allowedJSON,
-	})
-	if err != nil {
-		t.Fatalf("Failed to create bootstrap contents: %v", err)
 	}
-	config, err := bootstrap.NewConfigFromContents(contents)
-	if err != nil {
-		t.Fatalf("Failed to parse bootstrap contents: %v", err)
-	}
-	untrustedServer, err := bootstrap.ServerConfigForTesting(bootstrap.ServerConfigTestingOptions{URI: "untrusted-server:1234"})
-	if err != nil {
-		t.Fatalf("ServerConfigForTesting() failed: %v", err)
-	}
-	return httpfilter.ParseOptions{BootstrapConfig: config, ServerConfig: untrustedServer}
 	untrustedServer, err := bootstrap.ServerConfigForTesting(bootstrap.ServerConfigTestingOptions{URI: "untrusted-server:1234"})
 	if err != nil {
 		t.Fatalf("ServerConfigForTesting() failed: %v", err)
@@ -191,7 +132,6 @@ var cmpOpts = []cmp.Option{
 // authorization filter configurations into their internal representation.
 func (s) TestParseFilterConfig_Success(t *testing.T) {
 	opts := testParseOptions(t, "localhost:1234", "localhost:5678")
-	opts := testParseOptions(t, "localhost:1234", "localhost:5678")
 
 	tests := []struct {
 		name    string
@@ -215,8 +155,6 @@ func (s) TestParseFilterConfig_Success(t *testing.T) {
 			}),
 			wantCfg: config{
 				grpcService: &grpcservice.Config{
-					TargetURI:          "localhost:1234",
-					ChannelCredentials: allowlistInsecureCreds,
 					TargetURI:          "localhost:1234",
 					ChannelCredentials: allowlistInsecureCreds,
 				},
@@ -277,8 +215,6 @@ func (s) TestParseFilterConfig_Success(t *testing.T) {
 				grpcService: &grpcservice.Config{
 					TargetURI:          "localhost:5678",
 					ChannelCredentials: allowlistInsecureCreds,
-					TargetURI:          "localhost:5678",
-					ChannelCredentials: allowlistInsecureCreds,
 				},
 				filterEnabled: xdsresource.FractionalPercent{
 					Numerator:   50,
@@ -308,7 +244,6 @@ func (s) TestParseFilterConfig_Success(t *testing.T) {
 			t.Log(tt.desc)
 			b := builder{}
 			got, err := b.ParseFilterConfig(tt.cfg, opts)
-			got, err := b.ParseFilterConfig(tt.cfg, opts)
 			if err != nil {
 				t.Fatalf("ParseFilterConfig() failed with unexpected error: %v", err)
 			}
@@ -322,7 +257,6 @@ func (s) TestParseFilterConfig_Success(t *testing.T) {
 // Test verifies that ParseFilterConfig returns an error when provided with
 // invalid or unsupported configurations.
 func (s) TestParseFilterConfig_Failure(t *testing.T) {
-	opts := testParseOptions(t, "localhost:1234")
 	opts := testParseOptions(t, "localhost:1234")
 
 	tests := []struct {
@@ -367,7 +301,6 @@ func (s) TestParseFilterConfig_Failure(t *testing.T) {
 				},
 			}),
 			wantErr: "extauthz: failed to parse grpc_service: grpcservice: only google_grpc GrpcService config is supported",
-			wantErr: "extauthz: failed to parse grpc_service: grpcservice: only google_grpc GrpcService config is supported",
 		},
 		{
 			name: "InvalidServerConfig_EmptyTargetURI",
@@ -383,7 +316,6 @@ func (s) TestParseFilterConfig_Failure(t *testing.T) {
 					},
 				},
 			}),
-			wantErr: "extauthz: failed to parse grpc_service: grpcservice: target_uri must be non-empty",
 			wantErr: "extauthz: failed to parse grpc_service: grpcservice: target_uri must be non-empty",
 		},
 		{
@@ -425,7 +357,6 @@ func (s) TestParseFilterConfig_Failure(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Log(tt.desc)
 			b := builder{}
-			if _, err := b.ParseFilterConfig(tt.cfg, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 			if _, err := b.ParseFilterConfig(tt.cfg, opts); err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 				t.Fatalf("ParseFilterConfig() returned error = %v, wantErr containing %v", err, tt.wantErr)
 			}
@@ -588,6 +519,57 @@ func (s) TestParseFilterEnabled(t *testing.T) {
 	}
 }
 
+// Test verifies that when filter_enabled is set to less than 100%, external
+// authorization is enabled for an RPC only if the random number drawn for it,
+// in the range [0, denominator), is less than the numerator.
+func (s) TestIsExtAuthzFilterEnabled(t *testing.T) {
+	tests := []struct {
+		name          string
+		filterEnabled xdsresource.FractionalPercent
+		randNum       uint32 // Random number returned by the overridden randUint32N.
+		wantEnabled   bool
+	}{
+		{
+			name:          "DenominatorHundred_RandomNumberBelowNumerator",
+			filterEnabled: xdsresource.FractionalPercent{Numerator: 25, Denominator: 100, PPM: 250000},
+			randNum:       24,
+			wantEnabled:   true,
+		},
+		{
+			name:          "DenominatorHundred_RandomNumberAtNumerator",
+			filterEnabled: xdsresource.FractionalPercent{Numerator: 25, Denominator: 100, PPM: 250000},
+			randNum:       25,
+			wantEnabled:   false,
+		},
+		{
+			name:          "DenominatorMillion_RandomNumberBelowNumerator",
+			filterEnabled: xdsresource.FractionalPercent{Numerator: 5, Denominator: 1000000, PPM: 5},
+			randNum:       4,
+			wantEnabled:   true,
+		},
+		{
+			name:          "DenominatorMillion_RandomNumberAtNumerator",
+			filterEnabled: xdsresource.FractionalPercent{Numerator: 5, Denominator: 1000000, PPM: 5},
+			randNum:       5,
+			wantEnabled:   false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origRandUint32N := randUint32N
+			defer func() { randUint32N = origRandUint32N }()
+			randUint32N = func(uint32) uint32 {
+				return tt.randNum
+			}
+
+			i := &interceptor{config: config{filterEnabled: tt.filterEnabled}}
+			if got := i.isExtAuthzEnabled(); got != tt.wantEnabled {
+				t.Errorf("isExtAuthzEnabled() got = %v, want %v", got, tt.wantEnabled)
+			}
+		})
+	}
+}
+
 // Test verifies that BuildClientInterceptor returns appropriate errors for
 // invalid inputs or failures.
 func (s) TestBuildClientInterceptor_Failure(t *testing.T) {
@@ -618,7 +600,7 @@ func (s) TestBuildClientInterceptor_Failure(t *testing.T) {
 			}
 			t.Cleanup(func() { iextauthz.CreateExtAuthzChannel = orig })
 
-			cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+			cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 			defer cf.Close()
 
 			if _, err := cf.BuildClientInterceptor(tt.cfg, nil); err == nil || !strings.Contains(err.Error(), tt.wantErrStr) {
@@ -655,7 +637,7 @@ func (s) TestBuildClientInterceptor_ChannelSharingAndIsolation(t *testing.T) {
 	}
 	defer func() { iextauthz.CreateExtAuthzChannel = origCreateExtAuthzChannel }()
 
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+	cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
 	creds1 := xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds1"}, nil)
@@ -748,7 +730,7 @@ func (s) TestBuildClientInterceptor_ChannelCleanup(t *testing.T) {
 		}, nil
 	}
 
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+	cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
 	cfg := config{
@@ -798,45 +780,9 @@ func (s) TestBuildClientInterceptor_ChannelCleanup(t *testing.T) {
 	}
 }
 
-// Test verifies that NewStream returns an error when the interceptor is closed.
-func (s) TestClientInterceptor_Closed(t *testing.T) {
-	origCreateExtAuthzChannel := iextauthz.CreateExtAuthzChannel
-	iextauthz.CreateExtAuthzChannel = func(cfg *grpcservice.Config) (grpc.ClientConnInterface, func(), error) {
-		conn, err := grpc.NewClient(cfg.TargetURI, grpc.WithTransportCredentials(insecure.NewCredentials()))
-		if err != nil {
-			return nil, nil, err
-		}
-		return conn, func() { conn.Close() }, nil
-	}
-	defer func() { iextauthz.CreateExtAuthzChannel = origCreateExtAuthzChannel }()
-
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
-	defer cf.Close()
-
-	cfg := config{
-		grpcService: &grpcservice.Config{
-			TargetURI:          "localhost:1234",
-			ChannelCredentials: allowlistInsecureCreds,
-		},
-	}
-
-	intptr := buildInterceptor(t, cf, cfg)
-	intptr.Close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	const wantErr = "extauthz: interceptor is closed"
-	newStream := func(context.Context, ...grpc.CallOption) (grpc.ClientStream, error) {
-		return nil, nil
-	}
-	if _, err := intptr.NewStream(ctx, resolver.RPCInfo{}, newStream); err == nil || !strings.Contains(err.Error(), wantErr) {
-		t.Fatalf("NewStream() returned unexpected results, got %q, want error containing %q", err, wantErr)
-	}
-}
-
-// Test verifies that NewStream returns an error when authzClient is closed
-// (refcount reached 0) even if the interceptor closed flag is false.
+// Test verifies that NewStream fails the RPC with UNAVAILABLE, without
+// creating the data plane stream, when the authz client is already closed
+// (its refcount has reached zero).
 func (s) TestClientInterceptor_AuthzClientClosed(t *testing.T) {
 	origCreateExtAuthzChannel := iextauthz.CreateExtAuthzChannel
 	iextauthz.CreateExtAuthzChannel = func(cfg *grpcservice.Config) (grpc.ClientConnInterface, func(), error) {
@@ -848,33 +794,69 @@ func (s) TestClientInterceptor_AuthzClientClosed(t *testing.T) {
 	}
 	defer func() { iextauthz.CreateExtAuthzChannel = origCreateExtAuthzChannel }()
 
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+	cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
 	cfg := config{
-		filterEnabled: fraction{
-			numerator:   100,
-			denominator: 100,
-		},
+		filterEnabled: xdsresource.FractionalPercent{Numerator: 100, Denominator: 100, PPM: 1000000},
+		statusOnError: codes.PermissionDenied,
 		grpcService: &grpcservice.Config{
 			TargetURI:          "localhost:1234",
 			ChannelCredentials: allowlistInsecureCreds,
 		},
 	}
 
+	// Closing the only interceptor using the authz client drops the client's
+	// refcount to zero, which closes it.
 	intptr := buildInterceptor(t, cf, cfg)
-	ci := intptr.(*clientInterceptor)
-	// Decrement authzClient to zero without marking interceptor as closed to simulate race.
-	ci.authzClient.Decrement()
+	intptr.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	const wantErr = "extauthz: authz client is closed"
 	newStream := func(context.Context, ...grpc.CallOption) (grpc.ClientStream, error) {
+		t.Error("newStream() called, want the RPC to fail before the data plane stream is created")
 		return nil, nil
 	}
-	if _, err := intptr.NewStream(ctx, resolver.RPCInfo{}, newStream); err == nil || !strings.Contains(err.Error(), wantErr) {
+	const wantErr = "extauthz: authz client is closed"
+	if _, err := intptr.NewStream(ctx, resolver.RPCInfo{}, newStream); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("NewStream() returned unexpected results, got %v, want error containing %q", err, wantErr)
+	}
+}
+
+// Test verifies that the filter is registered with support for only the sides
+// on which it is enabled, since gRFC A92 guards each side with its own
+// environment variable.
+func (s) TestRegistration(t *testing.T) {
+	tests := []struct {
+		name          string
+		clientEnabled bool
+		serverEnabled bool
+	}{
+		{name: "NotEnabled"},
+		{name: "ClientOnly", clientEnabled: true},
+		{name: "ServerOnly", serverEnabled: true},
+		{name: "ClientAndServer", clientEnabled: true, serverEnabled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.XDSClientExtAuthzEnabled, tt.clientEnabled)
+			testutils.SetEnvConfig(t, &envconfig.XDSServerExtAuthzEnabled, tt.serverEnabled)
+			// Unregister the filter first, in case it was registered at init
+			// time through the environment of the test binary.
+			iextauthz.UnregisterForTesting()
+			iextauthz.RegisterForTesting()
+			t.Cleanup(iextauthz.UnregisterForTesting)
+
+			for _, typeURL := range (builder{}).TypeURLs() {
+				b := httpfilter.Get(typeURL)
+				if _, got := b.(httpfilter.ClientFilterBuilder); got != tt.clientEnabled {
+					t.Errorf("Filter registered for type URL %q supports the client side: %v, want: %v", typeURL, got, tt.clientEnabled)
+				}
+				if _, got := b.(httpfilter.ServerFilterBuilder); got != tt.serverEnabled {
+					t.Errorf("Filter registered for type URL %q supports the server side: %v, want: %v", typeURL, got, tt.serverEnabled)
+				}
+			}
+		})
 	}
 }
