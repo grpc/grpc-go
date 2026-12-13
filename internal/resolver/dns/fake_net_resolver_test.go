@@ -37,6 +37,9 @@ type testNetResolver struct {
 	hostLookupTable map[string][]string   // Name --> list of addresses
 	srvLookupTable  map[string][]*net.SRV // Name --> list of SRV records
 	txtLookupTable  map[string][]string   // Name --> service config for TXT record
+
+	// network used by the most recent LookupIP call.
+	ipLookupNetwork string
 }
 
 func (tr *testNetResolver) LookupHost(ctx context.Context, host string) ([]string, error) {
@@ -65,6 +68,51 @@ func (tr *testNetResolver) UpdateHostLookupTable(table map[string][]string) {
 	tr.mu.Lock()
 	tr.hostLookupTable = table
 	tr.mu.Unlock()
+}
+
+func (tr *testNetResolver) LookupIP(_ context.Context, network, host string) ([]net.IP, error) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+
+	tr.ipLookupNetwork = network
+	addrs, ok := tr.hostLookupTable[host]
+	if !ok {
+		return nil, &net.DNSError{
+			Err:         "hostLookup error",
+			Name:        host,
+			Server:      "fake",
+			IsTemporary: true,
+		}
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		ip := net.ParseIP(a)
+		if ip == nil {
+			return nil, &net.DNSError{
+				Err:    "invalid IP address",
+				Name:   host,
+				Server: "fake",
+			}
+		}
+		switch network {
+		case "ip4":
+			if ip.To4() == nil {
+				continue
+			}
+		case "ip6":
+			if ip.To4() != nil {
+				continue
+			}
+		}
+		ips = append(ips, ip)
+	}
+	return ips, nil
+}
+
+func (tr *testNetResolver) lastIPLookupNetwork() string {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.ipLookupNetwork
 }
 
 func (tr *testNetResolver) LookupSRV(_ context.Context, service, proto, name string) (string, []*net.SRV, error) {

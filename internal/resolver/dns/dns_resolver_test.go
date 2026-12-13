@@ -59,6 +59,15 @@ type s struct {
 }
 
 func Test(t *testing.T) {
+	// The fake resolver used by these tests returns both IPv4 and IPv6
+	// addresses regardless of the test host's IPv6 support. Force IPv6 to be
+	// considered available so that the tests' expectations do not depend on the
+	// host's configuration. Tests that exercise the IPv6-unavailable path
+	// override this.
+	origIPv6LoopbackAvailable := dnsinternal.IPv6LoopbackAvailable
+	dnsinternal.IPv6LoopbackAvailable = func() bool { return true }
+	defer func() { dnsinternal.IPv6LoopbackAvailable = origIPv6LoopbackAvailable }()
+
 	grpctest.RunSubTests(t, s{})
 }
 
@@ -74,6 +83,13 @@ func overrideResolutionInterval(t *testing.T, d time.Duration) {
 	origMinResInterval := dns.MinResolutionInterval
 	dnspublic.SetMinResolutionInterval(d)
 	t.Cleanup(func() { dnspublic.SetMinResolutionInterval(origMinResInterval) })
+}
+
+// Override the IPv6 availability probe used by the DNS resolver.
+func overrideIPv6LoopbackAvailable(t *testing.T, available bool) {
+	orig := dnsinternal.IPv6LoopbackAvailable
+	dnsinternal.IPv6LoopbackAvailable = func() bool { return available }
+	t.Cleanup(func() { dnsinternal.IPv6LoopbackAvailable = orig })
 }
 
 // Override the timer used by the DNS resolver to fire after a duration of d.
@@ -566,6 +582,67 @@ func (s) TestDNSResolver_Basic(t *testing.T) {
 			verifyUpdateFromResolver(ctx, t, stateCh, test.want)
 		})
 	}
+}
+
+// Tests that the DNS resolver performs only IPv4 lookups when IPv6 is not
+// available on the host, mirroring gRPC C-core's behavior.
+func (s) TestDNSResolver_IPv6Unavailable(t *testing.T) {
+	const host = "foo.bar.com"
+	tr := &testNetResolver{
+		hostLookupTable: map[string][]string{
+			host: {"1.2.3.4", "5.6.7.8", "2607:f8b0:400a:801::1001"},
+		},
+	}
+	overrideNetResolver(t, tr)
+	overrideIPv6LoopbackAvailable(t, false)
+
+	_, stateCh, _ := buildResolverWithTestClientConn(t, host)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	verifyUpdateFromResolver(ctx, t, stateCh, resolverUpdate{
+		addrs: []resolver.Address{
+			{Addr: "1.2.3.4" + colonDefaultPort},
+			{Addr: "5.6.7.8" + colonDefaultPort},
+		},
+		endpoints: []resolver.Endpoint{
+			{Addresses: []resolver.Address{{Addr: "1.2.3.4" + colonDefaultPort}}},
+			{Addresses: []resolver.Address{{Addr: "5.6.7.8" + colonDefaultPort}}},
+		},
+	})
+
+	if got := tr.lastIPLookupNetwork(); got != "ip4" {
+		t.Fatalf("LookupIP called with network %q, want %q", got, "ip4")
+	}
+}
+
+// Tests that when IPv6 is not available on the host, addresses of gRPCLB
+// servers obtained through SRV lookups are resolved using only IPv4.
+func (s) TestDNSResolver_IPv6UnavailableWithSRV(t *testing.T) {
+	tr := &testNetResolver{
+		hostLookupTable: map[string][]string{
+			"srv.ipv4.single.fake": {"2.4.6.8"},
+			"ipv4.single.fake":     {"1.2.3.4", "2607:f8b0:400a:801::1001"},
+		},
+		srvLookupTable: map[string][]*net.SRV{
+			"_grpclb._tcp.srv.ipv4.single.fake": {{Target: "ipv4.single.fake", Port: 1234}},
+		},
+	}
+	overrideNetResolver(t, tr)
+	enableSRVLookups(t)
+	overrideIPv6LoopbackAvailable(t, false)
+
+	_, stateCh, _ := buildResolverWithTestClientConn(t, "srv.ipv4.single.fake")
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	verifyUpdateFromResolver(ctx, t, stateCh, resolverUpdate{
+		addrs:     []resolver.Address{{Addr: "2.4.6.8" + colonDefaultPort}},
+		endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "2.4.6.8" + colonDefaultPort}}}},
+		balancerAddrs: []resolver.Address{
+			{Addr: "1.2.3.4:1234", ServerName: "ipv4.single.fake"},
+		},
+	})
 }
 
 // Tests the case where the channel returns an error for the update pushed by

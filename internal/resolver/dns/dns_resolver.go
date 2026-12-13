@@ -253,7 +253,7 @@ func (d *dnsResolver) lookupSRV(ctx context.Context) ([]resolver.Address, error)
 		return nil, err
 	}
 	for _, s := range srvs {
-		lbAddrs, err := d.resolver.LookupHost(ctx, s.Target)
+		lbAddrs, err := d.lookupHostAddrs(ctx, s.Target)
 		if err != nil {
 			err = handleDNSError(err, "A") // may become nil
 			if err == nil {
@@ -319,7 +319,7 @@ func (d *dnsResolver) lookupTXT(ctx context.Context) *serviceconfig.ParseResult 
 }
 
 func (d *dnsResolver) lookupHost(ctx context.Context) ([]resolver.Address, error) {
-	addrs, err := d.resolver.LookupHost(ctx, d.host)
+	addrs, err := d.lookupHostAddrs(ctx, d.host)
 	if err != nil {
 		err = handleDNSError(err, "A")
 		return nil, err
@@ -334,6 +334,25 @@ func (d *dnsResolver) lookupHost(ctx context.Context) ([]resolver.Address, error
 		newAddrs = append(newAddrs, resolver.Address{Addr: addr})
 	}
 	return newAddrs, nil
+}
+
+// lookupHostAddrs resolves host to a list of IP address strings. When IPv6 is
+// unavailable on the host, it performs only IPv4 lookups, so that AAAA results
+// which can never be connected to do not become endpoints. This matches the
+// behavior of gRPC C-core.
+func (d *dnsResolver) lookupHostAddrs(ctx context.Context, host string) ([]string, error) {
+	if internal.IPv6LoopbackAvailable() {
+		return d.resolver.LookupHost(ctx, host)
+	}
+	ips, err := d.resolver.LookupIP(ctx, "ip4", host)
+	if err != nil {
+		return nil, err
+	}
+	addrs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		addrs = append(addrs, ip.String())
+	}
+	return addrs, nil
 }
 
 func (d *dnsResolver) lookup() (*resolver.State, error) {

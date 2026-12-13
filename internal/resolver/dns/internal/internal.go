@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -31,8 +32,25 @@ import (
 // overridden from tests.
 type NetResolver interface {
 	LookupHost(ctx context.Context, host string) (addrs []string, err error)
+	LookupIP(ctx context.Context, network, host string) (ips []net.IP, err error)
 	LookupSRV(ctx context.Context, service, proto, name string) (cname string, addrs []*net.SRV, err error)
 	LookupTXT(ctx context.Context, name string) (txts []string, err error)
+}
+
+// IPv6LoopbackAvailable reports whether IPv6 is available on the host. The DNS
+// resolver uses this to skip AAAA lookups when IPv6 is unavailable, matching
+// the behavior of gRPC C-core.
+var IPv6LoopbackAvailable = sync.OnceValue(probeIPv6Loopback)
+
+// probeIPv6Loopback attempts to bind to the IPv6 loopback address, mirroring
+// C-core's IsIpv6LoopbackAvailable(). It is called at most once.
+func probeIPv6Loopback() bool {
+	l, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		return false
+	}
+	l.Close()
+	return true
 }
 
 var (
