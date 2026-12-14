@@ -165,6 +165,10 @@ func (s) TestBDPEstimator_SmallSamplesBackOff(t *testing.T) {
 	if len(pingAt) == 0 || pingAt[0] != 0 {
 		t.Fatalf("First ping at frame %v, want frame 0", pingAt)
 	}
+	// Make sure that the loop below checks gaps at the cap.
+	if len(pingAt) <= maxPingBackoff+1 || b.backoff != maxPingBackoff {
+		t.Fatalf("%d pings with backoff %d, want more than %d with backoff %d", len(pingAt), b.backoff, maxPingBackoff+1, maxPingBackoff)
+	}
 	// The threshold counts the frame that started the last ping and the frame
 	// that starts the next one.
 	for k := 1; k < len(pingAt); k++ {
