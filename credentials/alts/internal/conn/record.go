@@ -77,7 +77,7 @@ var (
 	protocols = make(map[string]ALTSRecordFunc)
 	// Buffers are fetched from writeBufPool and readBufPool without
 	// initializing them, since they are always written to before being read.
-	writeBufPool *imem.BinaryTieredBufferPool
+	writeBufPool *mem.BinaryTieredBufferPool
 	// readBufPool pools buffers of at least `altsReadBufferInitialSize` size.
 	// Since the read buffer size is slightly larger than 32KB, using a regular
 	// BinaryTieredBufferPool results in allocating buffers of almost double the
@@ -89,7 +89,7 @@ var (
 )
 
 func init() {
-	pool, err := imem.NewBinaryTieredBufferPool(
+	pool, err := mem.NewBinaryTieredBufferPool(
 		8,
 		12, // Go page size, 4KB
 		14, // 16KB (max HTTP/2 frame size used by gRPC)

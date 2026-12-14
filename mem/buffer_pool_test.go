@@ -246,16 +246,25 @@ func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
 		mem.BufferPool
 		GetUninitialized(length int) *[]byte
 	}
-	binaryPool, err := mem.NewBinaryTieredBufferPool(3)
-	if err != nil {
-		t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
+	newBinaryTiered := func(t *testing.T) dualPool {
+		pool, err := mem.NewBinaryTieredBufferPool(3) // 8 bytes
+		if err != nil {
+			t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
+		}
+		return pool
 	}
-	pools := []struct {
-		name string
-		pool dualPool
+	newTiered := func(*testing.T) dualPool {
+		return mem.NewTieredBufferPool(8)
+	}
+	poolConfigs := []struct {
+		name       string
+		factory    func(*testing.T) dualPool
+		bufferSize int
 	}{
-		{name: "tiered", pool: mem.NewTieredBufferPool(8)},
-		{name: "binary_tiered", pool: binaryPool},
+		{name: "binary_tiered_sized", factory: newBinaryTiered, bufferSize: 8},
+		{name: "binary_tiered_fallback", factory: newBinaryTiered, bufferSize: 10},
+		{name: "tiered_sized", factory: newTiered, bufferSize: 8},
+		{name: "tiered_fallback", factory: newTiered, bufferSize: 10},
 	}
 	getters := []struct {
 		name        string
@@ -273,28 +282,30 @@ func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
 			wantCleared: false,
 		},
 	}
-	const (
-		bufferSize = 8
-		dirtyByte  = 0xAA
-	)
+	const dirtyByte = 0xAA
 
-	for _, tc := range pools {
+	for _, tc := range poolConfigs {
 		for _, getter := range getters {
 			t.Run(tc.name+"/"+getter.name, func(t *testing.T) {
+				pool := tc.factory(t)
+
 				for {
-					buf1 := tc.pool.GetUninitialized(bufferSize)
+					buf1 := pool.GetUninitialized(tc.bufferSize)
 					for i := range *buf1 {
 						(*buf1)[i] = dirtyByte
 					}
-					tc.pool.Put(buf1)
+					pool.Put(buf1)
 
-					buf2 := getter.get(tc.pool, bufferSize)
+					buf2 := getter.get(pool, tc.bufferSize)
+					if got, want := len(*buf2), tc.bufferSize; got != want {
+						t.Fatalf("Buffer length = %d, want %d", got, want)
+					}
 					// This test is only relevant if the buffer is reused,
 					// otherwise try again. Buffers may not be reused if a GC
 					// cycle runs between putting the buffer back in the pool
 					// and getting a new one.
 					if unsafe.SliceData(*buf1) != unsafe.SliceData(*buf2) {
-						tc.pool.Put(buf2)
+						pool.Put(buf2)
 						continue
 					}
 
@@ -307,7 +318,7 @@ func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
 							t.Fatalf("Reused buffer has byte %#x at index %d, want %#x", b, i, wantByte)
 						}
 					}
-					tc.pool.Put(buf2)
+					pool.Put(buf2)
 					break
 				}
 			})

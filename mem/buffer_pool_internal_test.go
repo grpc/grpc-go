@@ -22,18 +22,6 @@ import (
 	"testing"
 )
 
-var defaultBufferPoolSizeExponents = []uint8{
-	8,
-	12,
-	14, // 16KB (max HTTP/2 frame size used by gRPC)
-	15, // 32KB (default buffer size for io.Copy)
-	16, // 64KB
-	17, // 128KB
-	18, // 256KB
-	19, // 512KB
-	20, // 1MB
-}
-
 func TestNewBinaryTieredBufferPool_WordSize(t *testing.T) {
 	origUintSize := uintSize
 	defer func() { uintSize = origUintSize }()
@@ -178,7 +166,7 @@ func (s *spyBufferPool) Put(buf *[]byte) {
 func TestMaxSizeBufferPool(t *testing.T) {
 	const maxSize = 1024
 	spy := &spyBufferPool{}
-	pool := NewMaxSizeBufferPool(spy, maxSize)
+	pool := newMaxSizeBufferPool(spy, maxSize)
 
 	getTests := []struct {
 		size       int
