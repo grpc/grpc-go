@@ -457,9 +457,10 @@ func Benchmark_AddingMetadata_ContextManipulationApproach(b *testing.B) {
 // Newer/faster approach to adding metadata to context
 func BenchmarkAppendToOutgoingContext(b *testing.B) {
 	const num = 10
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	baseCtx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 	for n := 0; n < b.N; n++ {
+		ctx := baseCtx
 		for i := 0; i < num; i++ {
 			ctx = AppendToOutgoingContext(ctx, "k1", "v1", "k2", "v2")
 		}
