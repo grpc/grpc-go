@@ -596,7 +596,7 @@ func (s) TestBufferedReader(t *testing.T) {
 			name:       "ready_reader",
 			reader:     &testReadyReader{},
 			bufSize:    10,
-			wantTypeOf: readyreader.NewBuffered(nil, 10, mem.DefaultBufferPool()),
+			wantTypeOf: readyreader.NewBuffered(nil, 10, mem.NopBufferPool{}),
 		},
 	}
 

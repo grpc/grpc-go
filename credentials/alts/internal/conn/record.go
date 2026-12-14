@@ -182,22 +182,11 @@ type constBufferPool struct {
 	buffer []byte
 }
 
-func (p *constBufferPool) Get(int) *[]byte {
+func (p *constBufferPool) GetUninitialized(int) *[]byte {
 	return &p.buffer
 }
 
 func (p *constBufferPool) Put(*[]byte) {}
-
-type uninitializedPool interface {
-	GetUninitialized(length int) *[]byte
-}
-
-func getUninitialized(pool mem.BufferPool, length int) *[]byte {
-	if p, ok := pool.(uninitializedPool); ok {
-		return p.GetUninitialized(length)
-	}
-	return pool.Get(length)
-}
 
 // Read reads and decrypts a frame from the underlying connection, and copies the
 // decrypted payload into b. If the size of the payload is greater than len(b),
@@ -209,7 +198,7 @@ func (p *conn) Read(b []byte) (n int, err error) {
 	return n, err
 }
 
-func (p *conn) ReadOnReady(bufSize int, pool mem.BufferPool) (*[]byte, int, error) {
+func (p *conn) ReadOnReady(bufSize int, pool readyreader.BufferPool) (*[]byte, int, error) {
 	if len(p.buf) == 0 {
 		var framedMsg []byte
 		var protected []byte
@@ -291,7 +280,7 @@ func (p *conn) ReadOnReady(bufSize int, pool mem.BufferPool) (*[]byte, int, erro
 		// Decrypt directly into the buffer, avoiding a copy from p.buf if
 		// possible.
 		if bufSize >= len(ciphertext) {
-			allocatedBuf := getUninitialized(pool, bufSize)
+			allocatedBuf := pool.GetUninitialized(bufSize)
 			dec, err := p.crypto.Decrypt((*allocatedBuf)[:0], ciphertext)
 			if err != nil {
 				pool.Put(allocatedBuf)
@@ -313,7 +302,7 @@ func (p *conn) ReadOnReady(bufSize int, pool mem.BufferPool) (*[]byte, int, erro
 		}
 	}
 
-	allocatedBuf := getUninitialized(pool, bufSize)
+	allocatedBuf := pool.GetUninitialized(bufSize)
 	n := copy(*allocatedBuf, p.buf)
 	p.buf = p.buf[n:]
 	p.dropProtectedIfEmtpy()
