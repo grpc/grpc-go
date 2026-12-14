@@ -187,7 +187,7 @@ var (
 	// feature if unforeseen issues arise, and it will be removed in a future
 	// release.
 	//
-	// TODO: Remove this env var once v1.87.0 is released.
+	// TODO: Remove this env var once v1.88.0 is released.
 	EnableBDPPingBackoff = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_BDP_PING_BACKOFF", true)
 )
 
