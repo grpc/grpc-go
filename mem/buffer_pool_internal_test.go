@@ -63,16 +63,16 @@ func TestNewBinaryTieredBufferPool_WordSize(t *testing.T) {
 			uintSize = tt.wordSize
 			pool, err := NewBinaryTieredBufferPool(tt.exponents...)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("NewBinaryTieredBufferPool() error = %t, wantErr %t", err, tt.wantErr)
+				t.Fatalf("NewBinaryTieredBufferPool() error = %v, wantErr %t", err, tt.wantErr)
 			}
 			if err != nil {
 				return
 			}
 			if len(pool.exponentToNextLargestPoolMap) != tt.wordSize-1 {
-				t.Errorf("exponentToNextLargestPoolMap length = %d, want %d", len(pool.exponentToNextLargestPoolMap), tt.wordSize)
+				t.Errorf("exponentToNextLargestPoolMap length = %d, want %d", len(pool.exponentToNextLargestPoolMap), tt.wordSize-1)
 			}
 			if len(pool.exponentToPreviousLargestPoolMap) != tt.wordSize-1 {
-				t.Errorf("exponentToPreviousLargestPoolMap length = %d, want %d", len(pool.exponentToPreviousLargestPoolMap), tt.wordSize)
+				t.Errorf("exponentToPreviousLargestPoolMap length = %d, want %d", len(pool.exponentToPreviousLargestPoolMap), tt.wordSize-1)
 			}
 		})
 	}

@@ -278,7 +278,6 @@ func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBuffe
 		exponentToPreviousLargestPoolMap: indexOfPreviousLargestBit,
 		sizedPools:                       pools,
 		maxPoolCap:                       maxTier,
-		fallbackPool:                     &imem.SimpleBufferPool{},
 	}, nil
 }
 
@@ -296,7 +295,7 @@ type BinaryTieredBufferPool struct {
 	// to return a buffer to the most appropriate pool based on its capacity.
 	exponentToPreviousLargestPoolMap []int
 	sizedPools                       []*sizedBufferPool
-	fallbackPool                     *imem.SimpleBufferPool
+	fallbackPool                     imem.SimpleBufferPool
 	maxPoolCap                       int // Optimization: Cache max capacity
 }
 
@@ -322,7 +321,7 @@ func (p *BinaryTieredBufferPool) poolForGet(size int) dualBufferPool {
 		return NopBufferPool{}
 	}
 	if size > p.maxPoolCap {
-		return p.fallbackPool
+		return &p.fallbackPool
 	}
 
 	// Calculate the exponent of the smallest power of 2 >= size.
@@ -350,7 +349,7 @@ func (p *BinaryTieredBufferPool) poolForPut(bCap int) BufferPool {
 		return NopBufferPool{}
 	}
 	if bCap > p.maxPoolCap {
-		return p.fallbackPool
+		return &p.fallbackPool
 	}
 	// Find the pool with the largest capacity <= bCap.
 	//

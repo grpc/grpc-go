@@ -19,7 +19,6 @@
 package mem_test
 
 import (
-	"bytes"
 	"fmt"
 	"testing"
 	"unsafe"
@@ -46,48 +45,6 @@ func (s) TestBufferPool(t *testing.T) {
 
 			p.Put(bs)
 		}
-	}
-}
-
-func (s) TestBufferPoolClears(t *testing.T) {
-	const poolSize = 4
-	pool := mem.NewTieredBufferPool(poolSize)
-	tests := []struct {
-		name       string
-		bufferSize int
-	}{
-		{
-			name:       "sized_buffer_pool",
-			bufferSize: poolSize,
-		},
-		{
-			name:       "simple_buffer_pool",
-			bufferSize: poolSize + 1,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			for {
-				buf1 := pool.Get(tc.bufferSize)
-				copy(*buf1, "1234")
-				pool.Put(buf1)
-
-				buf2 := pool.Get(tc.bufferSize)
-				if unsafe.SliceData(*buf1) != unsafe.SliceData(*buf2) {
-					pool.Put(buf2)
-					// This test is only relevant if a buffer is reused, otherwise try again. This
-					// can happen if a GC pause happens between putting the buffer back in the pool
-					// and getting a new one.
-					continue
-				}
-
-				if !bytes.Equal(*buf1, make([]byte, tc.bufferSize)) {
-					t.Fatalf("buffer not cleared")
-				}
-				break
-			}
-		})
 	}
 }
 
@@ -206,27 +163,28 @@ func (s) TestDefaultBufferPool_VeryLargeBuffersNotPooled(t *testing.T) {
 	}
 }
 
+// TODO: i/8790 - Embed mem.BufferPoolV2 once it is added, and remove this
+// interface once mem.BufferPool is removed.
+type dualBufferPool interface {
+	mem.BufferPool
+	GetUninitialized(length int) *[]byte
+}
+
 // Tests that the concrete buffer pools in the mem package return buffers of the
 // requested length from GetUninitialized.
 func (s) TestBufferPool_GetUninitialized(t *testing.T) {
-	// TODO: i/8790 - Remove this interface and use mem.BufferPoolV2 once it is
-	// added.
-	type uninitializedPool interface {
-		mem.BufferPool
-		GetUninitialized(length int) *[]byte
-	}
 	var poolSizes = []int{4, 8, 16, 32}
 	binaryPool, err := mem.NewBinaryTieredBufferPool(2, 3, 4, 5)
 	if err != nil {
 		t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
 	}
-	pools := []uninitializedPool{
+	pools := []dualBufferPool{
 		mem.NopBufferPool{},
 		mem.NewTieredBufferPool(poolSizes...),
 		binaryPool,
 	}
 
-	testSizes := append([]int{1}, poolSizes...)
+	testSizes := append([]int{0, 1}, poolSizes...)
 	testSizes = append(testSizes, 64)
 
 	for _, p := range pools {
@@ -244,25 +202,19 @@ func (s) TestBufferPool_GetUninitialized(t *testing.T) {
 // buffers fetched using GetUninitialized, and do clear the ones fetched using
 // Get.
 func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
-	// TODO: i/8790 - Embed mem.BufferPoolV2 once it is added, and remove this
-	// interface once mem.BufferPool is removed.
-	type dualPool interface {
-		mem.BufferPool
-		GetUninitialized(length int) *[]byte
-	}
-	newBinaryTiered := func(t *testing.T) dualPool {
+	newBinaryTiered := func(t *testing.T) dualBufferPool {
 		pool, err := mem.NewBinaryTieredBufferPool(3) // 8 bytes
 		if err != nil {
 			t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
 		}
 		return pool
 	}
-	newTiered := func(*testing.T) dualPool {
+	newTiered := func(*testing.T) dualBufferPool {
 		return mem.NewTieredBufferPool(8)
 	}
 	poolConfigs := []struct {
 		name       string
-		factory    func(*testing.T) dualPool
+		factory    func(*testing.T) dualBufferPool
 		bufferSize int
 	}{
 		{name: "binary_tiered_sized", factory: newBinaryTiered, bufferSize: 8},
@@ -272,17 +224,17 @@ func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
 	}
 	getters := []struct {
 		name        string
-		get         func(p dualPool, size int) *[]byte
+		get         func(p dualBufferPool, size int) *[]byte
 		wantCleared bool
 	}{
 		{
 			name:        "Get",
-			get:         func(p dualPool, size int) *[]byte { return p.Get(size) },
+			get:         func(p dualBufferPool, size int) *[]byte { return p.Get(size) },
 			wantCleared: true,
 		},
 		{
 			name:        "GetUninitialized",
-			get:         func(p dualPool, size int) *[]byte { return p.GetUninitialized(size) },
+			get:         func(p dualBufferPool, size int) *[]byte { return p.GetUninitialized(size) },
 			wantCleared: false,
 		},
 	}
