@@ -464,6 +464,10 @@ func (s) TestInitialConnect_ResolverError(t *testing.T) {
 		t.Fatalf("WaitForConnectivityState(TransientFailure) failed: %v", err)
 	}
 
+	// ExitIdle while in TRANSIENT_FAILURE due to a resolver error must be
+	// ignored (not recorded for the next autosharding client).
+	env.b.ExitIdle()
+
 	// A subsequent valid update creates a new autosharding client. Until it
 	// returns a result, RPCs are queued.
 	tacCh := overrideNewAutoshardingClientForTesting(t)
