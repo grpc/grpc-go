@@ -1478,6 +1478,21 @@ func (s) TestHostnameChangedForSameAddresses(t *testing.T) {
 		t.Fatalf("UpdateClientConnState() failed: %v", err)
 	}
 
+	// Before the assignment is updated to refer to host-c, host-a is no longer
+	// in endpointMap, so the regenerated sliceMap must fail picks for "a" while
+	// continuing to route "m" to scB.
+	if err := env.cc.WaitForPicker(ctx, func(p balancer.Picker) error {
+		if _, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "a")}); err == nil || !strings.Contains(err.Error(), "matching slice has no known resolver endpoints") {
+			return fmt.Errorf("Pick(\"a\") error = %v, want error containing %q", err, "matching slice has no known resolver endpoints")
+		}
+		if res, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "m")}); err != nil || res.SubConn != scB {
+			return fmt.Errorf("Pick(\"m\") = (%v, %v), want SubConn %v", res, err, scB)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Inject an assignment that refers to the new hostname.
 	env.tac.onAssignmentUpdate(&sharding.Assignment{
 		EndpointNames: []string{"host-c", "host-b"},

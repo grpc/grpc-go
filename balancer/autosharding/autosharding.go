@@ -229,17 +229,17 @@ func (b *autoshardingBalancer) UpdateClientConnState(ccs balancer.ClientConnStat
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.inhibitChildUpdates = false
+		b.regenerateSliceMapLocked()
 		if b.pendingRandomConnect {
 			b.pendingRandomConnect = false
 			usable := b.assignment != nil || (b.assignmentErr != nil && b.lbCfg.EnableFallback)
 			if b.lastResolverErr == nil && usable &&
 				b.computeAggregatedConnectivityStateLocked() == connectivity.Idle &&
 				b.connectToRandomIdleEndpointLocked() {
-				b.regenerateSliceMapLocked()
 				return
 			}
 		}
-		b.updateStateAndPickerLocked(true)
+		b.updateStateAndPickerLocked()
 	}()
 
 	b.mu.Lock()
@@ -528,19 +528,19 @@ func (b *autoshardingBalancer) onAssignmentError(gen int, err error) {
 // first usable result, the initial connect timer is started before the picker
 // is updated. See the comment on seenExitIdle for details.
 func (b *autoshardingBalancer) handleAutoshardingResultLocked(firstResult bool) {
+	b.regenerateSliceMapLocked()
 	usable := b.assignment != nil || b.lbCfg.EnableFallback
 	if firstResult && usable {
 		if b.seenExitIdle {
 			b.seenExitIdle = false
 			if b.connectToRandomIdleEndpointLocked() {
-				b.regenerateSliceMapLocked()
 				return
 			}
 		} else {
 			b.startInitialConnectTimerLocked()
 		}
 	}
-	b.updateStateAndPickerLocked(true)
+	b.updateStateAndPickerLocked()
 }
 
 // startInitialConnectTimerLocked starts the initial connect timer, unless it is
@@ -657,17 +657,8 @@ func (b *autoshardingBalancer) updateStateLocked(state connectivity.State, picke
 // updateStateAndPickerLocked updates the picker based on the current state of
 // the balancer. It computes the aggregated connectivity state based on the
 // child states of the endpoints and updates the ClientConn with the new state
-// and picker.
-//
-// If regenerateSliceMap is true, the sliceMap is rebuilt from the current
-// endpointMap and assignment before anything else. This is done ahead of the
-// early returns below so that the sliceMap is never left out of sync with the
-// endpointMap, regardless of whether a new picker is produced by this call.
-func (b *autoshardingBalancer) updateStateAndPickerLocked(regenerateSliceMap bool) {
-	if regenerateSliceMap {
-		b.regenerateSliceMapLocked()
-	}
-
+// and picker. This method must be called with mu locked.
+func (b *autoshardingBalancer) updateStateAndPickerLocked() {
 	if b.inhibitChildUpdates {
 		return
 	}
@@ -838,7 +829,7 @@ func (b *autoshardingBalancer) Close() {
 	b.serializerCancel()
 	b.lastResolverErr = nil
 	b.endpointMap = nil
-	b.endpointsByAddrs = resolver.NewEndpointMap[*endpointState]()
+	b.endpointsByAddrs = nil
 	b.pendingConnectEndpoint = nil
 	b.sliceMap = nil
 	b.assignment = nil
@@ -903,7 +894,7 @@ func (b *autoshardingBalancer) UpdateState(state balancer.State) {
 			b.pendingConnectEndpoint = nil
 		}
 	}
-	b.updateStateAndPickerLocked(false)
+	b.updateStateAndPickerLocked()
 }
 
 // lameChannel is a gRPC channel that always returns the configured error for
