@@ -22,6 +22,7 @@ import (
 	"math"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"google.golang.org/grpc/internal/envconfig"
@@ -110,14 +111,13 @@ func (s) TestBDPEstimator_AckBeforePingWritten(t *testing.T) {
 	}
 }
 
-// ackBDPPing writes the outstanding BDP ping with timesnap and acks it at
-// least a millisecond later. Tests use it when a later sample must grow the
-// estimate. Growth needs that sample to set a new bwMax. Two clock reads in a
-// row can return the same time (on darwin/arm64 the clock ticks every 41ns).
-// A zero rtt makes the bandwidth sample +Inf and then no later sample can set
-// a new bwMax. With a minimum rtt of a millisecond the rtt samples stay within
-// a small factor of each other. So a sample hundreds of times larger reliably
-// sets a new bwMax.
+// ackBDPPing should be called under synctest. It writes the outstanding BDP
+// ping with timesnap and acks it a millisecond later on the fake clock. So
+// every rtt is exactly a millisecond. Tests use it when a later sample must
+// grow the estimate. Growth needs that sample to set a new bwMax. A zero rtt
+// makes the bandwidth sample +Inf and then no later sample can set a new
+// bwMax. With equal rtts a sample hundreds of times larger always sets a new
+// bwMax.
 func ackBDPPing(b *bdpEstimator) {
 	b.timesnap(bdpPing.data)
 	time.Sleep(time.Millisecond)
@@ -184,47 +184,49 @@ func (s) TestBDPEstimator_SmallSamplesBackOff(t *testing.T) {
 // grows the estimate at the capped backoff. The next frame then starts a ping.
 func (s) TestBDPEstimator_GrowingSampleResetsBackoff(t *testing.T) {
 	testutils.SetEnvConfig(t, &envconfig.EnableBDPPingBackoff, true)
-	var gotUpdate uint32
-	b := &bdpEstimator{
-		bdp:               initialWindowSize,
-		updateFlowControl: func(n uint32) { gotUpdate = n },
-	}
-	for range maxPingBackoff + 1 {
-		addUntilPing(t, b, 100)
-		ackBDPPing(b)
-	}
-	if b.backoff != maxPingBackoff {
-		t.Fatalf("backoff = %d, want %d", b.backoff, maxPingBackoff)
-	}
-
-	// The 100-byte frame that started the last ping counts toward the
-	// threshold.
-	const frameSize = 16 * 1024
-	threshold := maxPingBackoff * (initialWindowSize / 2)
-	wantFrames := (threshold-100+frameSize-1)/frameSize - 1
-	if frames := addUntilPing(t, b, frameSize); frames != wantFrames {
-		t.Fatalf("Ping started after %d frames of %d bytes, want %d", frames, frameSize, wantFrames)
-	}
-	// About one window of data arrives before the ack. With the frame that
-	// started the ping the sample is four frames.
-	const framesBeforeAck = 3
-	for range framesBeforeAck {
-		if b.add(frameSize) {
-			t.Fatal("add() started a ping while one is outstanding")
+	synctest.Test(t, func(t *testing.T) {
+		var gotUpdate uint32
+		b := &bdpEstimator{
+			bdp:               initialWindowSize,
+			updateFlowControl: func(n uint32) { gotUpdate = n },
 		}
-	}
-	ackBDPPing(b)
+		for range maxPingBackoff + 1 {
+			addUntilPing(t, b, 100)
+			ackBDPPing(b)
+		}
+		if b.backoff != maxPingBackoff {
+			t.Fatalf("backoff = %d, want %d", b.backoff, maxPingBackoff)
+		}
 
-	wantBDP := uint32(gamma * (framesBeforeAck + 1) * frameSize)
-	if gotUpdate != wantBDP || b.bdp != wantBDP {
-		t.Fatalf("Estimate = %d with update %d, want %d", b.bdp, gotUpdate, wantBDP)
-	}
-	if b.backoff != 0 {
-		t.Fatalf("backoff = %d after the estimate grew, want 0", b.backoff)
-	}
-	if !b.add(100) {
-		t.Fatal("add() did not start a ping on the first frame after the estimate grew")
-	}
+		// The 100-byte frame that started the last ping counts toward the
+		// threshold.
+		const frameSize = 16 * 1024
+		threshold := maxPingBackoff * (initialWindowSize / 2)
+		wantFrames := (threshold-100+frameSize-1)/frameSize - 1
+		if frames := addUntilPing(t, b, frameSize); frames != wantFrames {
+			t.Fatalf("Ping started after %d frames of %d bytes, want %d", frames, frameSize, wantFrames)
+		}
+		// About one window of data arrives before the ack. With the frame that
+		// started the ping the sample is four frames.
+		const framesBeforeAck = 3
+		for range framesBeforeAck {
+			if b.add(frameSize) {
+				t.Fatal("add() started a ping while one is outstanding")
+			}
+		}
+		ackBDPPing(b)
+
+		wantBDP := uint32(gamma * (framesBeforeAck + 1) * frameSize)
+		if gotUpdate != wantBDP || b.bdp != wantBDP {
+			t.Fatalf("Estimate = %d with update %d, want %d", b.bdp, gotUpdate, wantBDP)
+		}
+		if b.backoff != 0 {
+			t.Fatalf("backoff = %d after the estimate grew, want 0", b.backoff)
+		}
+		if !b.add(100) {
+			t.Fatal("add() did not start a ping on the first frame after the estimate grew")
+		}
+	})
 }
 
 // TestBDPEstimator_BackoffAfterGrowth checks that the wait before a ping is
@@ -277,26 +279,28 @@ func (s) TestBDPEstimator_BackoffAfterGrowth(t *testing.T) {
 // round trips as one sample.
 func (s) TestBDPEstimator_AckWithoutPingIgnored(t *testing.T) {
 	testutils.SetEnvConfig(t, &envconfig.EnableBDPPingBackoff, true)
-	b := &bdpEstimator{
-		bdp:               initialWindowSize,
-		updateFlowControl: func(n uint32) { t.Fatalf("Estimate updated to %d, want no update", n) },
-	}
-	for range maxPingBackoff {
-		addUntilPing(t, b, 100)
-		ackBDPPing(b)
-	}
-	// Stay below the ping threshold but well above beta*bdp.
-	for range initialWindowSize / 1024 * 2 {
-		if b.add(1024) {
-			t.Fatal("add() started a ping before the backoff threshold")
+	synctest.Test(t, func(t *testing.T) {
+		b := &bdpEstimator{
+			bdp:               initialWindowSize,
+			updateFlowControl: func(n uint32) { t.Fatalf("Estimate updated to %d, want no update", n) },
 		}
-	}
-	// sentAt still holds the time the last ping was written. Only isSent
-	// shows that no ping is outstanding.
-	b.calculate(bdpPing.data)
-	if b.bdp != initialWindowSize {
-		t.Fatalf("Estimate = %d, want %d", b.bdp, initialWindowSize)
-	}
+		for range maxPingBackoff {
+			addUntilPing(t, b, 100)
+			ackBDPPing(b)
+		}
+		// Stay below the ping threshold but well above beta*bdp.
+		for range initialWindowSize / 1024 * 2 {
+			if b.add(1024) {
+				t.Fatal("add() started a ping before the backoff threshold")
+			}
+		}
+		// sentAt still holds the time the last ping was written. Only isSent
+		// shows that no ping is outstanding.
+		b.calculate(bdpPing.data)
+		if b.bdp != initialWindowSize {
+			t.Fatalf("Estimate = %d, want %d", b.bdp, initialWindowSize)
+		}
+	})
 }
 
 // TestBDPEstimator_BackoffDisabled checks that with the backoff turned off
