@@ -105,6 +105,14 @@ type TieredBufferPool struct {
 	pool *imem.TieredBufferPool
 }
 
+// GetUninitialized returns a buffer with the specified length from the pool.
+// The contents of the buffer, up to its capacity, are unspecified and may
+// contain data from previous users of the buffer. Callers must write every byte
+// that they later read or expose to others.
+func (p *TieredBufferPool) GetUninitialized(length int) *[]byte {
+	return p.pool.GetUninitialized(length)
+}
+
 // Get implements BufferPool.
 func (p *TieredBufferPool) Get(length int) *[]byte {
 	return p.pool.Get(length)
@@ -141,6 +149,14 @@ type BinaryTieredBufferPool struct {
 	pool *imem.BinaryTieredBufferPool
 }
 
+// GetUninitialized returns a buffer with the specified length from the pool.
+// The contents of the buffer, up to its capacity, are unspecified and may
+// contain data from previous users of the buffer. Callers must write every byte
+// that they later read or expose to others.
+func (p *BinaryTieredBufferPool) GetUninitialized(length int) *[]byte {
+	return p.pool.GetUninitialized(length)
+}
+
 // Get implements BufferPool.
 func (p *BinaryTieredBufferPool) Get(length int) *[]byte {
 	return p.pool.Get(length)
@@ -153,6 +169,12 @@ func (p *BinaryTieredBufferPool) Put(buf *[]byte) {
 
 // NopBufferPool is a buffer pool that returns new buffers without pooling.
 type NopBufferPool struct{}
+
+// GetUninitialized returns a newly allocated buffer with the specified length.
+// Since the buffer is always newly allocated, its contents are zeroed.
+func (NopBufferPool) GetUninitialized(length int) *[]byte {
+	return imem.NopBufferPool{}.GetUninitialized(length)
+}
 
 // Get implements BufferPool.
 func (NopBufferPool) Get(length int) *[]byte {

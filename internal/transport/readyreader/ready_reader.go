@@ -94,7 +94,9 @@ func NewNonBlocking(r io.Reader) Reader {
 	rr.doRead = func(fd uintptr) bool {
 		s := &rr.state
 
-		s.buf = s.pool.Get(s.bufSize)
+		// The buffer doesn't need to be initialized since callers only read the
+		// bytes that were read into it.
+		s.buf = getUninitialized(s.pool, s.bufSize)
 		s.bytesRead, s.readError = sysRead(fd, *s.buf)
 
 		if s.readError != nil {
@@ -142,7 +144,9 @@ type blockingReader struct {
 }
 
 func (c *blockingReader) ReadOnReady(bufSize int, pool mem.BufferPool) (*[]byte, int, error) {
-	buf := pool.Get(bufSize)
+	// The buffer doesn't need to be initialized since callers only read the
+	// bytes that were read into it.
+	buf := getUninitialized(pool, bufSize)
 	n, err := c.reader.Read(*buf)
 	if err != nil {
 		pool.Put(buf)
@@ -251,3 +255,14 @@ func (p *constBufferPool) Get(int) *[]byte {
 }
 
 func (p *constBufferPool) Put(*[]byte) {}
+
+type uninitializedPool interface {
+	GetUninitialized(length int) *[]byte
+}
+
+func getUninitialized(pool mem.BufferPool, length int) *[]byte {
+	if p, ok := pool.(uninitializedPool); ok {
+		return p.GetUninitialized(length)
+	}
+	return pool.Get(length)
+}

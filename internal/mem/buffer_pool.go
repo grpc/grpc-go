@@ -48,7 +48,7 @@ func init() {
 
 var uintSize = bits.UintSize // use a variable for mocking during tests.
 
-// bufferPool is a copy of the public bufferPool interface used to avoid
+// bufferPool is a copy of the public mem.BufferPool interface used to avoid
 // circular dependencies.
 type bufferPool interface {
 	// Get returns a buffer with specified length from the pool.
@@ -60,6 +60,28 @@ type bufferPool interface {
 	// BufferPool.Get to ensure the buffer's entire capacity can be re-used.
 	Put(*[]byte)
 }
+
+// dualBufferPool is a buffer pool that can hand out both cleared and
+// uninitialized buffers. It is implemented by all the pools in this package.
+type dualBufferPool interface {
+	bufferPool
+
+	// GetUninitialized returns a buffer with the specified length from the
+	// pool. The contents of the buffer, up to its capacity, are unspecified
+	// and may contain data from previous users of the buffer.
+	GetUninitialized(length int) *[]byte
+}
+
+// Compile-time checks to ensure that the pools in this package can hand out
+// both cleared and uninitialized buffers.
+var (
+	_ dualBufferPool = (*BinaryTieredBufferPool)(nil)
+	_ dualBufferPool = (*TieredBufferPool)(nil)
+	_ dualBufferPool = (*SimpleBufferPool)(nil)
+	_ dualBufferPool = (*MaxSizeBufferPool)(nil)
+	_ dualBufferPool = (*sizedBufferPool)(nil)
+	_ dualBufferPool = NopBufferPool{}
+)
 
 // BinaryTieredBufferPool is a buffer pool that uses multiple sub-pools with
 // power-of-two sizes.
@@ -73,8 +95,8 @@ type BinaryTieredBufferPool struct {
 	// index of the previous largest sizedBufferPool. This is used by Put()
 	// to return a buffer to the most appropriate pool based on its capacity.
 	exponentToPreviousLargestPoolMap []int
-	sizedPools                       []bufferPool
-	fallbackPool                     bufferPool
+	sizedPools                       []*sizedBufferPool
+	fallbackPool                     *SimpleBufferPool
 	maxPoolCap                       int // Optimization: Cache max capacity
 }
 
@@ -85,21 +107,6 @@ type BinaryTieredBufferPool struct {
 // of 2), not the raw byte sizes. For example, to create a pool of 16KB buffers
 // (2^14 bytes), pass 14 as the argument.
 func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBufferPool, error) {
-	return newBinaryTiered(func(size int) bufferPool {
-		return newSizedBufferPool(size, true)
-	}, &SimpleBufferPool{shouldZero: true}, powerOfTwoExponents...)
-}
-
-// NewDirtyBinaryTieredBufferPool returns a BufferPool backed by multiple
-// sub-pools. It is similar to NewBinaryTieredBufferPool but it does not
-// initialize the buffers before returning them.
-func NewDirtyBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBufferPool, error) {
-	return newBinaryTiered(func(size int) bufferPool {
-		return newSizedBufferPool(size, false)
-	}, NewDirtySimplePool(), powerOfTwoExponents...)
-}
-
-func newBinaryTiered(sizedPoolFactory func(int) bufferPool, fallbackPool bufferPool, powerOfTwoExponents ...uint8) (*BinaryTieredBufferPool, error) {
 	slices.Sort(powerOfTwoExponents)
 	powerOfTwoExponents = slices.Compact(powerOfTwoExponents)
 
@@ -110,7 +117,7 @@ func newBinaryTiered(sizedPoolFactory func(int) bufferPool, fallbackPool bufferP
 	indexOfPreviousLargestBit := slices.Repeat([]int{-1}, maxExponent+1)
 
 	maxTier := 0
-	pools := make([]bufferPool, 0, len(powerOfTwoExponents))
+	pools := make([]*sizedBufferPool, 0, len(powerOfTwoExponents))
 
 	for i, exp := range powerOfTwoExponents {
 		// Allocating slices of size > 2^maxExponent isn't possible on
@@ -119,7 +126,7 @@ func newBinaryTiered(sizedPoolFactory func(int) bufferPool, fallbackPool bufferP
 			return nil, fmt.Errorf("mem: allocating slice of size 2^%d is not possible", exp)
 		}
 		tierSize := 1 << exp
-		pools = append(pools, sizedPoolFactory(tierSize))
+		pools = append(pools, newSizedBufferPool(tierSize))
 		maxTier = max(maxTier, tierSize)
 
 		// Map the exact power of 2 to this pool index.
@@ -148,7 +155,7 @@ func newBinaryTiered(sizedPoolFactory func(int) bufferPool, fallbackPool bufferP
 		exponentToPreviousLargestPoolMap: indexOfPreviousLargestBit,
 		sizedPools:                       pools,
 		maxPoolCap:                       maxTier,
-		fallbackPool:                     fallbackPool,
+		fallbackPool:                     &SimpleBufferPool{},
 	}, nil
 }
 
@@ -157,7 +164,13 @@ func (b *BinaryTieredBufferPool) Get(size int) *[]byte {
 	return b.poolForGet(size).Get(size)
 }
 
-func (b *BinaryTieredBufferPool) poolForGet(size int) bufferPool {
+// GetUninitialized returns a buffer with specified length from the pool. The
+// contents of the buffer are unspecified.
+func (b *BinaryTieredBufferPool) GetUninitialized(size int) *[]byte {
+	return b.poolForGet(size).GetUninitialized(size)
+}
+
+func (b *BinaryTieredBufferPool) poolForGet(size int) dualBufferPool {
 	if size == 0 {
 		// A zero-length request needs no pooled storage. Routing it to the
 		// fallback pool would clear the entire capacity of whatever buffer
@@ -226,6 +239,13 @@ func (NopBufferPool) Get(length int) *[]byte {
 	return &b
 }
 
+// GetUninitialized returns a buffer with specified length from the pool.
+// Since the buffer is always newly allocated, its contents are zeroed.
+func (NopBufferPool) GetUninitialized(length int) *[]byte {
+	b := make([]byte, length)
+	return &b
+}
+
 // Put returns a buffer to the pool.
 func (NopBufferPool) Put(*[]byte) {
 }
@@ -241,17 +261,24 @@ func (NopBufferPool) Put(*[]byte) {
 type sizedBufferPool struct {
 	pool        sync.Pool
 	defaultSize int
-	shouldZero  bool
 }
 
 func (p *sizedBufferPool) Get(size int) *[]byte {
+	return p.get(size, true)
+}
+
+func (p *sizedBufferPool) GetUninitialized(size int) *[]byte {
+	return p.get(size, false)
+}
+
+func (p *sizedBufferPool) get(size int, zero bool) *[]byte {
 	buf, ok := p.pool.Get().(*[]byte)
 	if !ok {
 		buf := make([]byte, size, p.defaultSize)
 		return &buf
 	}
 	b := *buf
-	if p.shouldZero {
+	if zero {
 		clear(b[:cap(b)])
 	}
 	*buf = b[:size]
@@ -268,10 +295,9 @@ func (p *sizedBufferPool) Put(buf *[]byte) {
 	p.pool.Put(buf)
 }
 
-func newSizedBufferPool(size int, zero bool) *sizedBufferPool {
+func newSizedBufferPool(size int) *sizedBufferPool {
 	return &sizedBufferPool{
 		defaultSize: size,
-		shouldZero:  zero,
 	}
 }
 
@@ -288,11 +314,10 @@ func NewTieredBufferPool(poolSizes ...int) *TieredBufferPool {
 	sort.Ints(poolSizes)
 	pools := make([]*sizedBufferPool, len(poolSizes))
 	for i, s := range poolSizes {
-		pools[i] = newSizedBufferPool(s, true)
+		pools[i] = newSizedBufferPool(s)
 	}
 	return &TieredBufferPool{
-		sizedPools:   pools,
-		fallbackPool: SimpleBufferPool{shouldZero: true},
+		sizedPools: pools,
 	}
 }
 
@@ -301,12 +326,18 @@ func (p *TieredBufferPool) Get(size int) *[]byte {
 	return p.getPool(size).Get(size)
 }
 
+// GetUninitialized returns a buffer with specified length from the pool. The
+// contents of the buffer are unspecified.
+func (p *TieredBufferPool) GetUninitialized(size int) *[]byte {
+	return p.getPool(size).GetUninitialized(size)
+}
+
 // Put returns a buffer to the pool.
 func (p *TieredBufferPool) Put(buf *[]byte) {
 	p.getPool(cap(*buf)).Put(buf)
 }
 
-func (p *TieredBufferPool) getPool(size int) bufferPool {
+func (p *TieredBufferPool) getPool(size int) dualBufferPool {
 	poolIdx := sort.Search(len(p.sizedPools), func(i int) bool {
 		return p.sizedPools[i].defaultSize >= size
 	})
@@ -322,25 +353,27 @@ func (p *TieredBufferPool) getPool(size int) bufferPool {
 // attempts to pool buffers with a sync.Pool. When Get is invoked, it tries to
 // acquire a buffer from the pool but if that buffer is too small, it returns it
 // to the pool and creates a new one.
+//
+// The zero value is ready to use.
 type SimpleBufferPool struct {
-	pool       sync.Pool
-	shouldZero bool
-}
-
-// NewDirtySimplePool constructs a [SimpleBufferPool]. It does not initialize
-// the buffers before returning them. Callers must ensure they don't read the
-// buffers before writing data to them.
-func NewDirtySimplePool() *SimpleBufferPool {
-	return &SimpleBufferPool{
-		shouldZero: false,
-	}
+	pool sync.Pool
 }
 
 // Get returns a buffer with specified length from the pool.
 func (p *SimpleBufferPool) Get(size int) *[]byte {
+	return p.get(size, true)
+}
+
+// GetUninitialized returns a buffer with specified length from the pool. The
+// contents of the buffer are unspecified.
+func (p *SimpleBufferPool) GetUninitialized(size int) *[]byte {
+	return p.get(size, false)
+}
+
+func (p *SimpleBufferPool) get(size int, zero bool) *[]byte {
 	bs, ok := p.pool.Get().(*[]byte)
 	if ok && cap(*bs) >= size {
-		if p.shouldZero {
+		if zero {
 			clear((*bs)[:cap(*bs)])
 		}
 		*bs = (*bs)[:size]
@@ -369,17 +402,17 @@ func (p *SimpleBufferPool) Put(buf *[]byte) {
 	p.pool.Put(buf)
 }
 
-// MaxSizeBufferPool wraps a bufferPool and enforces a maximum buffer size that
+// MaxSizeBufferPool wraps a buffer pool and enforces a maximum buffer size that
 // will be served from or returned to the wrapped pool. Buffers larger than
 // maxSize are allocated directly without pooling and discarded on Put.
 type MaxSizeBufferPool struct {
-	pool    bufferPool
+	pool    dualBufferPool
 	maxSize int
 }
 
 // NewMaxSizeBufferPool returns a BufferPool that delegates to pool for buffers
 // up to maxSize bytes and uses NopBufferPool for larger buffers.
-func NewMaxSizeBufferPool(pool bufferPool, maxSize int) *MaxSizeBufferPool {
+func NewMaxSizeBufferPool(pool dualBufferPool, maxSize int) *MaxSizeBufferPool {
 	return &MaxSizeBufferPool{
 		pool:    pool,
 		maxSize: maxSize,
@@ -393,6 +426,15 @@ func (p *MaxSizeBufferPool) Get(length int) *[]byte {
 		return NopBufferPool{}.Get(length)
 	}
 	return p.pool.Get(length)
+}
+
+// GetUninitialized is like Get, but the contents of buffers returned from the
+// wrapped pool are unspecified.
+func (p *MaxSizeBufferPool) GetUninitialized(length int) *[]byte {
+	if length > p.maxSize {
+		return NopBufferPool{}.GetUninitialized(length)
+	}
+	return p.pool.GetUninitialized(length)
 }
 
 // Put returns a buffer to the wrapped pool if its capacity is at most maxSize;

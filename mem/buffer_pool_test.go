@@ -205,3 +205,112 @@ func (s) TestDefaultBufferPool_VeryLargeBuffersNotPooled(t *testing.T) {
 		t.Fatalf("Get(%d) reused a discarded buffer", largeSize)
 	}
 }
+
+// Tests that the concrete buffer pools in the mem package return buffers of the
+// requested length from GetUninitialized.
+func (s) TestBufferPool_GetUninitialized(t *testing.T) {
+	type uninitializedPool interface {
+		mem.BufferPool
+		GetUninitialized(length int) *[]byte
+	}
+	var poolSizes = []int{4, 8, 16, 32}
+	binaryPool, err := mem.NewBinaryTieredBufferPool(2, 3, 4, 5)
+	if err != nil {
+		t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
+	}
+	pools := []uninitializedPool{
+		mem.NopBufferPool{},
+		mem.NewTieredBufferPool(poolSizes...),
+		binaryPool,
+	}
+
+	testSizes := append([]int{1}, poolSizes...)
+	testSizes = append(testSizes, 64)
+
+	for _, p := range pools {
+		for _, l := range testSizes {
+			bs := p.GetUninitialized(l)
+			if len(*bs) != l {
+				t.Fatalf("%T.GetUninitialized(%d) returned buffer of length %d, want %d", p, l, len(*bs), l)
+			}
+			p.Put(bs)
+		}
+	}
+}
+
+// Tests that the concrete buffer pools in the mem package don't clear reused
+// buffers fetched using GetUninitialized, and do clear the ones fetched using
+// Get.
+func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
+	type dualPool interface {
+		mem.BufferPool
+		GetUninitialized(length int) *[]byte
+	}
+	binaryPool, err := mem.NewBinaryTieredBufferPool(3)
+	if err != nil {
+		t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
+	}
+	pools := []struct {
+		name string
+		pool dualPool
+	}{
+		{name: "tiered", pool: mem.NewTieredBufferPool(8)},
+		{name: "binary_tiered", pool: binaryPool},
+	}
+	getters := []struct {
+		name        string
+		get         func(p dualPool, size int) *[]byte
+		wantCleared bool
+	}{
+		{
+			name:        "Get",
+			get:         func(p dualPool, size int) *[]byte { return p.Get(size) },
+			wantCleared: true,
+		},
+		{
+			name:        "GetUninitialized",
+			get:         func(p dualPool, size int) *[]byte { return p.GetUninitialized(size) },
+			wantCleared: false,
+		},
+	}
+	const (
+		bufferSize = 8
+		dirtyByte  = 0xAA
+	)
+
+	for _, tc := range pools {
+		for _, getter := range getters {
+			t.Run(tc.name+"/"+getter.name, func(t *testing.T) {
+				for {
+					buf1 := tc.pool.GetUninitialized(bufferSize)
+					for i := range *buf1 {
+						(*buf1)[i] = dirtyByte
+					}
+					tc.pool.Put(buf1)
+
+					buf2 := getter.get(tc.pool, bufferSize)
+					// This test is only relevant if the buffer is reused,
+					// otherwise try again. Buffers may not be reused if a GC
+					// cycle runs between putting the buffer back in the pool
+					// and getting a new one.
+					if unsafe.SliceData(*buf1) != unsafe.SliceData(*buf2) {
+						tc.pool.Put(buf2)
+						continue
+					}
+
+					wantByte := byte(dirtyByte)
+					if getter.wantCleared {
+						wantByte = 0
+					}
+					for i, b := range *buf2 {
+						if b != wantByte {
+							t.Fatalf("Reused buffer has byte %#x at index %d, want %#x", b, i, wantByte)
+						}
+					}
+					tc.pool.Put(buf2)
+					break
+				}
+			})
+		}
+	}
+}

@@ -154,12 +154,19 @@ func TestBinaryTieredBufferPool_GetZero(t *testing.T) {
 }
 
 type spyBufferPool struct {
-	getCalls []int
-	putCaps  []int
+	getCalls              []int
+	getUninitializedCalls []int
+	putCaps               []int
 }
 
 func (s *spyBufferPool) Get(length int) *[]byte {
 	s.getCalls = append(s.getCalls, length)
+	b := make([]byte, length)
+	return &b
+}
+
+func (s *spyBufferPool) GetUninitialized(length int) *[]byte {
+	s.getUninitializedCalls = append(s.getUninitializedCalls, length)
 	b := make([]byte, length)
 	return &b
 }
@@ -199,6 +206,19 @@ func TestMaxSizeBufferPool(t *testing.T) {
 		}
 		if !tt.wantPooled && cap(*buf) != tt.size {
 			t.Errorf("Get(%d) unpooled buffer capacity = %d, want %d", tt.size, cap(*buf), tt.size)
+		}
+
+		prevCalls = len(spy.getUninitializedCalls)
+		buf = pool.GetUninitialized(tt.size)
+		if len(*buf) != tt.size {
+			t.Errorf("GetUninitialized(%d) returned buffer with length %d, want %d", tt.size, len(*buf), tt.size)
+		}
+		gotPooled = len(spy.getUninitializedCalls) == prevCalls+1
+		if gotPooled != tt.wantPooled {
+			t.Errorf("GetUninitialized(%d) delegated to wrapped pool = %t, want %t", tt.size, gotPooled, tt.wantPooled)
+		}
+		if !tt.wantPooled && cap(*buf) != tt.size {
+			t.Errorf("GetUninitialized(%d) unpooled buffer capacity = %d, want %d", tt.size, cap(*buf), tt.size)
 		}
 	}
 
