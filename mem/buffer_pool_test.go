@@ -209,6 +209,8 @@ func (s) TestDefaultBufferPool_VeryLargeBuffersNotPooled(t *testing.T) {
 // Tests that the concrete buffer pools in the mem package return buffers of the
 // requested length from GetUninitialized.
 func (s) TestBufferPool_GetUninitialized(t *testing.T) {
+	// TODO: i/8790 - Remove this interface and use mem.BufferPoolV2 once it is
+	// added.
 	type uninitializedPool interface {
 		mem.BufferPool
 		GetUninitialized(length int) *[]byte
@@ -242,6 +244,8 @@ func (s) TestBufferPool_GetUninitialized(t *testing.T) {
 // buffers fetched using GetUninitialized, and do clear the ones fetched using
 // Get.
 func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
+	// TODO: i/8790 - Embed mem.BufferPoolV2 once it is added, and remove this
+	// interface once mem.BufferPool is removed.
 	type dualPool interface {
 		mem.BufferPool
 		GetUninitialized(length int) *[]byte

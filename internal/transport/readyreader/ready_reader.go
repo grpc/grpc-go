@@ -26,6 +26,9 @@ import (
 )
 
 // BufferPool is a pool of buffers that hands out uninitialized buffers.
+//
+// TODO: i/8790 - Remove this interface and use mem.BufferPoolV2 once it is
+// added.
 type BufferPool interface {
 	// GetUninitialized returns a buffer with the specified length from the
 	// pool. The contents of the buffer, up to its capacity, are unspecified

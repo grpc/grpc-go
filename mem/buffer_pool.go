@@ -34,6 +34,9 @@ var uintSize = bits.UintSize // use a variable for mocking during tests.
 // dualBufferPool is a buffer pool that can hand out both cleared and
 // uninitialized buffers. It is implemented by all the concrete pools in this
 // package and internal/mem.
+//
+// TODO: i/8790 - Embed BufferPoolV2 once it is added, and remove this interface
+// once BufferPool is removed.
 type dualBufferPool interface {
 	BufferPool
 
