@@ -150,16 +150,6 @@ var (
 	// credentials/alts/internal/conn/record.go).
 	ALTSMaxFrameSize = uint64FromEnv("GRPC_GO_EXPERIMENTAL_ALTS_MAX_FRAME_SIZE", 64*1024, 4096, 512*1024)
 
-	// EnableReceiveBufferCompaction enables the compaction of data buffers
-	// to reduce the number of buffers in the receive buffer.
-	//
-	// This environment variable serves as an escape hatch to disable the
-	// feature if unforeseen issues arise, and it will be removed in a future
-	// release.
-	//
-	// TODO: Remove this env var once v1.85.0 is released.
-	EnableReceiveBufferCompaction = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_RECEIVE_BUFFER_COMPACTION", true)
-
 	// EnableUnaryRequestCardinalityCheck controls whether the server enforces
 	// the request cardinality check for unary RPCs. When enabled (the
 	// default), the server waits for the client to half-close the stream
