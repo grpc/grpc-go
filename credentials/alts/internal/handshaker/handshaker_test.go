@@ -24,12 +24,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	grpc "google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	core "google.golang.org/grpc/credentials/alts/internal"
 	altspb "google.golang.org/grpc/credentials/alts/internal/proto/grpc_gcp"
 	"google.golang.org/grpc/credentials/alts/internal/testutil"
@@ -81,6 +83,11 @@ type testRPCStream struct {
 	minExpectedNetworkLatency time.Duration
 	// peerMaxFrameSize is the max_frame_size in the HandshakerResult.
 	peerMaxFrameSize uint32
+	// nextStatus, if set, is returned as the status of the response to a
+	// NextHandshakeMessageReq, with no out_frames and no result. This
+	// simulates the handshaker service failing the handshake after
+	// processing the peer's final frame.
+	nextStatus *altspb.HandshakerStatus
 }
 
 func (t *testRPCStream) Recv() (*altspb.HandshakerResp, error) {
@@ -124,6 +131,11 @@ func (t *testRPCStream) Send(req *altspb.HandshakerReq) error {
 		cleanup := stat.Update()
 		defer cleanup()
 		time.Sleep(t.delay)
+
+		if t.nextStatus != nil {
+			t.recvBuf = &altspb.HandshakerResp{Status: t.nextStatus}
+			return nil
+		}
 
 		// Generate the response to be returned by Recv() for the
 		// follow-up handshaking.
@@ -306,6 +318,45 @@ func (s) TestPeerNotResponding(t *testing.T) {
 	}
 	if got, want := err, core.PeerNotRespondingError; got != want {
 		t.Errorf("ClientHandshake() = %v, want %v", got, want)
+	}
+}
+
+// TestClientHandshakeNextStatusError verifies that the client handshake fails
+// with the handshaker service's error when a response to a
+// NextHandshakeMessageReq carries a non-OK status, instead of waiting on the
+// peer.
+func (s) TestClientHandshakeNextStatusError(t *testing.T) {
+	const details = "server authorization denied"
+	stream := &testRPCStream{
+		t:        t,
+		isClient: true,
+		nextStatus: &altspb.HandshakerStatus{
+			Code:    uint32(codes.PermissionDenied),
+			Details: details,
+		},
+	}
+	in := bytes.NewBuffer(testutil.MakeFrame("ServerInit"))
+	in.Write(testutil.MakeFrame("ServerFinished"))
+	out := new(bytes.Buffer)
+	chs := &altsHandshaker{
+		stream: stream,
+		conn:   testutil.NewTestConn(in, out),
+		clientOpts: &ClientHandshakerOptions{
+			TargetServiceAccounts: testTargetServiceAccounts,
+			ClientIdentity:        testClientIdentity,
+		},
+		side: core.ClientSide,
+	}
+	defer chs.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	conn, authInfo, err := chs.ClientHandshake(ctx)
+	if err == nil {
+		t.Fatalf("ClientHandshake() = %v, %v, nil, want error", conn, authInfo)
+	}
+	if !strings.Contains(err.Error(), details) {
+		t.Errorf("ClientHandshake() error = %q, want it to contain %q", err, details)
 	}
 }
 

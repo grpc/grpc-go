@@ -44,6 +44,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -69,7 +70,7 @@ const (
 // NewServerHandlerTransport returns a ServerTransport handling gRPC from
 // inside an http.Handler, or writes an HTTP error to w and returns an error.
 // It requires that the http Server supports HTTP/2.
-func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats stats.Handler, bufferPool mem.BufferPool) (ServerTransport, error) {
+func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats stats.Handler, bufferPool mem.BufferPool, inTapHandle tap.ServerInHandle) (ServerTransport, error) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		msg := fmt.Sprintf("invalid gRPC request method %q", r.Method)
@@ -118,6 +119,7 @@ func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats sta
 		contentSubtype: contentSubtype,
 		stats:          stats,
 		bufferPool:     bufferPool,
+		inTapHandle:    inTapHandle,
 	}
 	st.readQuota.init(handlerStreamWindowSize)
 	st.logger = prefixLoggerForServerHandlerTransport(st)
@@ -193,7 +195,8 @@ type serverHandlerTransport struct {
 	stats  stats.Handler
 	logger *grpclog.PrefixLogger
 
-	bufferPool mem.BufferPool
+	bufferPool  mem.BufferPool
+	inTapHandle tap.ServerInHandle
 
 	// readQuota limits how many bytes the request body reading goroutine may
 	// buffer ahead of the application's reads. Since net/http's HTTP/2 server
@@ -330,31 +333,16 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 			ht.writePendingHeaders(s)
 		}
 
-		// And flush, in case no header or body has been sent yet.
-		// This forces a separation of headers and trailers if this is the
-		// first call (for example, in end2end tests's TestNoService).
-		ht.rw.(http.Flusher).Flush()
-
-		h := ht.rw.Header()
-		h.Set("Grpc-Status", fmt.Sprintf("%d", st.Code()))
-		if m := st.Message(); m != "" {
-			h.Set("Grpc-Message", encodeGrpcMessage(m))
-		}
+		ht.writeStatusTrailers(st)
 
 		s.hdrMu.Lock()
 		defer s.hdrMu.Unlock()
 		if p := st.Proto(); p != nil && len(p.Details) > 0 {
 			delete(s.trailer, grpcStatusDetailsBinHeader)
-			stBytes, err := proto.Marshal(p)
-			if err != nil {
-				// TODO: return error instead, when callers are able to handle it.
-				panic(err)
-			}
-
-			h.Set(grpcStatusDetailsBinHeader, encodeBinHeader(stBytes))
 		}
 
 		if len(s.trailer) > 0 {
+			h := ht.rw.Header()
 			for k, vv := range s.trailer {
 				// Clients don't tolerate reading restricted headers after some non restricted ones were sent.
 				if isReservedHeader(k) {
@@ -382,16 +370,37 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 	return err
 }
 
+// writeStatusTrailers flushes headers (if not already flushed) and writes gRPC
+// status trailers to ht.rw.
+func (ht *serverHandlerTransport) writeStatusTrailers(st *status.Status) {
+	// Flush in case no header or body has been sent yet, forcing a separation
+	// of headers and trailers (e.g., end2end tests's TestNoService).
+	ht.rw.(http.Flusher).Flush()
+	h := ht.rw.Header()
+	h.Set("Grpc-Status", fmt.Sprintf("%d", st.Code()))
+	if m := st.Message(); m != "" {
+		h.Set("Grpc-Message", encodeGrpcMessage(m))
+	}
+	if p := st.Proto(); p != nil && len(p.Details) > 0 {
+		stBytes, err := proto.Marshal(p)
+		if err != nil {
+			ht.logger.Errorf("Failed to marshal status details: %v", err)
+		} else {
+			h.Set(grpcStatusDetailsBinHeader, encodeBinHeader(stBytes))
+		}
+	}
+}
+
 // writePendingHeaders sets common and custom headers on the first
 // write call (Write, WriteHeader, or WriteStatus)
 func (ht *serverHandlerTransport) writePendingHeaders(s *ServerStream) {
-	ht.writeCommonHeaders(s)
+	ht.writeCommonHeaders(s.sendCompress)
 	ht.writeCustomHeaders(s)
 }
 
 // writeCommonHeaders sets common headers on the first write
 // call (Write, WriteHeader, or WriteStatus).
-func (ht *serverHandlerTransport) writeCommonHeaders(s *ServerStream) {
+func (ht *serverHandlerTransport) writeCommonHeaders(sendCompress string) {
 	h := ht.rw.Header()
 	h["Date"] = nil // suppress Date to make tests happy; TODO: restore
 	h.Set("Content-Type", ht.contentType)
@@ -405,8 +414,8 @@ func (ht *serverHandlerTransport) writeCommonHeaders(s *ServerStream) {
 	h.Add("Trailer", "Grpc-Message")
 	h.Add("Trailer", "Grpc-Status-Details-Bin")
 
-	if s.sendCompress != "" {
-		h.Set("Grpc-Encoding", s.sendCompress)
+	if sendCompress != "" {
+		h.Set("Grpc-Encoding", sendCompress)
 	}
 }
 
@@ -487,6 +496,14 @@ func (ht *serverHandlerTransport) updateWindow(_ *ServerStream, n uint32) {
 	ht.readQuota.release(int(n))
 }
 
+// writeEarlyAbortStatus writes a gRPC error status directly to ht.rw before
+// runStream is started.
+func (ht *serverHandlerTransport) writeEarlyAbortStatus(st *status.Status) {
+	ht.writeCommonHeaders("")
+	ht.writeStatusTrailers(st)
+	ht.Close(errors.New("finished writing early abort status"))
+}
+
 func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream func(*ServerStream)) {
 	// With this transport type there will be exactly 1 stream: this HTTP request.
 	var cancel context.CancelFunc
@@ -494,6 +511,31 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 		ctx, cancel = context.WithTimeout(ctx, ht.timeout)
 	} else {
 		ctx, cancel = context.WithCancel(ctx)
+	}
+
+	ctx = metadata.NewIncomingContext(ctx, ht.headerMD)
+	req := ht.req
+	// Use EscapedPath to match http2Server's raw :path handling and avoid
+	// percent-decoding skew against upstream proxies/middleware.
+	method := req.URL.EscapedPath()
+
+	// Invoke the tap handle before creating the stream, mirroring
+	// http2Server.operateHeaders. At this point ctx already carries peer info
+	// and incoming metadata. Close the stream if the tap handle returns an error.
+	if ht.inTapHandle != nil {
+		var err error
+		if ctx, err = ht.inTapHandle(ctx, &tap.Info{FullMethodName: method, Header: ht.headerMD}); err != nil {
+			if ht.logger.V(logLevel) {
+				ht.logger.Infof("Aborting the stream early due to InTapHandle failure: %v", err)
+			}
+			stat, ok := status.FromError(err)
+			if !ok {
+				stat = status.New(codes.PermissionDenied, err.Error())
+			}
+			ht.writeEarlyAbortStatus(stat)
+			cancel()
+			return
+		}
 	}
 
 	// requestOver is closed when the status has been written via WriteStatus.
@@ -508,13 +550,11 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 		ht.Close(errors.New("request is done processing"))
 	}()
 
-	ctx = metadata.NewIncomingContext(ctx, ht.headerMD)
-	req := ht.req
 	s := &ServerStream{
 		Stream: Stream{
 			id:             0, // irrelevant
 			ctx:            ctx,
-			method:         req.URL.Path,
+			method:         method,
 			recvCompress:   req.Header.Get("grpc-encoding"),
 			contentSubtype: ht.contentSubtype,
 		},

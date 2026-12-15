@@ -21,6 +21,7 @@
 package grpcservice
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -304,7 +305,8 @@ func parseTimeout(gs *v3corepb.GrpcService) (time.Duration, error) {
 }
 
 // parseInitialMetadata validates the HeaderValue protos and returns them as
-// metadata.MD, preserving the control-plane order for each key.
+// metadata.MD, preserving the control-plane order for each key. Values of
+// binary ("-bin") headers are base64-decoded.
 func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) {
 	if len(headers) == 0 {
 		return nil, nil
@@ -312,16 +314,30 @@ func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) 
 	md := metadata.MD{}
 	for _, h := range headers {
 		key := h.GetKey()
-		// raw_value takes precedence over the legacy value field.
+		// Per gRFC A102, raw_value takes precedence over the legacy value
+		// field.
 		val := h.GetValue()
-		if len(h.GetRawValue()) > 0 {
-			val = string(h.GetRawValue())
+		if raw := h.GetRawValue(); len(raw) > 0 {
+			val = string(raw)
 		}
 		if err := validateHeaderKey(key); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid header key %q: %v", key, err)
 		}
+		if val == "" {
+			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: either value or raw_value must be set", key)
+		}
 		if err := validateHeaderValue(key, val); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: %v", key, err)
+		}
+		if strings.HasSuffix(key, "-bin") {
+			// Per gRFC A102, binary header values are base64-encoded. Decode
+			// them, since metadata.MD holds the raw bytes of binary headers,
+			// and the transport base64-encodes them when sending.
+			b, err := decodeBinHeader(val)
+			if err != nil {
+				return nil, fmt.Errorf("grpcservice: invalid base64 value for binary header key %q: %v", key, err)
+			}
+			val = string(b)
 		}
 		md.Append(key, val)
 	}
@@ -348,7 +364,19 @@ func validateHeaderValue(key, val string) error {
 	if len(val) > maxHeaderValueLen {
 		return fmt.Errorf("header value exceeds maximum allowed length of %d", maxHeaderValueLen)
 	}
-	// ValidatePair skips value validation for "-bin" keys, which may carry
-	// arbitrary bytes.
+	// ValidatePair skips value validation for "-bin" keys. Their values are
+	// base64-encoded here, and are validated by decoding them in
+	// parseInitialMetadata. The length limit above applies to the value as it
+	// appears in the proto, i.e. before base64 decoding.
 	return imetadata.ValidatePair(key, val)
+}
+
+// decodeBinHeader decodes a base64-encoded binary header value, tolerating
+// both padded and unpadded encodings.
+func decodeBinHeader(v string) ([]byte, error) {
+	if len(v)%4 == 0 {
+		// Input was padded, or padding was not necessary.
+		return base64.StdEncoding.DecodeString(v)
+	}
+	return base64.RawStdEncoding.DecodeString(v)
 }
