@@ -361,7 +361,7 @@ func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.Sta
 	// If there is an error processing the configuration that is going to result
 	// in the LB policy moving the channel to TF with an erroring picker, there
 	// is no reason to keep the old autosharding client (and the gRPC channel
-	// owned by it) open. So, we set the return value such that it closes any
+	// used by it) open. So, we set the return value such that it closes any
 	// existing autosharding client.
 	//
 	// We also reset the previous assignment/error because when we later process
@@ -411,8 +411,8 @@ func (b *autoshardingBalancer) handleNewConfigurationInternal(state resolver.Sta
 	// configuration, or if the channel factory key or the autosharding target
 	// has changed.
 	channelFactoryKeyChanged := newConfig.ChannelFactoryKey != b.lbCfg.ChannelFactoryKey
-	authshardingTargetChanged := newTarget != b.autoshardingTarget
-	createNewAutoshardingClient := b.autoshardingClientClose == nil || channelFactoryKeyChanged || authshardingTargetChanged
+	autoshardingTargetChanged := newTarget != b.autoshardingTarget
+	createNewAutoshardingClient := b.autoshardingClientClose == nil || channelFactoryKeyChanged || autoshardingTargetChanged
 	b.lbCfg = *newConfig
 	if !createNewAutoshardingClient {
 		return nil, nil
