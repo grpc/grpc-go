@@ -581,7 +581,7 @@ func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	// Verify that the new gRPC channel is not released.
 	select {
 	case <-tcc2.closeCalled.Done():
-		t.Fatalf("New gRPC channel was unexpectedly released on locality change")
+		t.Fatal("New gRPC channel was unexpectedly released on locality change")
 	case <-time.After(defaultTestShortTimeout):
 	}
 }
