@@ -71,8 +71,8 @@ type ClientOptions struct {
 // service using the provided options and fetches assignments. It returns a
 // function to close the client. The close function blocks until the client's
 // goroutine has exited, and no callbacks are invoked after it returns. The
-// client takes ownership of opts.CC, and invokes opts.CCClose (if non-nil) once
-// it is closed.
+// client closes the channel when it is closed, the callers must not close the
+// channel directly.
 //
 // OnAssignmentUpdate and OnAssignmentError are invoked serially, while an
 // internal lock is held. They must not block and must not call the close
