@@ -139,15 +139,15 @@ type autoshardingBalancer struct {
 	//   serially
 	// - UpdateState calls from child policies
 	// - Updates from the autosharding client
-	mu                       sync.Mutex
-	lbCfg                    LBConfig                  // The latest balancer config received from the resolver.
-	lastResolverErr          error                     // The latest error received from the resolver. Non-nil value results in the channel moving to TF with an error picker.
-	assignment               *sharding.Assignment      // The latest assignment received from the autosharding client.
-	assignmentErr            error                     // The latest error received from the autosharding client.
-	autoshardingClientClose  func()                    // The function to close the autosharding client (which also releases its gRPC channel). Nil before the first client is created.
-	autoshardingClientGen    int                       // The generation number of the autosharding client. Incremented each time a new client is created.
-	autoshardingTarget       string                    // The autosharding target used to create the autosharding client.
-	endpointMap              map[string]*endpointState // Map of hostname to endpointState for all endpoints received from the resolver.
+	mu                      sync.Mutex
+	lbCfg                   LBConfig                  // The latest balancer config received from the resolver.
+	lastResolverErr         error                     // The latest error received from the resolver. Non-nil value results in the channel moving to TF with an error picker.
+	assignment              *sharding.Assignment      // The latest assignment received from the autosharding client.
+	assignmentErr           error                     // The latest error received from the autosharding client.
+	autoshardingClientClose func()                    // The function to close the autosharding client (which also releases its gRPC channel). Nil before the first client is created.
+	autoshardingClientGen   int                       // The generation number of the autosharding client. Incremented each time a new client is created.
+	autoshardingTarget      string                    // The autosharding target used to create the autosharding client.
+	endpointMap             map[string]*endpointState // Map of hostname to endpointState for all endpoints received from the resolver.
 	// Map of endpoint (keyed by its set of addresses) to endpointState. This
 	// contains the same endpointState objects as endpointMap, but is keyed the
 	// same way as the children of the endpointsharding balancer. It is used to
