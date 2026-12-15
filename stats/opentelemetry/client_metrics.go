@@ -140,50 +140,36 @@ func (h *clientMetricsHandler) streamInterceptor(ctx context.Context, desc *grpc
 // perCallMetrics records per call metrics for both unary and stream calls.
 func (h *clientMetricsHandler) perCallMetrics(ctx context.Context, err error, startTime time.Time, ci *callInfo) {
 	callLatency := float64(time.Since(startTime)) / float64(time.Second)
-	// Labels shared by all per-call metrics. The retry metrics carry only
-	// these, while call duration additionally carries grpc.status.
-	retryAttributes := []otelattribute.KeyValue{
+	attributes := []otelattribute.KeyValue{
 		otelattribute.String("grpc.method", ci.method),
 		otelattribute.String("grpc.target", ci.target),
 	}
 	for _, o := range h.options.MetricsOptions.OptionalLabels {
 		if o == "grpc.client.call.custom" {
 			label := estats.CustomLabelFromContext(ctx)
-			retryAttributes = append(retryAttributes, otelattribute.String(o, label))
+			attributes = append(attributes, otelattribute.String(o, label))
 		}
 	}
-	attributes := make([]otelattribute.KeyValue, 0, len(retryAttributes)+1)
-	attributes = append(attributes, retryAttributes...)
-	attributes = append(attributes, otelattribute.String("grpc.status", canonicalString(status.Code(err))))
-	attrs := otelmetric.WithAttributeSet(otelattribute.NewSet(attributes...))
-	h.clientMetrics.callDuration.Record(ctx, callLatency, attrs)
 
-	// The retry metrics are off by default; avoid building their attribute
-	// set unless at least one of them is enabled.
-	if h.clientMetrics.callRetries == nil && h.clientMetrics.callTransparentRetries == nil && h.clientMetrics.callRetryDelay == nil {
-		return
+	// A96 defines no grpc.status label for the retry metrics, so they are
+	// recorded before it is added for call duration.
+	retryAttrs := otelmetric.WithAttributeSet(otelattribute.NewSet(attributes...))
+	if numAttempts := ci.numAttempts.Load(); numAttempts > 1 {
+		h.clientMetrics.callRetries.Record(ctx, int64(numAttempts-1), retryAttrs)
 	}
-	retryAttrs := otelmetric.WithAttributeSet(otelattribute.NewSet(retryAttributes...))
-	if h.clientMetrics.callRetries != nil {
-		numAttempts := ci.numAttempts.Load()
-		if numAttempts > 1 {
-			h.clientMetrics.callRetries.Record(ctx, int64(numAttempts-1), retryAttrs)
-		}
-	}
-	if h.clientMetrics.callTransparentRetries != nil {
-		transparentRetries := ci.numTransparentRetries.Load()
-		if transparentRetries > 0 {
-			h.clientMetrics.callTransparentRetries.Record(ctx, int64(transparentRetries), retryAttrs)
-		}
+	if transparentRetries := ci.numTransparentRetries.Load(); transparentRetries > 0 {
+		h.clientMetrics.callTransparentRetries.Record(ctx, int64(transparentRetries), retryAttrs)
 	}
 	// Unlike retries and transparent_retries, retry_delay is recorded for
 	// every call (as 0 when there were no retries): A96 does not apply the
 	// "if there were no X, 0 is not reported" rule to it. This matches
 	// grpc-java.
-	if h.clientMetrics.callRetryDelay != nil {
-		delaySec := float64(ci.retryDelay.Load()) / float64(time.Second)
-		h.clientMetrics.callRetryDelay.Record(ctx, delaySec, retryAttrs)
-	}
+	delaySec := float64(ci.retryDelay.Load()) / float64(time.Second)
+	h.clientMetrics.callRetryDelay.Record(ctx, delaySec, retryAttrs)
+
+	attributes = append(attributes, otelattribute.String("grpc.status", canonicalString(status.Code(err))))
+	attrs := otelmetric.WithAttributeSet(otelattribute.NewSet(attributes...))
+	h.clientMetrics.callDuration.Record(ctx, callLatency, attrs)
 }
 
 // TagConn exists to satisfy stats.Handler.
@@ -234,10 +220,8 @@ func (h *clientMetricsHandler) processRPCEvent(ctx context.Context, s stats.RPCS
 		}
 		// Accumulate retry delay.
 		if ci.activeAttempts.Add(1) == 1 {
-			lastEndTime := ci.lastAttemptEndTime.Swap(0)
-			if lastEndTime > 0 {
-				delay := st.BeginTime.Sub(time.Unix(0, lastEndTime))
-				if delay > 0 {
+			if lastEndTime := ci.lastAttemptEndTime.Swap(0); lastEndTime > 0 {
+				if delay := st.BeginTime.Sub(time.Unix(0, lastEndTime)); delay > 0 {
 					ci.retryDelay.Add(int64(delay))
 				}
 			}
@@ -265,14 +249,10 @@ func (h *clientMetricsHandler) processRPCEvent(ctx context.Context, s stats.RPCS
 	case *stats.InTrailer:
 		h.setLabelsFromPluginOption(ai, st.Trailer)
 	case *stats.End:
-		ci := getCallInfo(ctx)
-		if ci != nil {
-			if ci.activeAttempts.Add(-1) == 0 {
-				ci.lastAttemptEndTime.Store(st.EndTime.UnixNano())
-			}
+		if ci := getCallInfo(ctx); ci != nil && ci.activeAttempts.Add(-1) == 0 {
+			ci.lastAttemptEndTime.Store(st.EndTime.UnixNano())
 		}
 		h.processRPCEnd(ctx, ai, st)
-
 	default:
 	}
 }

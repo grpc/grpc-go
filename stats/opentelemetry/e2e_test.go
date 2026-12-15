@@ -2791,7 +2791,7 @@ func (s) TestRetryMetrics(t *testing.T) {
 	startStubServer := func(t *testing.T, unaryCall func(context.Context, *testpb.SimpleRequest) (*testpb.SimpleResponse, error)) string {
 		t.Helper()
 		ss := &stubserver.StubServer{UnaryCallF: unaryCall}
-		if err := ss.Start(nil); err != nil {
+		if err := ss.StartServer(); err != nil {
 			t.Fatalf("Failed to start stub server: %v", err)
 		}
 		t.Cleanup(ss.Stop)
@@ -2860,11 +2860,7 @@ func (s) TestRetryMetrics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			addr := tc.startServer(t)
 			mo, reader := defaultMetricsOptions(t, nil)
-			mo.Metrics = mo.Metrics.Add(
-				opentelemetry.ClientCallRetriesMetricName,
-				opentelemetry.ClientCallTransparentRetriesMetricName,
-				opentelemetry.ClientCallRetryDelayMetricName,
-			)
+			mo.Metrics = mo.Metrics.Add(opentelemetry.ClientCallRetriesMetricName, opentelemetry.ClientCallTransparentRetriesMetricName, opentelemetry.ClientCallRetryDelayMetricName)
 			cc, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), opentelemetry.DialOption(opentelemetry.Options{MetricsOptions: *mo}), grpc.WithDefaultServiceConfig(serviceConfig))
 			if err != nil {
 				t.Fatalf("grpc.NewClient(%q) failed: %v", addr, err)
@@ -2878,24 +2874,11 @@ func (s) TestRetryMetrics(t *testing.T) {
 				t.Fatalf("UnaryCall failed: %v", err)
 			}
 			callDuration := time.Since(callStart)
-
-			var rm metricdata.ResourceMetrics
-			if err := reader.Collect(ctx, &rm); err != nil {
-				t.Fatalf("reader.Collect() failed: %v", err)
-			}
-			gotMetrics := make(map[string]metricdata.Metrics)
-			for _, sm := range rm.ScopeMetrics {
-				for _, m := range sm.Metrics {
-					gotMetrics[m.Name] = m
-				}
-			}
+			gotMetrics := metricsDataFromReader(ctx, reader)
 
 			// A96 defines only the grpc.method and grpc.target labels for
 			// the retry metrics; in particular, there is no grpc.status.
-			wantAttrs := attribute.NewSet(
-				attribute.String("grpc.method", "grpc.testing.TestService/UnaryCall"),
-				attribute.String("grpc.target", cc.CanonicalTarget()),
-			)
+			wantAttrs := attribute.NewSet(attribute.String("grpc.method", "grpc.testing.TestService/UnaryCall"), attribute.String("grpc.target", cc.CanonicalTarget()))
 			checkRetryCount := func(name string, want int64) {
 				t.Helper()
 				dp := histogramDataPoint[int64](t, gotMetrics, name)
