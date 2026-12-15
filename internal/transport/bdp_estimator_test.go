@@ -148,6 +148,10 @@ func (s) TestBDPEstimator_SmallSamplesBackOff(t *testing.T) {
 		updateFlowControl: func(uint32) { updates++ },
 	}
 
+	// Use small 100B frames so the BDP estimate never grows. Reaching
+	// maxPingBackoff (10) takes (1+2+...+10) * 32 KiB (~1.8 MB, ~18k frames),
+	// and each ping at the cap takes 10 * 32 KiB (~320 KiB, ~3.3k frames), so
+	// 200,000 frames (20 MB) covers the full ramp plus ~55 capped pings.
 	const frameSize = 100
 	const frames = 200_000
 	var pingAt []int
@@ -169,8 +173,11 @@ func (s) TestBDPEstimator_SmallSamplesBackOff(t *testing.T) {
 	if len(pingAt) <= maxPingBackoff+1 || b.backoff != maxPingBackoff {
 		t.Fatalf("%d pings with backoff %d, want more than %d with backoff %d", len(pingAt), b.backoff, maxPingBackoff+1, maxPingBackoff)
 	}
-	// The threshold counts the frame that started the last ping and the frame
-	// that starts the next one.
+	// (threshold+frameSize-1)/frameSize is ceil(threshold/frameSize), the
+	// total number of frames needed for b.sample to reach threshold. Subtract
+	// 1 because the frame at pingAt[k-1] is already counted in b.sample (and
+	// calculate does not reset it), so pingAt[k]-pingAt[k-1] is the number of
+	// additional frames until b.sample >= threshold (inclusive of pingAt[k]).
 	for k := 1; k < len(pingAt); k++ {
 		threshold := min(k, maxPingBackoff) * (initialWindowSize / 2)
 		wantGap := (threshold+frameSize-1)/frameSize - 1
@@ -198,8 +205,10 @@ func (s) TestBDPEstimator_GrowingSampleResetsBackoff(t *testing.T) {
 			t.Fatalf("backoff = %d, want %d", b.backoff, maxPingBackoff)
 		}
 
-		// The 100-byte frame that started the last ping counts toward the
-		// threshold.
+		// The 100-byte frame that started the last ping is still in b.sample,
+		// so ceil((threshold-100)/frameSize) is the total number of frames
+		// needed to reach threshold. Subtract 1 because addUntilPing returns
+		// the number of frames before the one that starts the ping.
 		const frameSize = 16 * 1024
 		threshold := maxPingBackoff * (initialWindowSize / 2)
 		wantFrames := (threshold-100+frameSize-1)/frameSize - 1

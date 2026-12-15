@@ -79,9 +79,12 @@ func countQueuedItems[T cbItem](cb *controlBuffer) int {
 	return n
 }
 
-// waitForBDPPingWrite reads frames from conn until the writer starts writing a
-// PING frame. It stops after the frame header so the writer stays blocked on
-// the rest of the ping.
+// waitForBDPPingWrite reads frames from conn (expected to be one end of a
+// net.Pipe) until the peer's writer starts writing a PING frame. It stops
+// after the 9-byte frame header and leaves the 8-byte payload unread: because
+// net.Pipe blocks Write until all bytes are read, this guarantees timesnap()
+// has already run for the ping while keeping the writer blocked inside Write
+// so it cannot dequeue subsequent items from controlBuf.
 func waitForBDPPingWrite(conn net.Conn) error {
 	for {
 		fh, err := http2.ReadFrameHeader(conn)
@@ -97,14 +100,21 @@ func waitForBDPPingWrite(conn net.Conn) error {
 	}
 }
 
-// startBDPPingFlood writes the frames that make a transport queue a second BDP
-// ping that its writer does not pick up. conn is the end of the connection
-// that fr writes to. The first DATA frame starts a BDP ping. Its ack is written
-// once the writer is blocked writing the ping so that the ack is accepted. Two
-// full DATA frames then carry just over half the initial window. That starts
-// the second BDP ping even with the ping backoff.
+// startBDPPingFlood puts the transport into a state where a second BDP ping is
+// queued in controlBuf but never picked up by the writer (so b.isSent is true
+// and b.sentAt is zero). conn is the net.Pipe end that fr writes to:
+//  1. An empty DATA frame triggers the first BDP ping.
+//  2. waitForBDPPingWrite blocks the writer mid-write after timesnap(), so the
+//     PING ACK that follows is accepted (clearing isSent and setting backoff=1).
+//  3. Two max-size DATA frames (2 * 16 KiB = 32,768B > initialWindowSize/2 =
+//     32,767B) cross the backoff=1 threshold and queue the second BDP ping
+//     while the writer remains blocked on the first one.
 func startBDPPingFlood(fr *http2.Framer, conn net.Conn) error {
-	if err := fr.WriteData(1, false, nil); err != nil {
+	// Use a stream ID that does not exist on either transport so handleData
+	// updates the BDP estimator without retaining unread payload buffers on an
+	// open stream.
+	const streamID = 3
+	if err := fr.WriteData(streamID, false, nil); err != nil {
 		return err
 	}
 	if err := waitForBDPPingWrite(conn); err != nil {
@@ -113,10 +123,11 @@ func startBDPPingFlood(fr *http2.Framer, conn net.Conn) error {
 	if err := fr.WritePing(true, bdpPing.data); err != nil {
 		return err
 	}
-	// A DATA frame holds at most http2MaxFrameLen bytes.
+	// A DATA frame holds at most http2MaxFrameLen (16 KiB) bytes; two frames
+	// exceed initialWindowSize/2 (32,767 bytes) to clear backoff=1.
 	data := make([]byte, http2MaxFrameLen)
 	for range 2 {
-		if err := fr.WriteData(1, false, data); err != nil {
+		if err := fr.WriteData(streamID, false, data); err != nil {
 			return err
 		}
 	}
@@ -442,7 +453,8 @@ func (s) TestClientTransport_BDPPingFloodWithoutReading(t *testing.T) {
 				break
 			}
 		}
-		// Stop reading from the connection and flood the client.
+		// Block the client's writer on the first BDP ping, queue a second one,
+		// and flood the client.
 		if floodErr = startBDPPingFlood(fr, sConn); floodErr != nil {
 			return
 		}
@@ -486,8 +498,8 @@ func (s) TestClientTransport_BDPPingFloodWithoutReading(t *testing.T) {
 	if floodErr != nil {
 		t.Fatalf("Flood ended after %d of %d rounds: %v", roundsWritten, numRounds, floodErr)
 	}
-	if numPings := countQueuedItems[*ping](ct.controlBuf); numPings > 1 {
-		t.Fatalf("Number of queued pings = %d, want <= 1", numPings)
+	if numPings := countQueuedItems[*ping](ct.controlBuf); numPings != 1 {
+		t.Fatalf("Number of queued pings = %d, want 1", numPings)
 	}
 	// An accepted ack for the second BDP ping would mark it as not outstanding.
 	// With the ping backoff no third BDP ping starts. So only this check
@@ -836,10 +848,10 @@ func (s) TestServerTransport_BDPPingFloodWithoutReading(t *testing.T) {
 	st, fr, cleanup := newServerTransportOverConn(ctx, t, sConn, cConn)
 	defer cleanup()
 
-	// Flood the server. Since the client is not reading anymore, the
-	// server's writer blocks while writing the first BDP ping. Use well over
-	// the limit as the number of rounds, so that the flood cannot complete
-	// if the server throttles reads at the limit.
+	// Block the server's writer while writing the first BDP ping, queue a
+	// second one, and flood the server. Use well over the limit as the number
+	// of rounds, so that the flood cannot complete if the server throttles
+	// reads at the limit.
 	numRounds := 2 * maxQueuedTransportResponseFrames
 	var roundsWritten int
 	var floodErr error
@@ -876,8 +888,8 @@ func (s) TestServerTransport_BDPPingFloodWithoutReading(t *testing.T) {
 	if floodErr != nil {
 		t.Fatalf("Flood ended after %d of %d rounds: %v", roundsWritten, numRounds, floodErr)
 	}
-	if numPings := countQueuedItems[*ping](st.controlBuf); numPings > 1 {
-		t.Fatalf("Number of queued pings = %d, want <= 1", numPings)
+	if numPings := countQueuedItems[*ping](st.controlBuf); numPings != 1 {
+		t.Fatalf("Number of queued pings = %d, want 1", numPings)
 	}
 	// An accepted ack for the second BDP ping would mark it as not outstanding.
 	// With the ping backoff no third BDP ping starts. So only this check
