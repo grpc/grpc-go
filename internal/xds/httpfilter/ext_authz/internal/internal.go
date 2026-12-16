@@ -28,7 +28,7 @@ import (
 var (
 	// CreateExtAuthzChannel dials the external authorization server described by
 	// the given config, returning the client connection and a cleanup function
-	// to close it. This can be overridden for testing purposes.
+	// to close it and release its credentials. Tests can override this hook.
 	CreateExtAuthzChannel = func(server *grpcservice.Config) (grpc.ClientConnInterface, func(), error) {
 		return httpfilter.DialGRPCService(server)
 	}
