@@ -1131,15 +1131,18 @@ func (t *http2Server) writeStatus(s *ServerStream, st *status.Status) error {
 	// send, send them in a separate header frame first. This can fail, so do
 	// it before mutating s.trailer or allocating headerFields.
 	headersAlreadySent := s.updateHeaderSent()
-	if !headersAlreadySent && len(s.header) > 0 {
-		if err := t.writeHeaderLocked(s); err != nil {
-			return err
+	trailersOnly := false
+	if !headersAlreadySent {
+		if len(s.header) > 0 {
+			if err := t.writeHeaderLocked(s); err != nil {
+				return err
+			}
+		} else {
+			// No headers were sent and there are no user headers, so this is a
+			// trailers-only response, which also needs :status and content-type.
+			trailersOnly = true
 		}
 	}
-	// If headers were not already sent and the block above did not send them,
-	// s.header is empty and this is a trailers-only response, which also needs
-	// :status and content-type.
-	trailersOnly := !headersAlreadySent
 
 	// Count the metadata header fields as well so the slice is not reallocated
 	// while they are appended below.
