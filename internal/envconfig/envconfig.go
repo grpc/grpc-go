@@ -91,7 +91,7 @@ var (
 	// the env variable "GRPC_GO_EXPERIMENTAL_CASE_SENSITIVE_BALANCER_REGISTRIES"
 	// to "false".
 	//
-	// This env varible will be removed in release v1.82.0.
+	// This env variable will be removed in release v1.82.0.
 	CaseSensitiveBalancerRegistries = boolFromEnv("GRPC_GO_EXPERIMENTAL_CASE_SENSITIVE_BALANCER_REGISTRIES", true)
 
 	// XDSAuthorityRewrite indicates whether xDS authority rewriting is enabled.
@@ -150,15 +150,35 @@ var (
 	// credentials/alts/internal/conn/record.go).
 	ALTSMaxFrameSize = uint64FromEnv("GRPC_GO_EXPERIMENTAL_ALTS_MAX_FRAME_SIZE", 64*1024, 4096, 512*1024)
 
-	// EnableReceiveBufferCompaction enables the compaction of data buffers
-	// to reduce the number of buffers in the receive buffer.
+	// EnableUnaryRequestCardinalityCheck controls whether the server enforces
+	// the request cardinality check for unary RPCs. When enabled (the
+	// default), the server waits for the client to half-close the stream
+	// before invoking a unary handler, and fails the RPC with an INTERNAL
+	// status if the client sends more than one request message. When
+	// disabled, the server invokes the handler as soon as the first request
+	// message is received, as it did before v1.84.0. It can be disabled by
+	// setting the environment variable
+	// "GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK" to "false".
+	//
+	// This is a temporary escape hatch for clients that do not half-close
+	// unary RPCs correctly; see https://github.com/grpc/grpc-go/issues/9618.
+	// Other gRPC implementations, such as Java, Node.js and Rust, enforce the
+	// same check in the same way, so such clients would not work with servers
+	// written in those languages either. Affected clients should be fixed to
+	// half-close unary RPCs instead of relying on this setting.
+	//
+	// TODO: Remove this env var in release v1.92.0.
+	EnableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK", true)
+
+	// EnableBDPPingBackoff makes the BDP estimator send pings less often
+	// while its estimate does not grow.
 	//
 	// This environment variable serves as an escape hatch to disable the
 	// feature if unforeseen issues arise, and it will be removed in a future
 	// release.
 	//
-	// TODO: Remove this env var once v1.85.0 is released.
-	EnableReceiveBufferCompaction = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_RECEIVE_BUFFER_COMPACTION", true)
+	// TODO: Remove this env var once v1.88.0 is released.
+	EnableBDPPingBackoff = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_BDP_PING_BACKOFF", true)
 )
 
 func boolFromEnv(envVar string, def bool) bool {

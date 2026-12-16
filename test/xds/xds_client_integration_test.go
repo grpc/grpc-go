@@ -242,3 +242,103 @@ func (s) TestClientSideXDS_RouteMatching_IgnoreIncomingMetadata(t *testing.T) {
 		t.Fatalf("Unexpected client routing to peer %s, want fallback Route 2 (clusterB at %s)", p.Addr.String(), serverB.Address)
 	}
 }
+
+// TestClientSideXDS_RouteMatching_PresentMatchEmptyHeader verifies that
+// client-side xDS routing treats a header sent with an empty value as present
+// when matching a route configured with present_match.
+func (s) TestClientSideXDS_RouteMatching_PresentMatchEmptyHeader(t *testing.T) {
+	managementServer, nodeID, _, xdsResolver := setup.ManagementServerAndResolver(t)
+
+	serverA := stubserver.StartTestService(t, nil)
+	defer serverA.Stop()
+	serverB := stubserver.StartTestService(t, nil)
+	defer serverB.Stop()
+
+	const (
+		serviceName     = "my-service-client-present-match"
+		routeConfigName = "route-" + serviceName
+		clusterA        = "cluster-A-" + serviceName
+		clusterB        = "cluster-B-" + serviceName
+		headerName      = "x-route-target"
+	)
+
+	resources := e2e.UpdateOptions{
+		NodeID:    nodeID,
+		Listeners: []*v3listenerpb.Listener{e2e.DefaultClientListener(serviceName, routeConfigName)},
+		Routes: []*v3routepb.RouteConfiguration{{
+			Name: routeConfigName,
+			VirtualHosts: []*v3routepb.VirtualHost{{
+				Domains: []string{serviceName},
+				Routes: []*v3routepb.Route{
+					{
+						Match: &v3routepb.RouteMatch{
+							PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: "/grpc.testing.TestService/EmptyCall"},
+							Headers: []*v3routepb.HeaderMatcher{{
+								Name:                 headerName,
+								HeaderMatchSpecifier: &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+							}},
+						},
+						Action: &v3routepb.Route_Route{Route: &v3routepb.RouteAction{
+							ClusterSpecifier: &v3routepb.RouteAction_Cluster{Cluster: clusterA},
+						}},
+					},
+					{
+						Match: &v3routepb.RouteMatch{
+							PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: "/grpc.testing.TestService/EmptyCall"},
+						},
+						Action: &v3routepb.Route_Route{Route: &v3routepb.RouteAction{
+							ClusterSpecifier: &v3routepb.RouteAction_Cluster{Cluster: clusterB},
+						}},
+					},
+				},
+			}},
+		}},
+		Clusters: []*v3clusterpb.Cluster{
+			e2e.DefaultCluster(clusterA, clusterA, e2e.SecurityLevelNone),
+			e2e.DefaultCluster(clusterB, clusterB, e2e.SecurityLevelNone),
+		},
+		Endpoints: []*v3endpointpb.ClusterLoadAssignment{
+			e2e.DefaultEndpoint(clusterA, "localhost", []uint32{testutils.ParsePort(t, serverA.Address)}),
+			e2e.DefaultEndpoint(clusterB, "localhost", []uint32{testutils.ParsePort(t, serverB.Address)}),
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), defaultTestTimeout)
+	defer cancel()
+	if err := managementServer.Update(ctx, resources); err != nil {
+		t.Fatalf("managementServer.Update() failed: %v", err)
+	}
+
+	dialTarget := fmt.Sprintf("xds:///%s", serviceName)
+	cc, err := grpc.NewClient(dialTarget, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithResolvers(xdsResolver))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) failed: %v", dialTarget, err)
+	}
+	defer cc.Close()
+
+	client := testgrpc.NewTestServiceClient(cc)
+
+	tests := []struct {
+		name     string
+		mdPairs  []string
+		wantAddr string
+	}{
+		{name: "header_absent", wantAddr: serverB.Address},
+		{name: "header_non_empty", mdPairs: []string{headerName, "val"}, wantAddr: serverA.Address},
+		{name: "header_empty", mdPairs: []string{headerName, ""}, wantAddr: serverA.Address},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), defaultTestTimeout)
+			defer cancel()
+			ctx = metadata.NewOutgoingContext(ctx, metadata.Pairs(tc.mdPairs...))
+			var p peer.Peer
+			if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.WaitForReady(true), grpc.Peer(&p)); err != nil {
+				t.Fatalf("EmptyCall() with metadata %q failed: %v", tc.mdPairs, err)
+			}
+			if got := p.Addr.String(); got != tc.wantAddr {
+				t.Errorf("EmptyCall() with metadata %q routed to peer %q, want %q", tc.mdPairs, got, tc.wantAddr)
+			}
+		})
+	}
+}

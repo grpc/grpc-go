@@ -40,7 +40,7 @@ import (
 
 // maxHeaderSize is the maximum length, in bytes, of a header key or value in a
 // mutation received from an external server.
-const maxHeaderSize = 16384
+const maxHeaderSize = 32768
 
 // HeaderMutationRules specifies the rules for what modifications an external
 // server may make to headers sent on the data plane RPC.
@@ -118,7 +118,7 @@ func HeaderMutationRulesFromProto(mr *v3mutationpb.HeaderMutationRules) (HeaderM
 // - The 'host' header.
 // - Headers with keys in the reserved 'grpc-' space.
 // - Headers with non-lowercase keys.
-// - Headers with keys or values exceeding 16384 bytes.
+// - Headers with keys or values exceeding 32768 bytes.
 // - Headers with an invalid gRPC header name or header value.
 //
 // If a mutation is disallowed by the mutation rules and DisallowIsError is
@@ -145,12 +145,7 @@ func (hmr *HeaderMutationRules) ApplyAdditions(hvos []*v3corepb.HeaderValueOptio
 			return fmt.Errorf("invalid header mutation: %v", err)
 		}
 
-		value := header.GetValue()
-		// raw_value takes precedence over the legacy value field, matching
-		// parseInitialMetadata in internal/xds/grpcservice.
-		if len(header.GetRawValue()) > 0 {
-			value = string(header.GetRawValue())
-		}
+		value := headerValue(header)
 		if len(value) > maxHeaderSize {
 			return fmt.Errorf("invalid header mutation: value for header key %q exceeds the maximum length of %d bytes", key, maxHeaderSize)
 		}
@@ -176,12 +171,7 @@ func (hmr *HeaderMutationRules) ApplyAdditions(hvos []*v3corepb.HeaderValueOptio
 			continue // Silently ignore if DisallowIsError is false
 		}
 
-		value := header.GetValue()
-		// raw_value takes precedence over the legacy value field, matching
-		// parseInitialMetadata in internal/xds/grpcservice.
-		if len(header.GetRawValue()) > 0 {
-			value = string(header.GetRawValue())
-		}
+		value := headerValue(header)
 
 		switch hvo.GetAppendAction() {
 		case v3corepb.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD:
@@ -241,6 +231,16 @@ func (hmr *HeaderMutationRules) ApplyRemovals(headersToRemove []string, input me
 		input.Delete(header)
 	}
 	return nil
+}
+
+// headerValue returns the value of the given header. Per gRFC A102, raw_value
+// takes precedence over the legacy value field, which is used only if raw_value
+// is unset.
+func headerValue(h *v3corepb.HeaderValue) string {
+	if raw := h.GetRawValue(); len(raw) > 0 {
+		return string(raw)
+	}
+	return h.GetValue()
 }
 
 // validateHeaderKey returns a non-nil error if key may not be mutated by an

@@ -339,6 +339,35 @@ func TestHeaderPresentMatcherMatch(t *testing.T) {
 			want:    true,
 			invert:  true,
 		},
+		{
+			name:    "present_empty_value",
+			key:     "th",
+			present: true,
+			md:      metadata.Pairs("th", ""),
+			want:    true,
+		},
+		{
+			name:    "not_present_empty_value",
+			key:     "th",
+			present: false,
+			md:      metadata.Pairs("th", ""),
+			want:    false,
+		},
+		{
+			name:    "invert_present_empty_value",
+			key:     "th",
+			present: true,
+			md:      metadata.Pairs("th", ""),
+			want:    false,
+			invert:  true,
+		},
+		{
+			name:    "empty_value_slice",
+			key:     "th",
+			present: true,
+			md:      metadata.MD{"th": nil},
+			want:    false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
