@@ -72,7 +72,7 @@ func (p *fakeProvider) counts(key string) (calls, cancels int) {
 func verifyCounts(t *testing.T, p *fakeProvider, key string, wantCalls, wantCancels int) {
 	t.Helper()
 	if calls, cancels := p.counts(key); calls != wantCalls || cancels != wantCancels {
-		t.Fatalf("For key %q, provider called %d times and cancelled %d times, want %d and %d", key, calls, cancels, wantCalls, wantCancels)
+		t.Fatalf("For key %q, provider called %d times and cancelled %d times, want calls %d and cancels %d", key, calls, cancels, wantCalls, wantCancels)
 	}
 }
 
@@ -88,14 +88,14 @@ func (s) TestSharedClientConnProvider_SharesByKey(t *testing.T) {
 
 	cc1, cancel1, err := ccp("a")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "a", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "a", err)
 	}
 	cc2, cancel2, err := ccp("a")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "a", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "a", err)
 	}
 	if cc1 != cc2 {
-		t.Fatalf("ccp(%q) returned different ClientConns %v and %v, want the same", "a", cc1, cc2)
+		t.Fatalf("clientConnProvider(%q) returned different ClientConns %v and %v, want the same", "a", cc1, cc2)
 	}
 	verifyCounts(t, fp, "a", 1, 0)
 
@@ -112,10 +112,10 @@ func (s) TestSharedClientConnProvider_SharesByKey(t *testing.T) {
 	// A subsequent request must create a new ClientConn.
 	cc3, cancel3, err := ccp("a")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "a", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "a", err)
 	}
 	if cc3 == cc1 {
-		t.Fatalf("ccp(%q) returned the previously closed ClientConn %v", "a", cc3)
+		t.Fatalf("clientConnProvider(%q) returned the previously closed ClientConn %v", "a", cc3)
 	}
 	verifyCounts(t, fp, "a", 2, 1)
 	cancel3()
@@ -129,14 +129,14 @@ func (s) TestSharedClientConnProvider_DifferentKeys(t *testing.T) {
 
 	ccA, cancelA, err := ccp("a")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "a", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "a", err)
 	}
 	ccB, cancelB, err := ccp("b")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "b", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "b", err)
 	}
 	if ccA == ccB {
-		t.Fatalf("ccp() returned the same ClientConn %v for different keys", ccA)
+		t.Fatalf("clientConnProvider() returned the same ClientConn %v for different keys", ccA)
 	}
 	verifyCounts(t, fp, "a", 1, 0)
 	verifyCounts(t, fp, "b", 1, 0)
@@ -158,7 +158,7 @@ func (s) TestSharedClientConnProvider_ErrorNotCached(t *testing.T) {
 
 	for i := 1; i <= 2; i++ {
 		if _, _, err := ccp("a"); !errors.Is(err, wantErr) {
-			t.Fatalf("ccp(%q) returned error %v, want %v", "a", err, wantErr)
+			t.Fatalf("clientConnProvider(%q) returned error %v, want %v", "a", err, wantErr)
 		}
 		verifyCounts(t, fp, "a", i, 0)
 	}
@@ -177,21 +177,19 @@ func (s) TestSharedClientConnProvider_Concurrent(t *testing.T) {
 	const numIterations = 1000
 	var wg sync.WaitGroup
 	for range numGoroutines {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range numIterations {
 				cc, cancel, err := ccp("a")
 				if err != nil {
-					t.Errorf("ccp(%q) failed: %v", "a", err)
+					t.Errorf("clientConnProvider(%q) failed: %v", "a", err)
 					return
 				}
 				if cc == nil {
-					t.Errorf("ccp(%q) returned a nil ClientConn", "a")
+					t.Errorf("clientConnProvider(%q) returned a nil ClientConn", "a")
 				}
 				cancel()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -215,14 +213,14 @@ func (s) TestWithClientConnProvider_SharesClientConns(t *testing.T) {
 	ccp := cc.dopts.clientConnProvider
 	cc1, cancel1, err := ccp("a")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "a", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "a", err)
 	}
 	cc2, cancel2, err := ccp("a")
 	if err != nil {
-		t.Fatalf("ccp(%q) failed: %v", "a", err)
+		t.Fatalf("clientConnProvider(%q) failed: %v", "a", err)
 	}
 	if cc1 != cc2 {
-		t.Fatalf("ccp(%q) returned different ClientConns %v and %v, want the same", "a", cc1, cc2)
+		t.Fatalf("clientConnProvider(%q) returned different ClientConns %v and %v, want the same", "a", cc1, cc2)
 	}
 	verifyCounts(t, fp, "a", 1, 0)
 	cancel1()

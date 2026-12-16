@@ -31,13 +31,13 @@ import (
 //
 // Callers must invoke cancel once they are done using cc. The returned cc may
 // be shared with other callers that requested the same key, and cancel only
-// releases this caller's reference to it.
+// releases the caller's reference to it.
 //
-// When a ClientConnProvider is passed to WithClientConnProvider, gRPC ensures
-// that ClientConns are shared: it invokes the provided function at most once
-// for a given key while there are outstanding references to the ClientConn
-// returned for that key, and invokes the cancel function returned by it once
-// all references have been released. Hence, the key must uniquely identify
+// When a ClientConnProvider is passed to `WithClientConnProvider`, gRPC ensures
+// that the ClientConns are shared by invoking the provided function at most
+// once for a given key while there are outstanding references to the ClientConn
+// returned for that key. It also invokes the cancel function returned by it
+// once all references have been released. Hence, the key must uniquely identify
 // all the parameters used to create the ClientConn.
 //
 // # Experimental
@@ -67,8 +67,8 @@ func WithClientConnProvider(ccp ClientConnProvider) DialOption {
 // and the cancel function returned by it is invoked when the last reference is
 // released. Errors returned by the delegate provider are not cached.
 type sharedClientConnProvider struct {
-	// The ClientConnProvider being wrapped, to which the creation of new
-	// ClientConns is delegated.
+	// The ClientConnProvider being wrapped, which creates the new ClientConn
+	// given a key.
 	delegate ClientConnProvider
 
 	// mu guards clientConns. It must not be held when decrementing the
