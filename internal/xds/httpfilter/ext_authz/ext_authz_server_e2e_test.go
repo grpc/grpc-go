@@ -68,8 +68,10 @@ import (
 	mutationpb "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3listenerpb "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	v3rbacpb "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	v3routepb "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	v3extauthzfilterpb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_authz/v3"
+	v3rbacfilterpb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
 	v3httppb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	v3authpb "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	matcherpb "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
@@ -895,7 +897,7 @@ func (s) TestServerExtAuthz_Allowed_WithResponseHeaders(t *testing.T) {
 		wantRespHeaders           metadata.MD
 	}{
 		{
-			// Allowed response headers are added ahead of the response headers
+			// Allowed response headers are appended to the response headers
 			// sent by the handler, and the disallowed one is silently ignored.
 			name:                 "MutationFails_IsDisallowedHeader_False",
 			headersToRemove:      []string{"k-test-header-to-be-removed"},
@@ -907,8 +909,8 @@ func (s) TestServerExtAuthz_Allowed_WithResponseHeaders(t *testing.T) {
 			wantHeaders:          metadata.Pairs(":authority", "service-name"),
 			wantRespHeaders: metadata.Pairs(
 				"test-trailer-key", "test-trailer-value",
-				"k1", "v1",
 				"k1", "test-trailer-v1",
+				"k1", "v1",
 				"k2-bin", "\x00\x01\x02\x03",
 			),
 		},
@@ -956,6 +958,32 @@ func (s) TestServerExtAuthz_Allowed_WithResponseHeaders(t *testing.T) {
 				"k2-bin", "\x00\x01\x02\x03",
 			),
 		},
+		{
+			// The append actions are evaluated against the response headers
+			// sent by the handler, as opposed to an empty set of headers.
+			name: "MutationsSucceed_AppendActions",
+			responseHeadersToAdd: []*corepb.HeaderValueOption{
+				{Header: &corepb.HeaderValue{Key: "k-append", Value: "authz"}, AppendAction: corepb.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD},
+				{Header: &corepb.HeaderValue{Key: "k-add-if-absent", Value: "authz"}, AppendAction: corepb.HeaderValueOption_ADD_IF_ABSENT},
+				{Header: &corepb.HeaderValue{Key: "k-overwrite-or-add", Value: "authz"}, AppendAction: corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &corepb.HeaderValue{Key: "k-overwrite-if-exists", Value: "authz"}, AppendAction: corepb.HeaderValueOption_OVERWRITE_IF_EXISTS},
+			},
+			disallowIsError: true, // Disallowed header mutations result in RPC failures.
+			backendRespHeaders: metadata.Pairs(
+				"k-append", "handler",
+				"k-add-if-absent", "handler",
+				"k-overwrite-or-add", "handler",
+				"k-overwrite-if-exists", "handler",
+			),
+			wantStatus:  codes.OK,
+			wantHeaders: metadata.Pairs(":authority", "service-name"),
+			wantRespHeaders: metadata.MD{
+				"k-append":              {"handler", "authz"},
+				"k-add-if-absent":       {"handler"},
+				"k-overwrite-or-add":    {"authz"},
+				"k-overwrite-if-exists": {"authz"},
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -997,13 +1025,130 @@ func (s) TestServerExtAuthz_Allowed_WithResponseHeaders(t *testing.T) {
 	}
 }
 
+// Test verifies the cases where the ext_authz server allows the data plane RPC
+// and specifies response headers to add. Verifies that they are applied to the
+// response headers of the handler, no matter how the handler provides them and
+// what causes them to be sent, or, if the response is Trailers-Only (no
+// response headers), to the trailers set by the handler instead, and never to
+// both.
+func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_AppliedToHeadersOrTrailers(t *testing.T) {
+	// The response headers of the handler, in two parts so that the handler
+	// can set one and send the other.
+	handlerHeaders1 := metadata.Pairs("handler-key", "handler-value", "k2", "handler-v2")
+	handlerHeaders2 := metadata.Pairs("k1", "handler-v1")
+	handlerHeaders := metadata.Join(handlerHeaders1, handlerHeaders2)
+	handlerTrailers := metadata.Pairs("handler-trailer-key", "handler-trailer-value")
+	// The appended header value is added after the one set by the handler,
+	// and the overwritten one replaces it.
+	wantRespHeaders := metadata.Pairs("handler-key", "handler-value", "k1", "handler-v1", "k1", "v1", "k2", "v2")
+
+	tests := []struct {
+		name            string
+		handlerResp     backendResponse
+		wantStatus      codes.Code
+		wantRespHeaders metadata.MD
+		wantTrailers    metadata.MD
+	}{
+		{
+			// The handler sets some of its response headers, and then sends
+			// the others explicitly.
+			name:            "HeadersSet_OthersSentExplicitly",
+			handlerResp:     backendResponse{setHeaders: handlerHeaders1, sendHeaders: handlerHeaders2, trailers: handlerTrailers},
+			wantStatus:      codes.OK,
+			wantRespHeaders: wantRespHeaders,
+			wantTrailers:    handlerTrailers,
+		},
+		{
+			// The handler sets its response headers, which are sent along
+			// with its first message.
+			name:            "HeadersSet_SentWithFirstMessage",
+			handlerResp:     backendResponse{setHeaders: handlerHeaders, trailers: handlerTrailers, sendMessage: true},
+			wantStatus:      codes.OK,
+			wantRespHeaders: wantRespHeaders,
+			wantTrailers:    handlerTrailers,
+		},
+		{
+			// The handler does not set response headers, which is how most
+			// handlers behave. Response headers are still sent along with its
+			// first message.
+			name:            "NoHeadersSet_SentWithFirstMessage",
+			handlerResp:     backendResponse{trailers: handlerTrailers, sendMessage: true},
+			wantStatus:      codes.OK,
+			wantRespHeaders: metadata.Pairs("k1", "v1", "k2", "v2"),
+			wantTrailers:    handlerTrailers,
+		},
+		{
+			// The handler sets its response headers and fails the RPC without
+			// sending a message. The response headers are sent along with the
+			// status of the RPC, in a response that is not Trailers-Only.
+			name:            "HeadersSet_SentWithStatus",
+			handlerResp:     backendResponse{setHeaders: handlerHeaders, trailers: handlerTrailers, err: status.Error(codes.Aborted, "handler error")},
+			wantStatus:      codes.Aborted,
+			wantRespHeaders: wantRespHeaders,
+			wantTrailers:    handlerTrailers,
+		},
+		{
+			// Trailers-Only: the handler fails the RPC after setting
+			// trailers, without setting or sending response headers.
+			name: "TrailersOnly_HandlerFails",
+			handlerResp: backendResponse{
+				trailers: metadata.Pairs("handler-key", "handler-value", "k1", "handler-v1", "k2", "handler-v2"),
+				err:      status.Error(codes.Aborted, "handler error"),
+			},
+			wantStatus:   codes.Aborted,
+			wantTrailers: metadata.Pairs("handler-key", "handler-value", "k1", "handler-v1", "k1", "v1", "k2", "v2"),
+		},
+		{
+			// Trailers-Only: the handler completes the RPC successfully
+			// without setting or sending anything, which only a streaming
+			// handler can do. The response headers to add end up being the
+			// only trailers.
+			name:         "TrailersOnly_HandlerSucceeds",
+			handlerResp:  backendResponse{},
+			wantStatus:   codes.OK,
+			wantTrailers: metadata.Pairs("k1", "v1", "k2", "v2"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+
+			authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
+				return &v3authpb.CheckResponse{
+					Status: &statuspb.Status{Code: int32(codes.OK)},
+					HttpResponse: &v3authpb.CheckResponse_OkResponse{
+						OkResponse: &v3authpb.OkHttpResponse{
+							ResponseHeadersToAdd: []*corepb.HeaderValueOption{
+								{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
+								{
+									Header:       &corepb.HeaderValue{Key: "k2", Value: "v2"},
+									AppendAction: corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+								},
+							},
+						},
+					},
+				}, nil
+			})
+
+			cc := setupTestServer(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, newBackendWithResponse(tt.handlerResp))
+
+			// A unary RPC that succeeds carries a response message, so its
+			// response is never Trailers-Only.
+			if tt.wantRespHeaders != nil || tt.handlerResp.err != nil {
+				verifyUnaryRPC(ctx, t, cc, tt.wantStatus, tt.wantRespHeaders, tt.wantTrailers, nil, nil)
+			}
+			makeStreamingRPC(ctx, t, cc, tt.wantStatus, tt.wantRespHeaders, tt.wantTrailers, nil, nil)
+		})
+	}
+}
+
 // Test verifies the case where the ext_authz server allows the data plane RPC
-// and specifies response headers to add, and the handler sets response headers
-// without sending them or a message. The response headers are then sent along
-// with the status of the RPC, in a response that is not Trailers-Only.
-// Verifies that the response headers specified by the ext_authz server are
-// added ahead of the ones set by the handler.
-func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_HandlerSetsHeaders(t *testing.T) {
+// and specifies response headers to add, but a filter that comes after
+// ext_authz rejects the RPC. Verifies that the response is Trailers-Only, and
+// that the response headers specified by the ext_authz server are added to
+// its trailers.
+func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_LaterFilterRejects(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
@@ -1020,167 +1165,25 @@ func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_HandlerSetsHeaders(t *te
 		}, nil
 	})
 
-	handlerHeaders := metadata.Pairs("handler-key", "handler-value", "k1", "handler-v1")
-	backend := &stubserver.StubServer{
-		// The unary handler sets response headers and fails the RPC.
-		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
-			if err := grpc.SetHeader(ctx, handlerHeaders); err != nil {
-				return nil, status.Errorf(codes.Internal, "grpc.SetHeader() failed: %v", err)
-			}
-			return nil, status.Error(codes.Aborted, "handler error")
-		},
-		// The streaming handler sets response headers and completes the RPC
-		// without sending a message.
-		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
-			if err := stream.SetHeader(handlerHeaders); err != nil {
-				return status.Errorf(codes.Internal, "stream.SetHeader() failed: %v", err)
-			}
-			return nil
-		},
-	}
-
-	cc := setupTestServer(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, backend)
-
-	wantRespHeaders := metadata.Pairs("handler-key", "handler-value", "k1", "v1", "k1", "handler-v1")
-
-	client := testgrpc.NewTestServiceClient(cc)
-	var gotRespHeaders metadata.MD
-	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Header(&gotRespHeaders)); status.Code(err) != codes.Aborted {
-		t.Fatalf("EmptyCall RPC returned status code: %s, want: %s (error: %v)", status.Code(err), codes.Aborted, err)
-	}
-	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected header metadata received by the client for the unary RPC: %v", err)
-	}
-
-	stream, err := client.FullDuplexCall(ctx)
-	if err != nil {
-		t.Fatalf("FullDuplexCall() failed: %v", err)
-	}
-	gotRespHeaders, err = stream.Header()
-	if err != nil {
-		t.Fatalf("stream.Header() failed: %v", err)
-	}
-	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected header metadata received by the client for the streaming RPC: %v", err)
-	}
-	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
-		t.Fatalf("stream.Recv() returned error: %v, want: %v", err, io.EOF)
-	}
-}
-
-// Test verifies the case where the ext_authz server allows the data plane RPC
-// and specifies response headers to add, and the handler sends a message
-// without setting or sending response headers itself, which is how most
-// handlers behave. The response headers are then sent implicitly, along with
-// the first message. Verifies that the response headers specified by the
-// ext_authz server are received by the client.
-func (s) TestServerExtAuthz_Allowed_WithResponseHeaders_HandlerSendsMessageOnly(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		return &v3authpb.CheckResponse{
-			Status: &statuspb.Status{Code: int32(codes.OK)},
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*corepb.HeaderValueOption{
-						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
-						{Header: &corepb.HeaderValue{Key: "k2-bin", Value: "v2", RawValue: []byte{0, 1, 2, 3}}},
-					},
+	// An RBAC filter that denies every RPC.
+	rbacFilter := e2e.HTTPFilter("rbac", &v3rbacfilterpb.RBAC{
+		Rules: &v3rbacpb.RBAC{
+			Action: v3rbacpb.RBAC_DENY,
+			Policies: map[string]*v3rbacpb.Policy{
+				"anyone": {
+					Permissions: []*v3rbacpb.Permission{{Rule: &v3rbacpb.Permission_Any{Any: true}}},
+					Principals:  []*v3rbacpb.Principal{{Identifier: &v3rbacpb.Principal_Any{Any: true}}},
 				},
 			},
-		}, nil
+		},
 	})
+	backend, _, _ := newTestServiceBackend(t, nil)
+	filters := []*v3httppb.HttpFilter{extAuthzHTTPFilter(authAddr, &v3extauthzfilterpb.ExtAuthz{}), rbacFilter}
+	cc := setupTestServerWithFilters(t, filters, backend)
 
-	backend := &stubserver.StubServer{
-		// The unary handler only returns its response message.
-		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
-			return &testpb.Empty{}, nil
-		},
-		// The streaming handler only sends a response message.
-		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
-			return stream.Send(&testpb.StreamingOutputCallResponse{})
-		},
-	}
-
-	cc := setupTestServer(t, authAddr, &v3extauthzfilterpb.ExtAuthz{}, backend)
-
-	wantRespHeaders := metadata.Pairs("k1", "v1", "k2-bin", "\x00\x01\x02\x03")
-
-	client := testgrpc.NewTestServiceClient(cc)
-	var gotRespHeaders metadata.MD
-	if _, err := client.EmptyCall(ctx, &testpb.Empty{}, grpc.Header(&gotRespHeaders)); err != nil {
-		t.Fatalf("EmptyCall() failed: %v", err)
-	}
-	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected header metadata received by the client for the unary RPC: %v", err)
-	}
-
-	stream, err := client.FullDuplexCall(ctx)
-	if err != nil {
-		t.Fatalf("FullDuplexCall() failed: %v", err)
-	}
-	gotRespHeaders, err = stream.Header()
-	if err != nil {
-		t.Fatalf("stream.Header() failed: %v", err)
-	}
-	if err := compareMetadata(gotRespHeaders, wantRespHeaders); err != nil {
-		t.Fatalf("Unexpected header metadata received by the client for the streaming RPC: %v", err)
-	}
-	if _, err := stream.Recv(); err != nil {
-		t.Fatalf("stream.Recv() failed: %v", err)
-	}
-	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
-		t.Fatalf("stream.Recv() returned error: %v, want: %v", err, io.EOF)
-	}
-}
-
-// Test verifies the case where the ext_authz server allows the data plane RPC
-// and specifies response headers to add, but the handler sends a Trailers-Only
-// response (no response headers). Verifies that response headers are empty/nil
-// and response header mutations are safely ignored without error.
-func (s) TestServerExtAuthz_Allowed_TrailersOnlyResponse_HeaderMutationSkipped(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-
-	authAddr := startServerSideTestAuthzServer(t, func(context.Context, *v3authpb.CheckRequest) (*v3authpb.CheckResponse, error) {
-		st := &statuspb.Status{Code: int32(codes.OK)}
-		return &v3authpb.CheckResponse{
-			Status: st,
-			HttpResponse: &v3authpb.CheckResponse_OkResponse{
-				OkResponse: &v3authpb.OkHttpResponse{
-					ResponseHeadersToAdd: []*corepb.HeaderValueOption{
-						{Header: &corepb.HeaderValue{Key: "k1", Value: "v1"}},
-					},
-				},
-			},
-		}, nil
-	})
-
-	// Backend returns without sending initial headers (trailers-only response).
-	backend := &stubserver.StubServer{
-		FullDuplexCallF: func(testgrpc.TestService_FullDuplexCallServer) error {
-			return nil
-		},
-	}
-
-	extAuthzCfg := &v3extauthzfilterpb.ExtAuthz{}
-
-	cc := setupTestServer(t, authAddr, extAuthzCfg, backend)
-
-	client := testgrpc.NewTestServiceClient(cc)
-	stream, err := client.FullDuplexCall(ctx)
-	if err != nil {
-		t.Fatalf("FullDuplexCall() failed: %v", err)
-	}
-
-	gotHeaders, err := stream.Header()
-	if err != nil {
-		t.Fatalf("stream.Header() failed: %v", err)
-	}
-	if gotHeaders != nil {
-		t.Fatalf("stream.Header() = %v, want nil for trailers-only response", gotHeaders)
-	}
+	wantTrailers := metadata.Pairs("k1", "v1")
+	verifyUnaryRPC(ctx, t, cc, codes.PermissionDenied, nil, wantTrailers, nil, nil)
+	makeStreamingRPC(ctx, t, cc, codes.PermissionDenied, nil, wantTrailers, nil, nil)
 }
 
 // Test verifies the cases where the ext_authz server does not specify response

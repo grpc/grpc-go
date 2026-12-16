@@ -22,6 +22,8 @@ package extauthz
 import (
 	"context"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -33,6 +35,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -54,6 +57,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	estats "google.golang.org/grpc/experimental/stats"
+	imetadata "google.golang.org/grpc/internal/metadata"
 	iextauthz "google.golang.org/grpc/internal/xds/httpfilter/ext_authz/internal"
 
 	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -333,8 +337,9 @@ func (p *externalServicePool) newExternalServiceEntry(config *grpcservice.Config
 
 	client := v3authgrpc.NewAuthorizationClient(cc)
 	// Create a new refcounted client. The onZero cleanup function removes the
-	// entry from the list, closes the underlying channel, and releases the
-	// credentials of the config generation the channel was created from.
+	// entry from the list and closes the underlying channel. The credentials
+	// of config are not released here: the pool does not own the config,
+	// which may be used again later or by another filter instance.
 	entry := &externalServiceEntry{config: config}
 	entry.client = grpcsync.NewRefCounted(client, func() {
 		p.removeExternalServiceEntry(entry)
@@ -733,9 +738,10 @@ func (i *clientInterceptor) handleOkResponse(ctx context.Context, resp *v3authpb
 	return stream, nil
 }
 
-// clientStream is a wrapper around grpc.ClientStream that intercepts the
-// Header() method to append additional response headers specified by the
-// external authorization server.
+// clientStream is a wrapper around grpc.ClientStream that applies the response
+// headers specified by the external authorization server to the response
+// headers received from the server or, if the RPC terminates without response
+// headers (a Trailers-Only response), to the trailers instead, per gRFC A92.
 type clientStream struct {
 	grpc.ClientStream
 	// responseHeadersToAdd holds the response headers specified by the external
@@ -749,23 +755,23 @@ type clientStream struct {
 	// underlying stream and mutated only once, even if Header is called
 	// multiple times, possibly concurrently.
 	headerOnce sync.Once
-	// header and headerErr hold the result of the first call to Header. They
-	// are only written inside headerOnce.
+	// header and headerErr hold the result of reading the response headers
+	// from the underlying stream. They are only written inside headerOnce.
 	header    metadata.MD
 	headerErr error
+	// headerRead is set once header and headerErr are populated.
+	headerRead atomic.Bool
 }
 
-// Header returns the header metadata received from the server, with the
-// response headers specified by the external authorization server added, if
-// there is any. It blocks if the metadata is not ready to read.
-//
-// The headers are read from the underlying stream and mutated only once, so
-// successive and concurrent calls all return the same headers.
-func (s *clientStream) Header() (metadata.MD, error) {
+// readHeader reads the response headers from the underlying stream and adds
+// the response headers specified by the external authorization server to
+// them. It does so only once, no matter how many times it is called, and
+// blocks until the response headers are received or the RPC terminates
+// without them.
+func (s *clientStream) readHeader() {
 	s.headerOnce.Do(func() {
+		defer s.headerRead.Store(true)
 		md, err := s.ClientStream.Header()
-		// Refer to the docstring on ClientStream.Header in stream.go
-		// for possible return values from this method.
 		if md == nil {
 			s.headerErr = err
 			return
@@ -777,12 +783,62 @@ func (s *clientStream) Header() (metadata.MD, error) {
 		// wrapping the stream, ApplyAdditions will not fail here.
 		s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, s.header)
 	})
+}
+
+// Header returns the header metadata received from the server, with the
+// response headers specified by the external authorization server added, if
+// there is any. It blocks if the metadata is not ready to read.
+//
+// The headers are read from the underlying stream and mutated only once, so
+// successive and concurrent calls all return the same headers.
+func (s *clientStream) Header() (metadata.MD, error) {
+	s.readHeader()
 	if s.header == nil {
 		return nil, s.headerErr
 	}
 	// Return a copy, so that a caller modifying the returned metadata does not
 	// affect the headers returned to other callers.
 	return s.header.Copy(), nil
+}
+
+// RecvMsg blocks until it receives a message into m or the stream is done. It
+// returns io.EOF when the stream completes successfully. On any other error,
+// the stream is aborted and the error contains the RPC status.
+//
+// Once the stream is done, it also reads the response headers, for Trailer to
+// know whether the server sent any.
+func (s *clientStream) RecvMsg(m any) error {
+	err := s.ClientStream.RecvMsg(m)
+	if err != nil {
+		// A non-nil error, including io.EOF, means that the stream is done,
+		// so reading the response headers does not block.
+		s.readHeader()
+	}
+	return err
+}
+
+// Trailer returns the trailer metadata from the server, if there is any. It
+// must only be called after stream.CloseAndRecv has returned, or stream.Recv
+// has returned a non-nil error (including io.EOF).
+//
+// If the server sent no response headers (a Trailers-Only response), the
+// response headers from the external authorization server are added to the
+// trailers, per gRFC A92.
+func (s *clientStream) Trailer() metadata.MD {
+	md := s.ClientStream.Trailer()
+	if !s.headerRead.Load() || s.header != nil {
+		// Return the trailers as is, without blocking, if Trailer is called
+		// before the RPC has completed, or if response headers were received,
+		// since the response headers to add are applied to those.
+		return md
+	}
+	// Mutate a copy, since the underlying stream may return the same metadata
+	// on every call. Since response headers to add were validated in
+	// NewStream before wrapping the stream, ApplyAdditions will not fail
+	// here.
+	md = md.Copy()
+	s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, md)
+	return md
 }
 
 // newDeniedClientStream returns a synthetic ClientStream that immediately fails
@@ -906,6 +962,9 @@ func (sf *serverFilter) BuildServerInterceptor(cfg, _ httpfilter.FilterConfig) (
 
 type serverInterceptor struct {
 	interceptor
+
+	// localPrincipals avoids parsing the server certificate for every RPC.
+	localPrincipals localPrincipalCache
 }
 
 // handleFailure handles an error encountered during external authorization
@@ -931,7 +990,30 @@ func (i *serverInterceptor) handleFailure(ss grpc.ServerStream, incomingMD metad
 	return newServerStream(ss, incomingMD, nil, i.config.decoderHeaderMutationRules), nil
 }
 
-func (i *serverInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
+// InterceptRPC performs the external authorization check for the RPC and, if
+// the RPC is allowed, invokes handler with the stream to use for it.
+func (i *serverInterceptor) InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
+	stream, err := i.authorize(ss)
+	if err != nil {
+		return err
+	}
+	err = handler(stream)
+	// The handler has returned, and the status and the trailers of the RPC are
+	// yet to be sent. If the handler caused no response headers to be sent,
+	// the RPC results in a Trailers-Only response, and this is where the
+	// response headers specified by the external authorization server are
+	// applied to the trailers instead.
+	if s, ok := stream.(*serverStream); ok && stream != ss {
+		s.finish()
+	}
+	return err
+}
+
+// authorize performs the external authorization check for the RPC. If the RPC
+// is allowed, it returns the stream to invoke the handler with, which is
+// either ss or a serverStream wrapping it. Otherwise, it returns the status
+// error to fail the RPC with.
+func (i *serverInterceptor) authorize(ss grpc.ServerStream) (grpc.ServerStream, error) {
 	// When the filter is disabled for this RPC based on runtime fraction:
 	// - If deny_at_disable is true, the RPC is denied with status_on_error.
 	// - Otherwise, external authorization is bypassed and the RPC proceeds.
@@ -947,7 +1029,7 @@ func (i *serverInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStrea
 
 	// Try to increment authzClient's refcount so the Check RPC keeps the
 	// connection open even if the interceptor is closed concurrently. Decrement
-	// is deferred to release the reference when InterceptRPC completes. If
+	// is deferred to release the reference when authorize completes. If
 	// TryIncrement returns false, the underlying authz client is closed, so
 	// we fail the RPC with an Unavailable status.
 	if !i.authzClient.TryIncrement() {
@@ -972,7 +1054,7 @@ func (i *serverInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStrea
 		incomingMD = metadata.MD{}
 	}
 
-	source, destination := peerAttributes(ctx, i.config.includePeerCertificate)
+	source, destination := peerAttributes(ctx, i.config.includePeerCertificate, &i.localPrincipals)
 	resp, err := i.sendCheckRequest(ctx, method, incomingMD, source, destination)
 	if err != nil {
 		return i.handleFailure(ss, incomingMD, fmt.Errorf("RPC denied due to an error calling the external authorization server: %v", err))
@@ -1038,27 +1120,14 @@ func (i *serverInterceptor) handleOkResponse(ss grpc.ServerStream, resp *v3authp
 	return stream, nil
 }
 
-// serverStream is a wrapper around grpc.ServerStream that provides the
-// incoming metadata mutated by the external authorization server to the
-// subsequent filters and to the handler, and adds the response headers
-// specified by the external authorization server to the response headers of
-// the RPC.
+// serverStream wraps a grpc.ServerStream. Its context carries the incoming
+// metadata mutated by the external authorization server.
 //
-// The response headers are added right before the handler sets non-empty
-// response headers, sends the response headers, or sends the first message,
-// whichever happens first. This way, they are not added to a Trailers-Only
-// response, which the RPC results in when the handler does none of these.
-//
-// TODO: Per gRFC A92, the response headers to add should be applied to the
-// trailers of a Trailers-Only response instead. This needs a way to intercept
-// the trailers when the handler returns.
-//
-// Unlike on the client side, the response headers set by the handler are not
-// available to the filter. The response headers to add are therefore applied
-// to an initially empty set of headers, which is then merged with the headers
-// set by the handler. As a result, append actions that depend on the headers
-// already present (e.g. OVERWRITE_IF_EXISTS) do not take the headers set by
-// the handler into account.
+// It also adds the response headers from the external authorization server to
+// the response headers of the RPC or, for a Trailers-Only response, to its
+// trailers, per gRFC A92. The response headers and trailers set by the handler
+// are held back until they are sent, so that the additions apply to all of
+// them. If there are no response headers to add, it only replaces the context.
 type serverStream struct {
 	grpc.ServerStream
 	// ctx is the context of the stream, carrying the mutated incoming
@@ -1072,14 +1141,25 @@ type serverStream struct {
 	// modified.
 	mutationRules httpfilter.HeaderMutationRules
 
-	// headerOnce ensures that the response headers to add are set on the
-	// underlying stream only once.
-	headerOnce sync.Once
+	// mu protects the fields below.
+	mu sync.Mutex
+	// header holds the response headers set by the handler that are yet to be
+	// passed to the underlying stream.
+	header metadata.MD
+	// trailer holds the trailers set by the handler, which are passed to the
+	// underlying stream when the handler returns.
+	trailer metadata.MD
+	// headerDone is whether the response headers of the RPC are settled:
+	// either they were passed to the underlying stream with the response
+	// headers to add applied to them, or the RPC resulted in a Trailers-Only
+	// response.
+	headerDone bool
+	// finished is whether the handler has returned.
+	finished bool
 }
 
-// newServerStream returns a serverStream wrapping ss, whose context carries
-// incomingMD as the incoming metadata of the RPC, and which adds
-// responseHeadersToAdd, if any, to the response headers of the RPC.
+// newServerStream wraps ss in a serverStream that carries incomingMD as the
+// incoming metadata and adds responseHeadersToAdd, if any, to the response.
 func newServerStream(ss grpc.ServerStream, incomingMD metadata.MD, responseHeadersToAdd []*v3corepb.HeaderValueOption, mutationRules httpfilter.HeaderMutationRules) *serverStream {
 	s := &serverStream{
 		ServerStream:         ss,
@@ -1087,12 +1167,10 @@ func newServerStream(ss grpc.ServerStream, incomingMD metadata.MD, responseHeade
 		mutationRules:        mutationRules,
 	}
 	ctx := metadata.NewIncomingContext(ss.Context(), incomingMD)
-	// grpc.SetHeader and grpc.SendHeader, typically used by unary handlers,
-	// act on the ServerTransportStream in the context instead of the
-	// grpc.ServerStream, so it has to be wrapped as well for the response
-	// headers to be added. This is done only if there are response headers to
-	// add, since grpc.SetSendCompressor and grpc.ClientSupportedCompressors do
-	// not work with a wrapped ServerTransportStream.
+	// grpc.SetHeader, grpc.SendHeader and grpc.SetTrailer, typically used by
+	// unary handlers, act on the ServerTransportStream in the context instead
+	// of the grpc.ServerStream, so it has to be wrapped as well for the
+	// response headers and the trailers to be intercepted.
 	if len(responseHeadersToAdd) > 0 {
 		if sts := grpc.ServerTransportStreamFromContext(ctx); sts != nil {
 			ctx = grpc.NewContextWithServerTransportStream(ctx, &serverTransportStream{ServerTransportStream: sts, stream: s})
@@ -1108,71 +1186,168 @@ func (s *serverStream) Context() context.Context {
 	return s.ctx
 }
 
-// addResponseHeaders sets the response headers specified by the external
-// authorization server, if any, on the underlying stream. It does so only
-// once, no matter how many times it is called.
-func (s *serverStream) addResponseHeaders() {
-	if len(s.responseHeadersToAdd) == 0 {
-		return
-	}
-	s.headerOnce.Do(func() {
-		md := metadata.MD{}
-		// Since response headers to add were validated in InterceptRPC before
-		// wrapping the stream, ApplyAdditions will not fail here.
-		s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, md)
-		s.ServerStream.SetHeader(md)
-	})
+// mutatedHeaderLocked returns the response headers of the RPC: the ones set
+// by the handler so far joined with md, with the response headers specified
+// by the external authorization server applied to them. It marks the
+// response headers as settled.
+//
+// Caller must hold s.mu.
+func (s *serverStream) mutatedHeaderLocked(md metadata.MD) metadata.MD {
+	header := metadata.Join(s.header, md)
+	// Since response headers to add were validated in InterceptRPC before
+	// wrapping the stream, ApplyAdditions will not fail here.
+	s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, header)
+	s.header = nil
+	s.headerDone = true
+	return header
 }
 
-// SetHeader sets the response headers of the RPC, after adding the response
-// headers specified by the external authorization server, if any.
+// SetHeader sets the header metadata. It may be called multiple times. When
+// called multiple times, all the provided metadata will be merged. All the
+// metadata will be sent out when one of the following happens:
+//   - SendHeader is called;
+//   - The first response is sent out;
+//   - An RPC status is sent out (error or success).
+//
+// The response headers from the external authorization server, if any, are
+// added to the merged metadata right before it is sent out.
 func (s *serverStream) SetHeader(md metadata.MD) error {
-	// Setting empty response headers does not cause response headers to be
-	// sent, so the RPC may still result in a Trailers-Only response.
-	if md.Len() > 0 {
-		s.addResponseHeaders()
+	if len(s.responseHeadersToAdd) == 0 {
+		return s.ServerStream.SetHeader(md)
 	}
-	return s.ServerStream.SetHeader(md)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.headerDone {
+		// The response headers were sent already, or are about to be. Let the
+		// underlying stream handle it.
+		return s.ServerStream.SetHeader(md)
+	}
+	// Validate the metadata right away, as the underlying stream would.
+	if err := imetadata.Validate(md); err != nil {
+		return status.Error(codes.Internal, err.Error())
+	}
+	// Hold the metadata back until the header metadata is sent out, for the
+	// response headers to add to be applied to all of it.
+	s.header = metadata.Join(s.header, md)
+	return nil
 }
 
-// SendHeader sends the response headers of the RPC, after adding the response
-// headers specified by the external authorization server, if any.
+// SendHeader sends the header metadata. The provided md and headers set by
+// SetHeader will be sent, with the response headers from the external
+// authorization server, if any, added to them. It fails if called multiple
+// times.
 func (s *serverStream) SendHeader(md metadata.MD) error {
-	s.addResponseHeaders()
-	return s.ServerStream.SendHeader(md)
+	if len(s.responseHeadersToAdd) == 0 {
+		return s.ServerStream.SendHeader(md)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.headerDone {
+		return s.ServerStream.SendHeader(md)
+	}
+	return s.ServerStream.SendHeader(s.mutatedHeaderLocked(md))
 }
 
-// SendMsg sends a message, after adding the response headers specified by the
-// external authorization server, if any, since the response headers are sent
-// along with the first message if they were not sent before.
+// SendMsg sends a message. On error, SendMsg aborts the stream and the error
+// is returned directly.
+//
+// If the header metadata was not sent out before, it is sent out with the
+// first message, with the response headers from the external authorization
+// server, if any, added to it.
 func (s *serverStream) SendMsg(m any) error {
-	s.addResponseHeaders()
+	if len(s.responseHeadersToAdd) > 0 {
+		s.mu.Lock()
+		if !s.headerDone {
+			s.ServerStream.SetHeader(s.mutatedHeaderLocked(nil))
+		}
+		s.mu.Unlock()
+	}
 	return s.ServerStream.SendMsg(m)
 }
 
+// SetTrailer sets the trailer metadata which will be sent with the RPC status.
+// When called more than once, all the provided metadata will be merged.
+//
+// If the RPC results in a Trailers-Only response, the response headers from
+// the external authorization server, if any, are added to the merged metadata
+// right before it is sent out, per gRFC A92.
+func (s *serverStream) SetTrailer(md metadata.MD) {
+	if len(s.responseHeadersToAdd) == 0 {
+		s.ServerStream.SetTrailer(md)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finished {
+		s.ServerStream.SetTrailer(md)
+		return
+	}
+	// Hold the metadata back until the handler returns, which is when it is
+	// known whether the RPC results in a Trailers-Only response.
+	s.trailer = metadata.Join(s.trailer, md)
+}
+
+// finish must be called when the handler returns, before the status and the
+// trailers of the RPC are sent. It passes the trailers set by the handler to
+// the underlying stream. If the handler did not send response headers or a
+// message, it also settles the response headers of the RPC:
+//   - If the handler set response headers, they are sent along with the
+//     status in a response that is not Trailers-Only, so the response headers
+//     specified by the external authorization server are applied to them.
+//   - Otherwise, the RPC results in a Trailers-Only response, and the
+//     response headers specified by the external authorization server are
+//     applied to the trailers instead, per gRFC A92.
+func (s *serverStream) finish() {
+	if len(s.responseHeadersToAdd) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.finished {
+		return
+	}
+	s.finished = true
+	trailer := s.trailer
+	s.trailer = nil
+	if !s.headerDone {
+		if len(s.header) > 0 {
+			s.ServerStream.SetHeader(s.mutatedHeaderLocked(nil))
+		} else {
+			s.headerDone = true
+			if trailer == nil {
+				trailer = metadata.MD{}
+			}
+			// Since response headers to add were validated in InterceptRPC
+			// before wrapping the stream, ApplyAdditions will not fail here.
+			s.mutationRules.ApplyAdditions(s.responseHeadersToAdd, trailer)
+		}
+	}
+	s.ServerStream.SetTrailer(trailer)
+}
+
 // serverTransportStream is a wrapper around grpc.ServerTransportStream that
-// adds the response headers specified by the external authorization server
-// when the handler sets or sends response headers via grpc.SetHeader or
-// grpc.SendHeader.
+// routes the response headers and the trailers that the handler sets or sends
+// via grpc.SetHeader, grpc.SendHeader and grpc.SetTrailer through the
+// serverStream, for them to be intercepted the same way as the ones set or
+// sent on the grpc.ServerStream.
 type serverTransportStream struct {
 	grpc.ServerTransportStream
-	// stream is the serverStream that the response headers specified by the
-	// external authorization server are added through.
+	// stream is the serverStream that intercepts the response headers and
+	// the trailers of the RPC.
 	stream *serverStream
 }
 
 func (s *serverTransportStream) SetHeader(md metadata.MD) error {
-	// Setting empty response headers does not cause response headers to be
-	// sent, so the RPC may still result in a Trailers-Only response.
-	if md.Len() > 0 {
-		s.stream.addResponseHeaders()
-	}
-	return s.ServerTransportStream.SetHeader(md)
+	return s.stream.SetHeader(md)
 }
 
 func (s *serverTransportStream) SendHeader(md metadata.MD) error {
-	s.stream.addResponseHeaders()
-	return s.ServerTransportStream.SendHeader(md)
+	return s.stream.SendHeader(md)
+}
+
+func (s *serverTransportStream) SetTrailer(md metadata.MD) error {
+	s.stream.SetTrailer(md)
+	return nil
 }
 
 // peerAttributes returns the source and destination peers to send in the
@@ -1183,7 +1358,7 @@ func (s *serverTransportStream) SendHeader(md metadata.MD) error {
 //     presented by the client, if any, and by the server.
 //   - The certificate presented by the client is included in the source peer
 //     only if includePeerCertificate is true.
-func peerAttributes(ctx context.Context, includePeerCertificate bool) (source, destination *v3authpb.AttributeContext_Peer) {
+func peerAttributes(ctx context.Context, includePeerCertificate bool, localPrincipals *localPrincipalCache) (source, destination *v3authpb.AttributeContext_Peer) {
 	source, destination = &v3authpb.AttributeContext_Peer{}, &v3authpb.AttributeContext_Peer{}
 	p, ok := peer.FromContext(ctx)
 	if !ok {
@@ -1202,10 +1377,9 @@ func peerAttributes(ctx context.Context, includePeerCertificate bool) (source, d
 			source.Certificate = urlEncodedCertificate(certs[0])
 		}
 	}
-	// localPrincipalFromAuthInfo extracts the local principal from the server
-	// certificate on Go 1.27+; it returns an empty string on older Go versions
-	// where local certificates are not exposed.
-	destination.Principal = localPrincipalFromAuthInfo(tlsInfo)
+	// The principal of the server is available on Go 1.27+; it is an empty
+	// string on older Go versions where local certificates are not exposed.
+	destination.Principal = localPrincipals.principal(tlsInfo)
 	return source, destination
 }
 
@@ -1236,6 +1410,14 @@ func principalFromCert(cert *x509.Certificate) string {
 	}
 	if len(cert.DNSNames) > 0 {
 		return cert.DNSNames[0]
+	}
+	// cert.Subject.String() rebuilds the subject from its parsed fields in a
+	// fixed order, which loses the order of the RDNs in the certificate. Decode
+	// the raw subject instead, so that the RDNs are in the reverse of their
+	// encoded order, as specified by RFC 2253.
+	var rdns pkix.RDNSequence
+	if rest, err := asn1.Unmarshal(cert.RawSubject, &rdns); err == nil && len(rest) == 0 {
+		return rdns.String()
 	}
 	return cert.Subject.String()
 }

@@ -306,7 +306,7 @@ func (s) TestServerInterceptor_AuthzClientClosed(t *testing.T) {
 
 	const wantErr = "extauthz: authz client is closed"
 	ss := &testServerStream{ctx: ctx}
-	if _, err := intptr.InterceptRPC(ss); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), wantErr) {
+	if err := intptr.InterceptRPC(ss, func(grpc.ServerStream) error { t.Error("handler unexpectedly invoked"); return nil }); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("InterceptRPC() returned unexpected results, got %v, want error containing %q", err, wantErr)
 	}
 }
@@ -348,7 +348,7 @@ func (s) TestServerInterceptor_MissingMethod(t *testing.T) {
 	// is where the method name of an RPC comes from.
 	const wantErr = "extauthz: missing method name in incoming context"
 	ss := &testServerStream{ctx: ctx}
-	if _, err := intptr.InterceptRPC(ss); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), wantErr) {
+	if err := intptr.InterceptRPC(ss, func(grpc.ServerStream) error { t.Error("handler unexpectedly invoked"); return nil }); status.Code(err) != codes.Internal || !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("InterceptRPC() returned unexpected results, got %v, want error containing %q", err, wantErr)
 	}
 }
@@ -548,7 +548,7 @@ func (s) TestPeerAttributes(t *testing.T) {
 			if tt.peer != nil {
 				ctx = peer.NewContext(ctx, tt.peer)
 			}
-			gotSource, gotDestination := peerAttributes(ctx, tt.includePeerCertificate)
+			gotSource, gotDestination := peerAttributes(ctx, tt.includePeerCertificate, &localPrincipalCache{})
 			if diff := cmp.Diff(tt.wantSource, gotSource, protocmp.Transform()); diff != "" {
 				t.Errorf("peerAttributes() returned unexpected source peer (-want, +got):\n%s", diff)
 			}

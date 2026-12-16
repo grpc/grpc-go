@@ -22,8 +22,12 @@ package extauthz
 
 import "google.golang.org/grpc/credentials"
 
-// localPrincipalFromAuthInfo is a no-op on Go versions prior to 1.27 where
+// localPrincipalCache is a no-op on Go versions prior to 1.27 where
 // tls.ConnectionState does not expose local certificates.
-func localPrincipalFromAuthInfo(credentials.AuthInfo) string {
+type localPrincipalCache struct{}
+
+// principal returns an empty string, as the certificate presented by the
+// server is not available.
+func (*localPrincipalCache) principal(credentials.AuthInfo) string {
 	return ""
 }

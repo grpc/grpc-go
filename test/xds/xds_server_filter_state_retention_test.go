@@ -148,18 +148,22 @@ type trackingServerInterceptor struct {
 	basePath string
 }
 
-func (i *trackingServerInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
+func (i *trackingServerInterceptor) InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 	i.parent.interceptRPCCount.Add(1)
 	if i.pathCh != nil {
 		i.pathCh <- i.basePath
 	}
 	if i.parent.interceptRPCFunc != nil {
-		return i.parent.interceptRPCFunc(ss)
+		stream, err := i.parent.interceptRPCFunc(ss)
+		if err != nil {
+			return err
+		}
+		return handler(stream)
 	}
-	return &wrappedServerStream{
+	return handler(&wrappedServerStream{
 		ServerStream: ss,
 		parent:       i.parent,
-	}, nil
+	})
 }
 
 func (i *trackingServerInterceptor) Close() {
