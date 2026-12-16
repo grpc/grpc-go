@@ -179,20 +179,26 @@ func (s) TestRetryThrottling(t *testing.T) {
 		wantCount      int
 		resolverUpdate func() // If set, run before the RPC.
 	}{
-		{codes.OK, 0, nil},                                 // tokens = 10
-		{codes.OK, 3, nil},                                 // tokens = 8.5 (10 - 2 failures + 0.5 success)
-		{codes.OK, 6, nil},                                 // tokens = 6
-		{codes.Unavailable, 8, nil},                        // tokens = 5 -- first attempt is retried; second aborted.
-		{codes.Unavailable, 9, updateWithoutServiceConfig}, // tokens = 4 -- update without service config should not reset tokens.
-		{codes.OK, 10, reportResolverError},                // tokens = 4.5 -- resolver error should not reset tokens.
-		{codes.OK, 11, updateWithServiceConfig(10)},        // tokens = 5 -- unchanged retry throttling policy should not reset tokens.
-		{codes.OK, 12, nil},                                // tokens = 5.5
-		{codes.OK, 13, nil},                                // tokens = 6
-		{codes.OK, 14, nil},                                // tokens = 6.5
-		{codes.OK, 16, nil},                                // tokens = 5.5
-		{codes.Unavailable, 17, nil},                       // tokens = 4.5
-		{codes.OK, 18, updateWithServiceConfig(20)},        // tokens = 20.5 -- changed retry throttling policy resets tokens to 20.
-		{codes.Unavailable, 22, nil},                       // tokens = 16.5 -- all 3 retries allowed (thresh = 10).
+		{codes.OK, 0, nil},          // tokens = 10
+		{codes.OK, 3, nil},          // tokens = 8.5 (10 - 2 failures + 0.5 success)
+		{codes.OK, 6, nil},          // tokens = 6
+		{codes.Unavailable, 8, nil}, // tokens = 5 -- first attempt is retried; second aborted.
+
+		// Resolver updates that must not reset the tokens.
+		{codes.Unavailable, 9, updateWithoutServiceConfig}, // tokens = 4
+		{codes.OK, 10, reportResolverError},                // tokens = 4.5
+		{codes.OK, 11, updateWithServiceConfig(10)},        // tokens = 5 -- unchanged retry throttling policy.
+
+		{codes.OK, 12, nil},          // tokens = 5.5
+		{codes.OK, 13, nil},          // tokens = 6
+		{codes.OK, 14, nil},          // tokens = 6.5
+		{codes.OK, 16, nil},          // tokens = 5.5
+		{codes.Unavailable, 17, nil}, // tokens = 4.5
+
+		// A changed retry throttling policy resets the tokens.
+		{codes.OK, 18, updateWithServiceConfig(20)}, // tokens = 20.5
+
+		{codes.Unavailable, 22, nil}, // tokens = 16.5 -- all 3 retries are allowed (thresh = 10).
 	}
 	for _, tc := range testCases {
 		if tc.resolverUpdate != nil {
