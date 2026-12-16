@@ -79,6 +79,9 @@ $ export GRPC_GO_LOG_VERBOSITY_LEVEL=99
 $ export GRPC_GO_LOG_SEVERITY_LEVEL=info
 ```
 
+See [Environment Variables](environment_variables.md) for all the environment
+variables supported by gRPC-Go, including the logging ones.
+
 ### The RPC failed with error `"code = Unavailable desc = transport is closing"`
 
 This error means the connection the RPC is using was closed, and there are many

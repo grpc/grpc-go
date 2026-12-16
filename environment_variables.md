@@ -64,7 +64,15 @@ severities and how they are used.
     methods), `package.Service/Method`, `package.Service/*`, or
     `-package.Service/Method` to exclude a method. A pattern may be suffixed
     with `{h[:len]}`, `{m[:len]}` or `{h[:len];m[:len]}` to limit the logged
-    header and message sizes. Unset or empty disables binary logging.
+    header and message sizes. Unset or empty disables binary logging. If any
+    pattern in the list is invalid, binary logging is disabled entirely and a
+    warning is logged.
+
+    Setting this variable alone does not write any logs, since the default
+    sink discards all entries. The application must also install a sink with
+    [`binarylog.SetSink`](https://pkg.go.dev/google.golang.org/grpc/binarylog#SetSink),
+    e.g. one created by
+    [`binarylog.NewTempFileSink`](https://pkg.go.dev/google.golang.org/grpc/binarylog#NewTempFileSink).
 
 ## Name resolution
 
@@ -80,9 +88,9 @@ severities and how they are used.
     Whether the DNS resolver ignores errors from TXT record lookups. When
     `true` (the default), TXT lookup errors are silently ignored and resolution
     proceeds without a service config. When `false`, transient errors (timeouts
-    and temporary failures) are logged and reported to the channel, and
-    resolution is retried with backoff; permanent DNS errors, such as a missing
-    TXT record, are still silently treated as "no service config".
+    and temporary failures) are logged at INFO level and reported to the
+    channel, and resolution is retried with backoff; permanent DNS errors, such
+    as a missing TXT record, are still silently treated as "no service config".
 
 ## Proxy
 
@@ -143,9 +151,10 @@ See [Proxy](Documentation/proxy.md) for how proxies are used by gRPC-Go.
 *   `GRPC_ENFORCE_ALPN_ENABLED`
 
     Whether TLS connections to peers that do not negotiate ALPN are rejected.
-    HTTP/2 requires ALPN; this variable exists only for backward compatibility
-    with non-compliant peers, and may be removed in a future release. Defaults
-    to `true`.
+    This applies to the TLS credentials from the `credentials` package
+    (`credentials.NewTLS` and the helpers built on it). HTTP/2 requires ALPN;
+    this variable exists only for backward compatibility with non-compliant
+    peers, and may be removed in a future release. Defaults to `true`.
 
 *   `GRPC_ALTS_MAX_CONCURRENT_HANDSHAKES`
 
@@ -153,6 +162,12 @@ See [Proxy](Documentation/proxy.md) for how proxies are used by gRPC-Go.
     values are clamped to the range `[1, 100]`. The limit is enforced per
     direction, with separate client-side and server-side counters, so a process
     acting as both can have up to twice this many handshakes in flight.
+
+*   `GCE_METADATA_HOST`
+
+    The host, optionally with a port, of the GCE metadata server from which
+    [`google.NewServiceAccountIdentityCredentials`](https://pkg.go.dev/google.golang.org/grpc/credentials/google#NewServiceAccountIdentityCredentials)
+    fetches ID tokens. Defaults to `metadata.google.internal`.
 
 ## Server
 
