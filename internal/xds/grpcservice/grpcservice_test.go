@@ -444,7 +444,7 @@ func (s) TestParse(t *testing.T) {
 		{
 			// The length limit applies to the value as it appears in the
 			// proto, i.e. before base64 decoding: this value decodes to
-			// 12291 bytes, but is 16388 bytes long when encoded.
+			// 24579 bytes, but is 32772 bytes long when encoded.
 			name: "initial_metadata_bin_header_too_long_before_decoding",
 			gs: func() *v3corepb.GrpcService {
 				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)

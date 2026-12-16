@@ -534,8 +534,12 @@ func (s) TestUpdateClientConnState_IdenticalUpdate(t *testing.T) {
 
 // Tests that changing the locality in the resolver update (with "%s" in the
 // autosharding target) creates a new autosharding client with the updated
-// locality, but reuses the existing gRPC channel if the channel factory key is
-// unchanged.
+// locality. Even though the channel factory key is unchanged, a new gRPC
+// channel is requested from the channel factory for the new autosharding
+// client (the channel factory is expected to return a reference to the
+// existing channel in this case, but the one used in this test does not). The
+// previous autosharding client is closed, and it releases the previous gRPC
+// channel.
 func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -543,8 +547,8 @@ func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	env := setupBalancerWithInitialConfig(ctx, t)
 
 	// Changing locality (with "%s" in target) and keeping the channel
-	// factory key unchanged should reuse the gRPC channel, but create a new
-	// AutoshardingClient.
+	// factory key unchanged should create a new AutoshardingClient, with a
+	// gRPC channel requested from the channel factory using the same key.
 	if err := env.b.UpdateClientConnState(balancer.ClientConnState{
 		ResolverState:  locality.Set(env.baseState, "eu-west1"),
 		BalancerConfig: env.lbConfig,
@@ -553,24 +557,31 @@ func (s) TestUpdateClientConnState_AutoshardingTargetChange(t *testing.T) {
 	}
 
 	// Verify the options passed to the new autosharding client.
+	tcc2 := verifyTestClientConn(ctx, t, env.testClientConnCh, "key-1")
 	verifyTestAutoshardingClient(ctx, t, env.testAutoshardingClientCh, sharding.ClientOptions{
-		CC:                       env.tcc1,
+		CC:                       tcc2,
 		AutoshardingTarget:       "service-eu-west1-shard",
 		UUID:                     env.tac1.opts.UUID,
 		InitialAssignmentTimeout: 60 * time.Second,
 	})
 
-	// Verify that the previous autosharding client is closed.
+	// Verify that the previous autosharding client is closed, and that it
+	// releases the previous gRPC channel.
 	select {
 	case <-env.tac1.closeCalled.Done():
 	case <-ctx.Done():
 		t.Fatal("Timeout waiting for previous autosharding client to be closed on locality change")
 	}
-
-	// Verify that the gRPC channel is not closed.
 	select {
 	case <-env.tcc1.closeCalled.Done():
-		t.Fatalf("Existing gRPC channel was unexpectedly closed on locality change")
+	case <-ctx.Done():
+		t.Fatal("Timeout waiting for previous gRPC channel to be released on locality change")
+	}
+
+	// Verify that the new gRPC channel is not released.
+	select {
+	case <-tcc2.closeCalled.Done():
+		t.Fatal("New gRPC channel was unexpectedly released on locality change")
 	case <-time.After(defaultTestShortTimeout):
 	}
 }
@@ -1391,6 +1402,136 @@ func (s) TestDynamicEndpointUpdates(t *testing.T) {
 	}
 }
 
+// Tests that when the name resolver moves a hostname to a different set of
+// addresses, the state of the child associated with the old addresses is not
+// carried over to the endpoint that now owns the hostname. RPCs for the moved
+// hostname must stop being routed to the old SubConn, and must trigger a
+// connection attempt to the new addresses instead.
+func (s) TestHostnameMovedToDifferentAddresses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	env := setupBalancerWithTwoEndpoints(ctx, t, false)
+	scA, scB := injectAssignmentAndConnectSubConns(ctx, t, env, connectivity.Connecting)
+
+	// Move host-a from 10.0.0.1:8080 to 10.0.0.3:8080. The assignment still
+	// routes ["", "m") to host-a.
+	if err := env.b.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: resolverStateWithProviderAndEndpoints(defaultTestClientConnProvider(), []resolver.Endpoint{
+			newTestEndpoint("10.0.0.3:8080", "host-a"),
+			newTestEndpoint("10.0.0.2:8080", "host-b"),
+		}),
+		BalancerConfig: env.lbConfig,
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState() failed: %v", err)
+	}
+
+	// The child for 10.0.0.1:8080 is removed, so its SubConn must be shut
+	// down.
+	select {
+	case sc := <-env.cc.ShutdownSubConnCh:
+		if sc != scA {
+			t.Fatalf("SubConn %v shut down, want %v", sc, scA)
+		}
+	case <-ctx.Done():
+		t.Fatal("Timeout waiting for the SubConn for the old address of host-a to be shut down")
+	}
+
+	// RPCs for host-a must not be routed to the old SubConn. The new endpoint
+	// starts out in IDLE, so the pick must be queued and must trigger a
+	// connection attempt to the new address. RPCs for host-b are unaffected.
+	if err := env.cc.WaitForPicker(ctx, func(p balancer.Picker) error {
+		if res, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "a")}); !errors.Is(err, balancer.ErrNoSubConnAvailable) {
+			return fmt.Errorf("Pick(\"a\") = (%v, %v), want error %v", res, err, balancer.ErrNoSubConnAvailable)
+		}
+		if res, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "m")}); err != nil || res.SubConn != scB {
+			return fmt.Errorf("Pick(\"m\") = (%v, %v), want SubConn %v", res, err, scB)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scA2 := waitForSubConn(ctx, t, env.cc)
+	if got, want := scA2.Addresses[0].Addr, "10.0.0.3:8080"; got != want {
+		t.Fatalf("SubConn created with addr %q, want %q", got, want)
+	}
+	select {
+	case <-scA2.ConnectCh:
+	case <-ctx.Done():
+		t.Fatal("Timeout waiting for SubConn.Connect()")
+	}
+	scA2.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
+	scA2.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Ready})
+	verifyPickerRoutes(ctx, t, env.cc, map[string]*testutils.TestSubConn{
+		"a": scA2,
+		"m": scB,
+	})
+}
+
+// Tests that when the name resolver changes the hostname of an endpoint without
+// changing its addresses, the existing child (and its connection) is retained
+// and is used for the new hostname once the assignment refers to it.
+func (s) TestHostnameChangedForSameAddresses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	env := setupBalancerWithTwoEndpoints(ctx, t, false)
+	scA, scB := injectAssignmentAndConnectSubConns(ctx, t, env, connectivity.Connecting)
+
+	// Rename host-a to host-c, keeping the address 10.0.0.1:8080.
+	if err := env.b.UpdateClientConnState(balancer.ClientConnState{
+		ResolverState: resolverStateWithProviderAndEndpoints(defaultTestClientConnProvider(), []resolver.Endpoint{
+			newTestEndpoint("10.0.0.1:8080", "host-c"),
+			newTestEndpoint("10.0.0.2:8080", "host-b"),
+		}),
+		BalancerConfig: env.lbConfig,
+	}); err != nil {
+		t.Fatalf("UpdateClientConnState() failed: %v", err)
+	}
+
+	// Before the assignment is updated to refer to host-c, host-a is no longer
+	// in endpointMap, so the regenerated sliceMap must fail picks for "a" while
+	// continuing to route "m" to scB.
+	if err := env.cc.WaitForPicker(ctx, func(p balancer.Picker) error {
+		if _, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "a")}); err == nil || !strings.Contains(err.Error(), "matching slice has no known resolver endpoints") {
+			return fmt.Errorf("Pick(\"a\") error = %v, want error containing %q", err, "matching slice has no known resolver endpoints")
+		}
+		if res, err := p.Pick(balancer.PickInfo{Ctx: newContextWithShardingKey(ctx, "test-header-name", "m")}); err != nil || res.SubConn != scB {
+			return fmt.Errorf("Pick(\"m\") = (%v, %v), want SubConn %v", res, err, scB)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject an assignment that refers to the new hostname.
+	env.tac.onAssignmentUpdate(&sharding.Assignment{
+		EndpointNames: []string{"host-c", "host-b"},
+		Slices: []sharding.Slice{
+			{StartKey: []byte(""), Endpoints: []int{0}},
+			{StartKey: []byte("m"), Endpoints: []int{1}},
+		},
+		Generation: 2,
+	})
+
+	// RPCs for host-c must be routed to the existing SubConn for
+	// 10.0.0.1:8080, without the need for a new connection.
+	verifyPickerRoutes(ctx, t, env.cc, map[string]*testutils.TestSubConn{
+		"a": scA,
+		"m": scB,
+	})
+
+	sCtx, sCancel := context.WithTimeout(ctx, defaultTestShortTimeout)
+	defer sCancel()
+	select {
+	case sc := <-env.cc.NewSubConnCh:
+		t.Fatalf("Unexpected SubConn %v created when only the hostname changed", sc)
+	case sc := <-env.cc.ShutdownSubConnCh:
+		t.Fatalf("Unexpected SubConn %v shut down when only the hostname changed", sc)
+	case <-sCtx.Done():
+	}
+}
+
 // Tests the connectivity state aggregation rules and automatic connection
 // triggering on a random IDLE endpoint when the aggregated state is CONNECTING
 // or TRANSIENT_FAILURE and no endpoint is currently in CONNECTING.
@@ -1657,7 +1798,11 @@ func (c *testAutoshardingClient) onAssignmentError(err error) {
 }
 
 func (c *testAutoshardingClient) close() {
-	c.closeCalled.Fire()
+	// Like the real autosharding client, release the gRPC channel (exactly
+	// once) when the client is closed.
+	if c.closeCalled.Fire() && c.opts.CCClose != nil {
+		c.opts.CCClose()
+	}
 }
 
 // overrideNewAutoshardingClientForTesting overrides the
