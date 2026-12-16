@@ -145,10 +145,7 @@ func (hmr *HeaderMutationRules) ApplyAdditions(hvos []*v3corepb.HeaderValueOptio
 			return fmt.Errorf("invalid header mutation: %v", err)
 		}
 
-		value := header.GetValue()
-		if strings.HasSuffix(key, "-bin") {
-			value = string(header.GetRawValue())
-		}
+		value := headerValue(header)
 		if len(value) > maxHeaderSize {
 			return fmt.Errorf("invalid header mutation: value for header key %q exceeds the maximum length of %d bytes", key, maxHeaderSize)
 		}
@@ -174,10 +171,7 @@ func (hmr *HeaderMutationRules) ApplyAdditions(hvos []*v3corepb.HeaderValueOptio
 			continue // Silently ignore if DisallowIsError is false
 		}
 
-		value := header.GetValue()
-		if strings.HasSuffix(key, "-bin") {
-			value = string(header.GetRawValue())
-		}
+		value := headerValue(header)
 
 		switch hvo.GetAppendAction() {
 		case v3corepb.HeaderValueOption_APPEND_IF_EXISTS_OR_ADD:
@@ -237,6 +231,16 @@ func (hmr *HeaderMutationRules) ApplyRemovals(headersToRemove []string, input me
 		input.Delete(header)
 	}
 	return nil
+}
+
+// headerValue returns the value of the given header. Per gRFC A102, raw_value
+// takes precedence over the legacy value field, which is used only if raw_value
+// is unset.
+func headerValue(h *v3corepb.HeaderValue) string {
+	if raw := h.GetRawValue(); len(raw) > 0 {
+		return string(raw)
+	}
+	return h.GetValue()
 }
 
 // validateHeaderKey returns a non-nil error if key may not be mutated by an
