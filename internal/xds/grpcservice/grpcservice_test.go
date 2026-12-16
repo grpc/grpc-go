@@ -315,14 +315,8 @@ func (s) TestParse(t *testing.T) {
 			// A binary header value in the string value field is base64
 			// encoded; it must be decoded so the metadata carries the
 			// raw bytes the transport expects to encode onto the wire.
-			name: "initial_metadata_bin_header_base64_decoded",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "aGVsbG8="},
-				}
-				return gs
-			}(),
+			name:   "initial_metadata_bin_header_base64_decoded",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8="}),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -332,14 +326,8 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
-			name: "initial_metadata_bin_header_unpadded_base64_decoded",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "aGVsbG8"},
-				}
-				return gs
-			}(),
+			name:   "initial_metadata_bin_header_unpadded_base64_decoded",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8"}),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -352,14 +340,8 @@ func (s) TestParse(t *testing.T) {
 			// Per gRFC A102, raw_value takes precedence over value, and
 			// binary header values are base64-encoded whichever field
 			// carries them.
-			name: "initial_metadata_bin_header_raw_value_base64_decoded",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "d29ybGQ=", RawValue: []byte("aGVsbG8=")},
-				}
-				return gs
-			}(),
+			name:   "initial_metadata_bin_header_raw_value_base64_decoded",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "d29ybGQ=", RawValue: []byte("aGVsbG8=")}),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -369,41 +351,23 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
-			name: "initial_metadata_bin_header_raw_value_invalid_base64",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", RawValue: []byte("!!!")},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_bin_header_raw_value_invalid_base64",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", RawValue: []byte("!!!")}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "invalid base64",
 		},
 		{
 			// A header must set either value or raw_value.
-			name: "initial_metadata_no_value_set",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key-a"},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_no_value_set",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key-a"}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "either value or raw_value must be set",
 		},
 		{
-			name: "initial_metadata_bin_header_invalid_base64",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "!!!"},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_bin_header_invalid_base64",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "!!!"}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "invalid base64",
@@ -411,14 +375,10 @@ func (s) TestParse(t *testing.T) {
 		{
 			// Only the values of binary headers are base64-decoded.
 			name: "initial_metadata_non_bin_header_not_decoded",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key-a", Value: "aGVsbG8="},
-					{Key: "robin", Value: "aGVsbG8="},
-				}
-				return gs
-			}(),
+			gs: withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil),
+				&v3corepb.HeaderValue{Key: "key-a", Value: "aGVsbG8="},
+				&v3corepb.HeaderValue{Key: "robin", Value: "aGVsbG8="},
+			),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -429,14 +389,8 @@ func (s) TestParse(t *testing.T) {
 		},
 		{
 			// An invalid raw_value is an error, not a fallback to value.
-			name: "initial_metadata_bin_header_invalid_raw_value_valid_value",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "aGVsbG8=", RawValue: []byte("!!!")},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_bin_header_invalid_raw_value_valid_value",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8=", RawValue: []byte("!!!")}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "invalid base64",
@@ -445,42 +399,24 @@ func (s) TestParse(t *testing.T) {
 			// The length limit applies to the value as it appears in the
 			// proto, i.e. before base64 decoding: this value decodes to
 			// 24579 bytes, but is 32772 bytes long when encoded.
-			name: "initial_metadata_bin_header_too_long_before_decoding",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", RawValue: []byte(strings.Repeat("A", maxHeaderValueLen+4))},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_bin_header_too_long_before_decoding",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", RawValue: []byte(strings.Repeat("A", maxHeaderValueLen+4))}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "exceeds maximum allowed length",
 		},
 		{
 			// Base64 with incorrect padding is rejected.
-			name: "initial_metadata_bin_header_wrong_padding",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "AP8=="},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_bin_header_wrong_padding",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "AP8=="}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "invalid base64",
 		},
 		{
 			// The URL-safe base64 alphabet is rejected.
-			name: "initial_metadata_bin_header_url_safe_alphabet",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "AP8-_w"},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_bin_header_url_safe_alphabet",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "AP8-_w"}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: "invalid base64",
@@ -488,14 +424,10 @@ func (s) TestParse(t *testing.T) {
 		{
 			// Repeated binary headers are decoded and keep their order.
 			name: "initial_metadata_repeated_bin_header",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "data-bin", Value: "aGVsbG8="},
-					{Key: "data-bin", RawValue: []byte("d29ybGQ")},
-				}
-				return gs
-			}(),
+			gs: withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil),
+				&v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8="},
+				&v3corepb.HeaderValue{Key: "data-bin", RawValue: []byte("d29ybGQ")},
+			),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -506,14 +438,8 @@ func (s) TestParse(t *testing.T) {
 		},
 		{
 			// A 32 KiB value is accepted through the exported Parse API.
-			name: "initial_metadata_value_at_32k_accepted",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key", Value: strings.Repeat("a", maxHeaderValueLen)},
-				}
-				return gs
-			}(),
+			name:   "initial_metadata_value_at_32k_accepted",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key", Value: strings.Repeat("a", maxHeaderValueLen)}),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -523,27 +449,15 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
-			name: "initial_metadata_value_over_32k_rejected",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key", Value: strings.Repeat("a", maxHeaderValueLen+1)},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_value_over_32k_rejected",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key", Value: strings.Repeat("a", maxHeaderValueLen+1)}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: fmt.Sprintf("header value exceeds maximum allowed length of %d", maxHeaderValueLen),
 		},
 		{
-			name: "initial_metadata_key_at_32k_accepted",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: strings.Repeat("a", maxHeaderKeyLen), Value: "v"},
-				}
-				return gs
-			}(),
+			name:   "initial_metadata_key_at_32k_accepted",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: strings.Repeat("a", maxHeaderKeyLen), Value: "v"}),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -553,14 +467,8 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
-			name: "initial_metadata_key_over_32k_rejected",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: strings.Repeat("a", maxHeaderKeyLen+1), Value: "v"},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_key_over_32k_rejected",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: strings.Repeat("a", maxHeaderKeyLen+1), Value: "v"}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: fmt.Sprintf("header key exceeds maximum allowed length of %d", maxHeaderKeyLen),
@@ -569,14 +477,8 @@ func (s) TestParse(t *testing.T) {
 			// raw_value takes precedence over the legacy value field, and is
 			// subject to the same 32 KiB limit. A non-binary key is used so
 			// the value is not base64-decoded on the way through.
-			name: "initial_metadata_raw_value_at_32k_accepted",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key", RawValue: []byte(strings.Repeat("a", maxHeaderValueLen))},
-				}
-				return gs
-			}(),
+			name:   "initial_metadata_raw_value_at_32k_accepted",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key", RawValue: []byte(strings.Repeat("a", maxHeaderValueLen))}),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -586,14 +488,8 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
-			name: "initial_metadata_raw_value_over_32k_rejected",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key-bin", RawValue: []byte(strings.Repeat("a", maxHeaderValueLen+1))},
-				}
-				return gs
-			}(),
+			name:    "initial_metadata_raw_value_over_32k_rejected",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key-bin", RawValue: []byte(strings.Repeat("a", maxHeaderValueLen+1))}),
 			sc:      trustedServerConfig(t),
 			config:  bootstrapConfig(t, "{}"),
 			wantErr: fmt.Sprintf("header value exceeds maximum allowed length of %d", maxHeaderValueLen),
