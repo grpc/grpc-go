@@ -1162,7 +1162,9 @@ func (cc *ClientConn) healthCheckConfig() *healthCheckConfig {
 }
 
 // applyServiceConfigLocked updates the ClientConn's service config and
-// initializes the retry throttler based on sc.
+// initializes the retry throttler based on sc. The existing retry throttler,
+// along with its tokens, is retained if the retry throttling policy is
+// unchanged.
 //
 // Caller must hold cc.mu.
 func (cc *ClientConn) applyServiceConfigLocked(sc *ServiceConfig) {
@@ -1170,18 +1172,23 @@ func (cc *ClientConn) applyServiceConfigLocked(sc *ServiceConfig) {
 		// should never reach here.
 		return
 	}
+	oldSC := cc.sc
 	cc.sc = sc
-	if cc.sc.retryThrottling != nil {
-		newThrottler := &retryThrottler{
-			tokens: cc.sc.retryThrottling.MaxTokens,
-			max:    cc.sc.retryThrottling.MaxTokens,
-			thresh: cc.sc.retryThrottling.MaxTokens / 2,
-			ratio:  cc.sc.retryThrottling.TokenRatio,
-		}
-		cc.retryThrottler.Store(newThrottler)
-	} else {
+	if sc.retryThrottling == nil {
 		cc.retryThrottler.Store((*retryThrottler)(nil))
+		return
 	}
+	// Resolvers typically re-parse the service config on every update, so
+	// compare the retry throttling policy by value.
+	if oldSC != nil && oldSC.retryThrottling != nil && *oldSC.retryThrottling == *sc.retryThrottling {
+		return
+	}
+	cc.retryThrottler.Store(&retryThrottler{
+		tokens: sc.retryThrottling.MaxTokens,
+		max:    sc.retryThrottling.MaxTokens,
+		thresh: sc.retryThrottling.MaxTokens / 2,
+		ratio:  sc.retryThrottling.TokenRatio,
+	})
 }
 
 func (cc *ClientConn) resolveNow(o resolver.ResolveNowOptions) {

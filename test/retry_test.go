@@ -20,6 +20,7 @@ package test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -129,8 +130,7 @@ func (s) TestRetryThrottling(t *testing.T) {
 			return nil, status.New(codes.Unavailable, "retryable error").Err()
 		},
 	}
-	if err := ss.Start([]grpc.ServerOption{},
-		grpc.WithDefaultServiceConfig(`{
+	const serviceConfigFmt = `{
     "methodConfig": [{
       "name": [{"service": "grpc.testing.TestService"}],
       "waitForReady": true,
@@ -143,10 +143,11 @@ func (s) TestRetryThrottling(t *testing.T) {
       }
     }],
     "retryThrottling": {
-      "maxTokens": 10,
+      "maxTokens": %d,
       "tokenRatio": 0.5
     }
-    }`)); err != nil {
+    }`
+	if err := ss.Start([]grpc.ServerOption{}, grpc.WithDefaultServiceConfig(fmt.Sprintf(serviceConfigFmt, 10))); err != nil {
 		t.Fatalf("Error starting endpoint server: %v", err)
 	}
 	defer ss.Stop()
@@ -154,29 +155,48 @@ func (s) TestRetryThrottling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
+	addrs := []resolver.Address{{Addr: ss.Address}}
+	// Resolver updates that must not reset the retry throttling tokens.
+	updateWithoutServiceConfig := func() {
+		if err := ss.R.CC().UpdateState(resolver.State{Addresses: addrs}); err != nil {
+			t.Fatalf("UpdateState() failed: %v", err)
+		}
+	}
+	reportResolverError := func() {
+		ss.R.CC().ReportError(errors.New("resolver error"))
+	}
+	updateWithServiceConfig := func(maxTokens int) func() {
+		return func() {
+			sc := ss.R.CC().ParseServiceConfig(fmt.Sprintf(serviceConfigFmt, maxTokens))
+			if err := ss.R.CC().UpdateState(resolver.State{Addresses: addrs, ServiceConfig: sc}); err != nil {
+				t.Fatalf("UpdateState() failed: %v", err)
+			}
+		}
+	}
+
 	testCases := []struct {
 		wantCode       codes.Code
 		wantCount      int
-		updateResolver bool
+		resolverUpdate func() // If set, run before the RPC.
 	}{
-		{codes.OK, 0, false},           // tokens = 10
-		{codes.OK, 3, false},           // tokens = 8.5 (10 - 2 failures + 0.5 success)
-		{codes.OK, 6, false},           // tokens = 6
-		{codes.Unavailable, 8, false},  // tokens = 5 -- first attempt is retried; second aborted.
-		{codes.Unavailable, 9, true},   // tokens = 4 -- resolver update should not reset tokens.
-		{codes.OK, 10, false},          // tokens = 4.5
-		{codes.OK, 11, false},          // tokens = 5
-		{codes.OK, 12, false},          // tokens = 5.5
-		{codes.OK, 13, false},          // tokens = 6
-		{codes.OK, 14, false},          // tokens = 6.5
-		{codes.OK, 16, false},          // tokens = 5.5
-		{codes.Unavailable, 17, false}, // tokens = 4.5
+		{codes.OK, 0, nil},                                 // tokens = 10
+		{codes.OK, 3, nil},                                 // tokens = 8.5 (10 - 2 failures + 0.5 success)
+		{codes.OK, 6, nil},                                 // tokens = 6
+		{codes.Unavailable, 8, nil},                        // tokens = 5 -- first attempt is retried; second aborted.
+		{codes.Unavailable, 9, updateWithoutServiceConfig}, // tokens = 4 -- update without service config should not reset tokens.
+		{codes.OK, 10, reportResolverError},                // tokens = 4.5 -- resolver error should not reset tokens.
+		{codes.OK, 11, updateWithServiceConfig(10)},        // tokens = 5 -- unchanged retry throttling policy should not reset tokens.
+		{codes.OK, 12, nil},                                // tokens = 5.5
+		{codes.OK, 13, nil},                                // tokens = 6
+		{codes.OK, 14, nil},                                // tokens = 6.5
+		{codes.OK, 16, nil},                                // tokens = 5.5
+		{codes.Unavailable, 17, nil},                       // tokens = 4.5
+		{codes.OK, 18, updateWithServiceConfig(20)},        // tokens = 20.5 -- changed retry throttling policy resets tokens to 20.
+		{codes.Unavailable, 22, nil},                       // tokens = 16.5 -- all 3 retries allowed (thresh = 10).
 	}
 	for _, tc := range testCases {
-		if tc.updateResolver {
-			// Update the resolver with the same address, but no service config. This
-			// should not reset the retry throttling tokens.
-			ss.R.UpdateState(resolver.State{Addresses: []resolver.Address{{Addr: ss.Address}}})
+		if tc.resolverUpdate != nil {
+			tc.resolverUpdate()
 		}
 		_, err := ss.Client.EmptyCall(ctx, &testpb.Empty{})
 		if status.Code(err) != tc.wantCode {
