@@ -89,7 +89,12 @@ func (scw *subConnWrapper) uneject() {
 }
 
 func (scw *subConnWrapper) String() string {
-	return fmt.Sprintf("%+v", scw.addresses)
+	// Log the addresses, not resolver-provided attributes or metadata.
+	addresses := make([]string, 0, len(scw.addresses))
+	for _, addr := range scw.addresses {
+		addresses = append(addresses, addr.Addr)
+	}
+	return fmt.Sprintf("%q", addresses)
 }
 
 func (scw *subConnWrapper) RegisterHealthListener(listener func(balancer.SubConnState)) {

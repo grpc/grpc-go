@@ -277,7 +277,7 @@ func (b *outlierDetectionBalancer) onNoopConfig() {
 	for _, epInfo := range b.endpoints.All() {
 		// "Uneject all currently ejected endpoints."
 		if !epInfo.latestEjectionTimestamp.IsZero() {
-			b.unejectEndpoint(epInfo)
+			b.unejectEndpoint(epInfo, "outlier detection disabled")
 		}
 		// "Reset each endpoint's ejection time multiplier to 0."
 		epInfo.ejectionTimeMultiplier = 0
@@ -683,7 +683,7 @@ func (b *outlierDetectionBalancer) intervalTimerAlgorithm() {
 		met := max(time.Duration(b.cfg.BaseEjectionTime), time.Duration(b.cfg.MaxEjectionTime))
 		uet := epInfo.latestEjectionTimestamp.Add(min(et, met))
 		if now().After(uet) {
-			b.unejectEndpoint(epInfo)
+			b.unejectEndpoint(epInfo, "ejection period elapsed")
 		}
 	}
 
@@ -809,7 +809,7 @@ func (b *outlierDetectionBalancer) ejectEndpoint(epInfo *endpointInfo, detection
 	epInfo.ejectionTimeMultiplier++
 	for _, sbw := range epInfo.sws {
 		sbw.eject()
-		channelz.Infof(logger, b.channelzParent, "Subchannel ejected: %s", sbw)
+		channelz.Infof(logger, b.channelzParent, "Subchannel ejected: %s (detection method: %s)", sbw, detectionMethod)
 	}
 
 	// Record the enforced ejection metric.
@@ -817,12 +817,12 @@ func (b *outlierDetectionBalancer) ejectEndpoint(epInfo *endpointInfo, detection
 }
 
 // Caller must hold b.mu.
-func (b *outlierDetectionBalancer) unejectEndpoint(epInfo *endpointInfo) {
+func (b *outlierDetectionBalancer) unejectEndpoint(epInfo *endpointInfo, reason string) {
 	b.numEndpointsEjected--
 	epInfo.latestEjectionTimestamp = time.Time{}
 	for _, sbw := range epInfo.sws {
 		sbw.uneject()
-		channelz.Infof(logger, b.channelzParent, "Subchannel unejected: %s", sbw)
+		channelz.Infof(logger, b.channelzParent, "Subchannel unejected: %s (%s)", sbw, reason)
 	}
 }
 
