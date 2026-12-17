@@ -131,7 +131,7 @@ type listenerWrapper struct {
 	// mu guards access to the below fields.
 	mu                       sync.Mutex
 	mode                     connectivity.ServingMode                    // Current serving mode.
-	activeFilterChainManager *filterChainManager                         // Filter chain manager currently serving.
+	activeFilterChainManager *grpcsync.RefCounted[*filterChainManager]   // Filter chain manager currently serving.
 	httpFilters              map[serverFilterKey]*refCountedServerFilter // HTTP filter instances keyed by {filter_name + type_urls}.
 	conns                    map[*connWrapper]bool                       // conns accepted with configuration from activeFilterChainManager.
 
@@ -144,8 +144,9 @@ type listenerWrapper struct {
 
 // maybeUpdateFilterChains swaps in the pending filter chain manager to the
 // active one if the pending filter chain manager is present. If a swap occurs,
-// it also drains (gracefully stops) any connections that were accepted on the
-// old active filter chain manager, and puts this listener in state SERVING.
+// it releases its reference to the old active filter chain manager (which will
+// stop once all connections accepted under it have closed), drains those
+// connections, and puts this listener in state SERVING.
 // Must be called within an xDS Client Callback.
 func (l *listenerWrapper) maybeUpdateFilterChains() {
 	if l.pendingFilterChainManager == nil {
@@ -163,33 +164,34 @@ func (l *listenerWrapper) maybeUpdateFilterChains() {
 
 	// Swap in the new filter chain manager before draining connections.
 	prevActive := l.activeFilterChainManager
-	l.activeFilterChainManager = l.pendingFilterChainManager
+	newActive := l.pendingFilterChainManager
+	l.activeFilterChainManager = grpcsync.NewRefCounted(newActive, newActive.stop)
 	l.pendingFilterChainManager = nil
 	l.instantiateFilterChainRoutingConfigurationsLocked()
-	if prevActive != nil {
-		prevActive.stop()
-	}
 
 	// Build a set of all keys currently in use.
 	activeKeys := make(map[serverFilterKey]struct{})
-	for _, fc := range l.activeFilterChainManager.filterChains {
+	for _, fc := range newActive.filterChains {
 		for _, f := range fc.httpFilters {
 			activeKeys[newServerFilterKey(&f)] = struct{}{}
 		}
 	}
 
 	// Iterate through the existing filters and delete those not in the active
-	// set.
-	for key, filter := range l.httpFilters {
+	// set. Filters still referenced by previous filter chain managers will be
+	// closed once their remaining connections close and their reference counts
+	// drop to zero.
+	for key := range l.httpFilters {
 		if _, active := activeKeys[key]; !active {
-			if filter.refCnt.Load() != 0 {
-				l.logger.Errorf("HTTP filter with key %s is not used by any active filter chain but has non-zero reference count: %d. This indicates a bug in the filter reference counting logic.", key, filter.refCnt.Load())
-			}
 			delete(l.httpFilters, key)
 		}
 	}
 	l.switchModeLocked(connectivity.ServingModeServing, nil)
 	l.mu.Unlock()
+
+	if prevActive != nil {
+		prevActive.Decrement()
+	}
 
 	go func() {
 		for conn := range connsToClose {
@@ -205,7 +207,7 @@ func (l *listenerWrapper) handleRDSUpdate(routeName string, rcu rdsWatcherUpdate
 	// Update any filter chains that point to this route configuration.
 	l.mu.Lock()
 	if l.activeFilterChainManager != nil {
-		for _, fc := range l.activeFilterChainManager.filterChains {
+		for _, fc := range l.activeFilterChainManager.Value().filterChains {
 			if fc.routeConfigName != routeName {
 				continue
 			}
@@ -229,7 +231,7 @@ func (l *listenerWrapper) handleRDSUpdate(routeName string, rcu rdsWatcherUpdate
 //
 // Must be called with l.mu held.
 func (l *listenerWrapper) instantiateFilterChainRoutingConfigurationsLocked() {
-	for _, fc := range l.activeFilterChainManager.filterChains {
+	for _, fc := range l.activeFilterChainManager.Value().filterChains {
 		if fc.inlineRouteConfig != nil {
 			fc.updateUsableRouteConfiguration(fc.inlineRouteConfig, nil, l.getOrCreateServerFilterLocked, l.xdsNodeID)
 			continue
@@ -300,7 +302,8 @@ func (l *listenerWrapper) Accept() (net.Conn, error) {
 
 		destIP, _ := netip.AddrFromSlice(destAddr.IP)
 		srcIP, _ := netip.AddrFromSlice(srcAddr.IP)
-		fc, err := l.activeFilterChainManager.lookup(lookupParams{
+		fcm := l.activeFilterChainManager
+		fc, err := fcm.Value().lookup(lookupParams{
 			isUnspecifiedListener: l.isUnspecifiedAddr,
 			dstAddr:               destIP.Unmap(),
 			srcAddr:               srcIP.Unmap(),
@@ -323,7 +326,8 @@ func (l *listenerWrapper) Accept() (net.Conn, error) {
 			conn.Close()
 			continue
 		}
-		cw := &connWrapper{Conn: conn, filterChain: fc, parent: l, urc: fc.usableRouteConfiguration}
+		fcm.Increment()
+		cw := &connWrapper{Conn: conn, filterChain: fc, fcm: fcm, parent: l, urc: fc.usableRouteConfiguration}
 		l.conns[cw] = true
 		l.mu.Unlock()
 		return cw, nil
@@ -347,13 +351,17 @@ func (l *listenerWrapper) Close() error {
 	}
 	l.rdsHandler.close()
 	l.mu.Lock()
-	if l.activeFilterChainManager != nil {
-		l.activeFilterChainManager.stop()
-	}
-	if l.pendingFilterChainManager != nil {
-		l.pendingFilterChainManager.stop()
-	}
+	prevActive := l.activeFilterChainManager
+	l.activeFilterChainManager = nil
+	prevPending := l.pendingFilterChainManager
+	l.pendingFilterChainManager = nil
 	l.mu.Unlock()
+	if prevActive != nil {
+		prevActive.Decrement()
+	}
+	if prevPending != nil {
+		prevPending.stop()
+	}
 	return nil
 }
 
@@ -496,17 +504,19 @@ func (lw *ldsWatcher) ResourceError(err error, onDone func()) {
 
 	l := lw.parent
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.switchModeLocked(connectivity.ServingModeNotServing, err)
-	if l.activeFilterChainManager != nil {
-		l.activeFilterChainManager.stop()
-		l.activeFilterChainManager = nil
-	}
-	if l.pendingFilterChainManager != nil {
-		l.pendingFilterChainManager.stop()
-		l.pendingFilterChainManager = nil
-	}
+	prevActive := l.activeFilterChainManager
+	l.activeFilterChainManager = nil
+	prevPending := l.pendingFilterChainManager
+	l.pendingFilterChainManager = nil
 	l.rdsHandler.updateRouteNamesToWatch(make(map[string]bool))
+	l.mu.Unlock()
+	if prevActive != nil {
+		prevActive.Decrement()
+	}
+	if prevPending != nil {
+		prevPending.stop()
+	}
 }
 
 func (lw *ldsWatcher) AmbientError(err error, onDone func()) {

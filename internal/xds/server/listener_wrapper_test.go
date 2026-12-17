@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/grpc/internal/grpcsync"
 )
 
 // Test verifies that an error received from RDS before any valid update is
@@ -36,18 +37,18 @@ func (s) TestHandleRDSUpdate_ErrorBeforeUpdate(t *testing.T) {
 	// Create a filter chain that points to routeName.
 	fc := &filterChain{
 		routeConfigName:          routeName,
-		usableRouteConfiguration: &atomic.Pointer[usableRouteConfiguration]{},
+		usableRouteConfiguration: &atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]{},
 	}
-	fc.usableRouteConfiguration.Store(&usableRouteConfiguration{}) // Initial state is an empty configuration with no error.
+	emptyURC := &usableRouteConfiguration{}
+	fc.usableRouteConfiguration.Store(grpcsync.NewRefCounted(emptyURC, emptyURC.stop)) // Initial state is an empty configuration with no error.
 
 	// Create a listener wrapper with the above filter chain. This simulates the
 	// state of the server after LDS has been processed, but before RDS has
 	// returned any response for the route configuration.
+	fcm := &filterChainManager{filterChains: []*filterChain{fc}}
 	lw := &listenerWrapper{
-		xdsNodeID: nodeID,
-		activeFilterChainManager: &filterChainManager{
-			filterChains: []*filterChain{fc},
-		},
+		xdsNodeID:                nodeID,
+		activeFilterChainManager: grpcsync.NewRefCounted(fcm, fcm.stop),
 		rdsHandler: &rdsHandler{
 			updates: make(map[string]rdsWatcherUpdate),
 			cancels: make(map[string]func()),
@@ -58,7 +59,7 @@ func (s) TestHandleRDSUpdate_ErrorBeforeUpdate(t *testing.T) {
 	lw.handleRDSUpdate(routeName, rdsWatcherUpdate{err: rdsErr})
 
 	// Verify that the error is propagated to the filter chain.
-	gotURC := fc.usableRouteConfiguration.Load()
+	gotURC := fc.usableRouteConfiguration.Load().Value()
 	wantURC := &usableRouteConfiguration{err: rdsErr, nodeID: nodeID}
 	if diff := cmp.Diff(gotURC, wantURC, cmp.AllowUnexported(usableRouteConfiguration{}), cmp.Comparer(func(x, y error) bool {
 		if x == nil || y == nil {
@@ -78,15 +79,15 @@ func (s) TestHandleRDSUpdate_Success(t *testing.T) {
 	// Create a filter chain that points to routeName.
 	fc := &filterChain{
 		routeConfigName:          routeName,
-		usableRouteConfiguration: &atomic.Pointer[usableRouteConfiguration]{},
+		usableRouteConfiguration: &atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]{},
 	}
-	fc.usableRouteConfiguration.Store(&usableRouteConfiguration{})
+	emptyURC := &usableRouteConfiguration{}
+	fc.usableRouteConfiguration.Store(grpcsync.NewRefCounted(emptyURC, emptyURC.stop))
 
+	fcm := &filterChainManager{filterChains: []*filterChain{fc}}
 	lw := &listenerWrapper{
-		xdsNodeID: nodeID,
-		activeFilterChainManager: &filterChainManager{
-			filterChains: []*filterChain{fc},
-		},
+		xdsNodeID:                nodeID,
+		activeFilterChainManager: grpcsync.NewRefCounted(fcm, fcm.stop),
 		rdsHandler: &rdsHandler{
 			updates: make(map[string]rdsWatcherUpdate),
 			cancels: make(map[string]func()),
@@ -97,7 +98,7 @@ func (s) TestHandleRDSUpdate_Success(t *testing.T) {
 	lw.handleRDSUpdate(routeName, rdsWatcherUpdate{data: inlineRouteConfig})
 
 	// Verify that the nodeID is populated in the resulting configuration.
-	gotURC := fc.usableRouteConfiguration.Load()
+	gotURC := fc.usableRouteConfiguration.Load().Value()
 	if gotURC.nodeID != nodeID {
 		t.Fatalf("gotURC.nodeID = %q, want %q", gotURC.nodeID, nodeID)
 	}
@@ -113,18 +114,18 @@ func (s) TestHandleRDSUpdate_ErrorAfterSuccess(t *testing.T) {
 
 	fc := &filterChain{
 		routeConfigName:          routeName,
-		usableRouteConfiguration: &atomic.Pointer[usableRouteConfiguration]{},
+		usableRouteConfiguration: &atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]{},
 	}
-	fc.usableRouteConfiguration.Store(&usableRouteConfiguration{})
+	emptyURC := &usableRouteConfiguration{}
+	fc.usableRouteConfiguration.Store(grpcsync.NewRefCounted(emptyURC, emptyURC.stop))
 
 	// Create a listener wrapper with the above filter chain. This simulates the
 	// state of the server after LDS has been processed, but before RDS has
 	// returned any response for the route configuration.
+	fcm := &filterChainManager{filterChains: []*filterChain{fc}}
 	lw := &listenerWrapper{
-		xdsNodeID: nodeID,
-		activeFilterChainManager: &filterChainManager{
-			filterChains: []*filterChain{fc},
-		},
+		xdsNodeID:                nodeID,
+		activeFilterChainManager: grpcsync.NewRefCounted(fcm, fcm.stop),
 		rdsHandler: &rdsHandler{
 			updates: make(map[string]rdsWatcherUpdate),
 			cancels: make(map[string]func()),
@@ -133,7 +134,7 @@ func (s) TestHandleRDSUpdate_ErrorAfterSuccess(t *testing.T) {
 
 	// Simulate an RDS update with a valid route configuration for the routeName.
 	lw.handleRDSUpdate(routeName, rdsWatcherUpdate{data: inlineRouteConfig})
-	if err := fc.usableRouteConfiguration.Load().err; err != nil {
+	if err := fc.usableRouteConfiguration.Load().Value().err; err != nil {
 		t.Fatalf("Initial update failed: %v", err)
 	}
 
@@ -141,7 +142,7 @@ func (s) TestHandleRDSUpdate_ErrorAfterSuccess(t *testing.T) {
 	lw.handleRDSUpdate(routeName, rdsWatcherUpdate{err: rdsErr})
 
 	// Verify that the error is propagated.
-	gotURC := fc.usableRouteConfiguration.Load()
+	gotURC := fc.usableRouteConfiguration.Load().Value()
 	if !errors.Is(gotURC.err, rdsErr) {
 		t.Fatalf("urc.err = %v, want %v", gotURC.err, rdsErr)
 	}
