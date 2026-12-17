@@ -562,7 +562,7 @@ func (s) TestIsExtAuthzFilterEnabled(t *testing.T) {
 				return tt.randNum
 			}
 
-			i := &clientInterceptor{config: config{filterEnabled: tt.filterEnabled}}
+			i := &interceptor{config: config{filterEnabled: tt.filterEnabled}}
 			if got := i.isExtAuthzEnabled(); got != tt.wantEnabled {
 				t.Errorf("isExtAuthzEnabled() got = %v, want %v", got, tt.wantEnabled)
 			}
@@ -600,7 +600,7 @@ func (s) TestBuildClientInterceptor_Failure(t *testing.T) {
 			}
 			t.Cleanup(func() { iextauthz.CreateExtAuthzChannel = orig })
 
-			cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+			cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 			defer cf.Close()
 
 			if _, err := cf.BuildClientInterceptor(tt.cfg, nil); err == nil || !strings.Contains(err.Error(), tt.wantErrStr) {
@@ -637,7 +637,7 @@ func (s) TestBuildClientInterceptor_ChannelSharingAndIsolation(t *testing.T) {
 	}
 	defer func() { iextauthz.CreateExtAuthzChannel = origCreateExtAuthzChannel }()
 
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+	cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
 	creds1 := xdscreds.NewChannelCreds(insecure.NewBundle(), xdscreds.Identity{Type: "creds1"}, nil)
@@ -730,7 +730,7 @@ func (s) TestBuildClientInterceptor_ChannelCleanup(t *testing.T) {
 		}, nil
 	}
 
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+	cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
 	cfg := config{
@@ -794,7 +794,7 @@ func (s) TestClientInterceptor_AuthzClientClosed(t *testing.T) {
 	}
 	defer func() { iextauthz.CreateExtAuthzChannel = origCreateExtAuthzChannel }()
 
-	cf := builder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
+	cf := clientBuilder{}.BuildClientFilter(httpfilter.ClientFilterOptions{})
 	defer cf.Close()
 
 	cfg := config{
@@ -821,5 +821,42 @@ func (s) TestClientInterceptor_AuthzClientClosed(t *testing.T) {
 	const wantErr = "extauthz: authz client is closed"
 	if _, err := intptr.NewStream(ctx, resolver.RPCInfo{}, newStream); status.Code(err) != codes.Unavailable || !strings.Contains(err.Error(), wantErr) {
 		t.Fatalf("NewStream() returned unexpected results, got %v, want error containing %q", err, wantErr)
+	}
+}
+
+// Test verifies that the filter is registered with support for only the sides
+// on which it is enabled, since gRFC A92 guards each side with its own
+// environment variable.
+func (s) TestRegistration(t *testing.T) {
+	tests := []struct {
+		name          string
+		clientEnabled bool
+		serverEnabled bool
+	}{
+		{name: "NotEnabled"},
+		{name: "ClientOnly", clientEnabled: true},
+		{name: "ServerOnly", serverEnabled: true},
+		{name: "ClientAndServer", clientEnabled: true, serverEnabled: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.XDSClientExtAuthzEnabled, tt.clientEnabled)
+			testutils.SetEnvConfig(t, &envconfig.XDSServerExtAuthzEnabled, tt.serverEnabled)
+			// Unregister the filter first, in case it was registered at init
+			// time through the environment of the test binary.
+			iextauthz.UnregisterForTesting()
+			iextauthz.RegisterForTesting()
+			t.Cleanup(iextauthz.UnregisterForTesting)
+
+			for _, typeURL := range (builder{}).TypeURLs() {
+				b := httpfilter.Get(typeURL)
+				if _, got := b.(httpfilter.ClientFilterBuilder); got != tt.clientEnabled {
+					t.Errorf("Filter registered for type URL %q supports the client side: %v, want: %v", typeURL, got, tt.clientEnabled)
+				}
+				if _, got := b.(httpfilter.ServerFilterBuilder); got != tt.serverEnabled {
+					t.Errorf("Filter registered for type URL %q supports the server side: %v, want: %v", typeURL, got, tt.serverEnabled)
+				}
+			}
+		})
 	}
 }

@@ -560,7 +560,7 @@ type filterBuilder struct {
 
 func (fb *filterBuilder) TypeURLs() []string { return []string{"custom.server.filter"} }
 
-func (fb *filterBuilder) BuildServerFilter() httpfilter.ServerFilter {
+func (fb *filterBuilder) BuildServerFilter(httpfilter.ServerFilterOptions) httpfilter.ServerFilter {
 	return fb
 }
 
@@ -582,8 +582,8 @@ type serverInterceptor struct {
 	level string
 }
 
-func (si *serverInterceptor) InterceptRPC(grpc.ServerStream) (grpc.ServerStream, error) {
-	return nil, errors.New(si.level)
+func (si *serverInterceptor) InterceptRPC(grpc.ServerStream, func(grpc.ServerStream) error) error {
+	return errors.New(si.level)
 }
 
 func (si *serverInterceptor) Close() {}
@@ -712,7 +712,7 @@ func (s) TestHTTPFilterInstantiation(t *testing.T) {
 				if !ok {
 					return nil, fmt.Errorf("filter %q does not support use in server", filter.Name)
 				}
-				return getOrCreateServerFilterWithMap(filters, builder, newServerFilterKey(&filter)), nil
+				return getOrCreateServerFilterWithMap(filters, builder, newServerFilterKey(&filter), httpfilter.ServerFilterOptions{}), nil
 			}
 			fc.updateUsableRouteConfiguration(&test.routeConfig, nil, provider, "node-id")
 			urc := fc.usableRouteConfiguration.Load()
@@ -724,7 +724,7 @@ func (s) TestHTTPFilterInstantiation(t *testing.T) {
 			var errs []string
 			for _, vh := range urc.vhs {
 				for _, r := range vh.routes {
-					_, err := r.interceptor.InterceptRPC(nil)
+					err := r.interceptor.InterceptRPC(nil, nil)
 					errs = append(errs, err.Error())
 				}
 			}

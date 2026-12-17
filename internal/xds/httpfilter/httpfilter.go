@@ -135,26 +135,33 @@ type ClientFilter interface {
 type ServerInterceptor interface {
 	// InterceptRPC intercepts an incoming RPC on the server side.
 	//
-	// On success, implementations must return either the original ServerStream
-	// or a wrapped ServerStream, with a nil error.
+	// To let the RPC proceed, implementations must invoke handler exactly
+	// once, with either the original ServerStream or a wrapped ServerStream,
+	// and return the error it returns. handler invokes the subsequent
+	// interceptors and the method handler of the RPC, and returns once the
+	// latter has returned.
 	//
-	// Returning a non-nil error will terminate the RPC with that error.
-	// Implementations are expected to return an error created using the status
-	// package; otherwise, the RPC will fail with an UNKNOWN status code.
-	//
-	// Implementations should never return (nil, nil).
-	InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error)
+	// Returning a non-nil error without invoking handler will terminate the
+	// RPC with that error. Implementations are expected to return an error
+	// created using the status package; otherwise, the RPC will fail with an
+	// UNKNOWN status code.
+	InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error
 
 	// Close closes the interceptor. No new RPCs will be dispatched to this
 	// interceptor, but ongoing calls to InterceptRPC are allowed to complete.
 	Close()
 }
 
+// ServerFilterOptions contains options for building a server filter.
+type ServerFilterOptions struct {
+	MetricsRecorder estats.MetricsRecorder // MetricsRecorder is the metrics recorder to capture metrics for the filter.
+}
+
 // ServerFilterBuilder is an optional interface that a Builder can implement to
 // indicate its capability to build server-side filters.
 type ServerFilterBuilder interface {
 	// BuildServerFilter constructs a ServerFilter.
-	BuildServerFilter() ServerFilter
+	BuildServerFilter(opts ServerFilterOptions) ServerFilter
 }
 
 // ServerFilter represents the actual filter implementation on the server side.
