@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/internal/xds/clients"
 	clientsinternal "google.golang.org/grpc/internal/xds/clients/internal"
 	"google.golang.org/grpc/internal/xds/clients/internal/backoff"
+	lrsclientinternal "google.golang.org/grpc/internal/xds/clients/lrsclient/internal"
 )
 
 const (
@@ -46,6 +47,12 @@ const (
 var (
 	defaultExponentialBackoff = backoff.DefaultExponential.Backoff
 )
+
+func init() {
+	lrsclientinternal.SetStreamBackoffForTesting = func(cfg *Config, streamBackoff func(int) time.Duration) {
+		cfg.backoff = streamBackoff
+	}
+}
 
 // Client is an LRS (Load Reporting Service) client.
 type Client struct {
@@ -68,6 +75,9 @@ func New(config Config) (*Client, error) {
 	if config.TransportBuilder == nil {
 		return nil, errors.New("lrsclient: transport builder is nil")
 	}
+	if config.backoff == nil {
+		config.backoff = defaultExponentialBackoff
+	}
 
 	minInterval := config.MinLoadReportingInterval
 	if minInterval <= 0 {
@@ -76,7 +86,7 @@ func New(config Config) (*Client, error) {
 	c := &Client{
 		transportBuilder: config.TransportBuilder,
 		node:             config.Node,
-		backoff:          defaultExponentialBackoff,
+		backoff:          config.backoff,
 		minInterval:      minInterval,
 		lrsStreams:       make(map[clients.ServerIdentifier]*streamImpl),
 		lrsRefs:          make(map[clients.ServerIdentifier]int),
