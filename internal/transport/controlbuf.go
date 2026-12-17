@@ -469,10 +469,10 @@ func newControlBuffer(done <-chan struct{}, s side) *controlBuffer {
 	}
 }
 
-// throttle blocks if there are too many items in the control buffer that count
+// throttle blocks if there are too many items queued in producerList that count
 // towards the maxQueuedTransportResponseFrames limit (see
-// cbItem.isTransportResponseFrame), until their number drops below the limit,
-// the control buffer is finished, or the transport is done.
+// cbItem.isTransportResponseFrame), until the consumer takes the queued items
+// from producerList, the control buffer is finished, or the transport is done.
 func (c *controlBuffer) throttle() {
 	if ch := c.trfChan.Load(); ch != nil {
 		select {

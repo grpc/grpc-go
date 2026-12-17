@@ -590,8 +590,8 @@ func (s) TestControlBuffer_FinishWithConsumerList(t *testing.T) {
 	// Finish the control buffer from another goroutine.
 	finishDone := make(chan struct{})
 	go func() {
-		close(finishDone)
 		cb.finish()
+		close(finishDone)
 	}()
 	select {
 	case <-finishDone:
