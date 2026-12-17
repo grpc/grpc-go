@@ -101,8 +101,8 @@ func (p *rlsPicker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 		metricsCallback()
 	}()
 
-	// Lookup data cache and pending request map using request path and keys.
-	cacheKey := cacheKey{path: info.FullMethodName, keys: reqKeys.Str}
+	// Lookup data cache and pending request map using the RLS request keys.
+	cacheKey := cacheKey{keys: reqKeys.Str}
 	dcEntry := p.lb.dataCache.getEntry(cacheKey)
 	pendingEntry := p.lb.pendingMap[cacheKey]
 	now := time.Now()
@@ -397,5 +397,5 @@ func (p *rlsPicker) setChildPolicyWrappersInCacheEntry(dcEntry *cacheEntry, newT
 }
 
 func dcEntrySize(key cacheKey, entry *cacheEntry) int64 {
-	return int64(len(key.path) + len(key.keys) + len(entry.headerData))
+	return int64(len(key.keys) + len(entry.headerData))
 }
