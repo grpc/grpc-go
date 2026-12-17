@@ -226,16 +226,16 @@ func startTestTLSServer(t *testing.T, certFile, keyFile, clientCAFile string) (s
 	if err != nil {
 		t.Fatalf("Failed to start test TLS server: %v", err)
 	}
-	stop := make(chan struct{})
-	done := make(chan struct{})
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
 	t.Cleanup(func() {
-		close(stop)
+		close(stopCh)
 		lis.Close()
-		<-done
+		<-doneCh
 	})
 	handshakeErr := make(chan error, 1)
 	go func() {
-		defer close(done)
+		defer close(doneCh)
 		conn, err := lis.Accept()
 		if err != nil {
 			handshakeErr <- err
@@ -243,7 +243,7 @@ func startTestTLSServer(t *testing.T, certFile, keyFile, clientCAFile string) (s
 		}
 		defer conn.Close()
 		handshakeErr <- conn.(*tls.Conn).Handshake()
-		<-stop
+		<-stopCh
 	}()
 	return lis.Addr().String(), handshakeErr
 }
