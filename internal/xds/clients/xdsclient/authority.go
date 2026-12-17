@@ -25,12 +25,14 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/grpclog"
 	igrpclog "google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/xds/clients"
 	"google.golang.org/grpc/internal/xds/clients/internal/syncutil"
 	"google.golang.org/grpc/internal/xds/clients/xdsclient/internal/xdsresource"
 	"google.golang.org/grpc/internal/xds/clients/xdsclient/metrics"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -65,6 +67,13 @@ type xdsChannelWithConfig struct {
 	channel      *xdsChannel
 	serverConfig *ServerConfig
 	cleanup      func()
+
+	// unimplementedFailures counts consecutive ADS stream failures for this
+	// server with status code Unimplemented, where no message was received
+	// on the stream. It is reset when a stream to this server fails after
+	// having received a message, or when a stream fails with a different
+	// status code.
+	unimplementedFailures int
 }
 
 // authority provides the functionality required to communicate with a
@@ -177,6 +186,18 @@ func (a *authority) adsStreamFailure(serverConfig *ServerConfig, err error) {
 	})
 }
 
+// unimplementedFailuresToRebuildChannel is the number of consecutive ADS
+// stream failures with status code Unimplemented, received before any message
+// on the stream, after which the xDS channel to that server is torn down and
+// rebuilt so that the server address is re-resolved.
+//
+// A single UNIMPLEMENTED failure is not enough to conclude that the server
+// cannot serve ADS, and rebuilding on every failure would churn channels
+// without bound, since a fresh channel retries the stream immediately. The
+// stream backoff between attempts paces rebuilds once the threshold is
+// reached.
+const unimplementedFailuresToRebuildChannel = 3
+
 // Handles ADS stream failure by invoking watch callbacks and triggering
 // fallback if the associated conditions are met.
 //
@@ -194,6 +215,10 @@ func (a *authority) handleADSStreamFailure(serverConfig *ServerConfig, err error
 	// details.
 	if xdsresource.ErrType(err) == xdsresource.ErrTypeStreamFailedAfterRecv {
 		a.logger.Warningf("Watchers not notified since ADS stream failed after having received at least one response: %v", err)
+		// The server sent at least one response, so it does implement the ADS
+		// service. Any earlier UNIMPLEMENTED failures for this server are
+		// stale.
+		a.xdsChannelConfigs[a.serverIndexForConfig(serverConfig)].unimplementedFailures = 0
 		return
 	}
 
@@ -226,9 +251,86 @@ func (a *authority) handleADSStreamFailure(serverConfig *ServerConfig, err error
 		}
 	}
 
+	// Having exhausted all available servers, check whether the failure means
+	// the server does not implement the ADS service at all. UNIMPLEMENTED
+	// with zero messages received means the client is talking to a server
+	// that cannot serve ADS, and retrying the stream on the same connection
+	// can never make progress (grpc/grpc-go #9663). After a few consecutive
+	// failures of this kind, tear down the channel and build a fresh one, so
+	// that the server address is re-resolved and the client can land on a
+	// real management server.
+	xc := a.xdsChannelConfigs[currentServerIdx]
+	if status.Code(err) == codes.Unimplemented {
+		xc.unimplementedFailures++
+		if xc.unimplementedFailures >= unimplementedFailuresToRebuildChannel {
+			xc.unimplementedFailures = 0
+			if a.rebuildChannelForServer(xc) {
+				// The new channel will retry the stream, so there is no need
+				// to report this failure to the watchers (mirrors fallback).
+				return
+			}
+		}
+	} else {
+		xc.unimplementedFailures = 0
+	}
+
 	// Having exhausted all available servers, we must notify watchers of the
 	// connectivity error - A71.
 	a.propagateConnectivityErrorToAllWatchers(err)
+}
+
+// rebuildChannelForServer tears down the xDS channel to the given server and
+// creates a fresh one in its place, re-subscribing to all existing resources.
+// This is the channel-level equivalent of falling back to another server, for
+// the case where there is no other server to fall back to and the current one
+// cannot serve ADS at all.
+//
+// It returns true if the channel was actually replaced by a new one. It
+// returns false if the channel could not be recreated, or if the channel is
+// still shared with other authorities and was therefore reused as-is; in the
+// latter case the caller reports the failure to the watchers as usual.
+//
+// Only executed in the context of a serializer callback.
+func (a *authority) rebuildChannelForServer(xc *xdsChannelWithConfig) bool {
+	if xc.channel == nil || xc.cleanup == nil {
+		return false
+	}
+	oldChannel := xc.channel
+	wasActive := a.activeXDSChannel == xc
+
+	// Release this authority's reference to the channel. The channel is only
+	// torn down once the last reference is released, so if other authorities
+	// are still using it, the re-acquire below reuses the same channel.
+	xc.cleanup()
+	xc.cleanup = nil
+	xc.channel = nil
+	if wasActive {
+		a.activeXDSChannel = nil
+	}
+
+	channel, cleanup, err := a.getChannelForADS(xc.serverConfig, a)
+	if err != nil {
+		a.logger.Errorf("Failed to recreate xDS channel for server %q: %v", xc.serverConfig, err)
+		return false
+	}
+	xc.channel = channel
+	xc.cleanup = cleanup
+	if wasActive {
+		a.activeXDSChannel = xc
+	}
+
+	// Subscribe to all existing resources from the new channel, mirroring
+	// fallbackToServer.
+	for typ, resources := range a.resources {
+		for name, state := range resources {
+			if a.logger.V(2) {
+				a.logger.Infof("Resubscribing to resource of type %q and name %q", typ.TypeName, name)
+			}
+			xc.channel.subscribe(typ, name)
+			state.xdsChannelConfigs[xc] = true
+		}
+	}
+	return channel != oldChannel
 }
 
 // propagateConnectivityErrorToAllWatchers propagates the given connection error
