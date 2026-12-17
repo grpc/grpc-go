@@ -31,6 +31,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -417,6 +418,81 @@ func (s) TestKeepaliveClientStaysHealthyWithResponsiveServer(t *testing.T) {
 
 	if err := checkForHealthyStream(client); err != nil {
 		t.Fatalf("Stream creation failed: %v", err)
+	}
+}
+
+// TestKeepaliveLastReadUsesMonotonicClock verifies that the client and server
+// transports record read activity for keepalive (lastRead) with the monotonic
+// clock, via monotonicNanos, and not with the wall clock. If lastRead followed
+// the wall clock, reads after the wall clock is stepped backwards would look
+// older than the last one checked by the keepalive loop, and keepalive would
+// close a healthy connection.
+func (s) TestKeepaliveLastReadUsesMonotonicClock(t *testing.T) {
+	serverConfig := &ServerConfig{BufferPool: mem.DefaultBufferPool()}
+	copts := ConnectOptions{
+		BufferPool: mem.DefaultBufferPool(),
+		// The client only tracks read activity when keepalive is enabled.
+		KeepaliveParams: keepalive.ClientParameters{Time: time.Hour},
+	}
+	server, client, cancel := setUpWithOptions(t, 0, serverConfig, normal, copts)
+	defer func() {
+		client.Close(fmt.Errorf("closed manually by test"))
+		server.stop()
+		cancel()
+	}()
+
+	ctx, ctxCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer ctxCancel()
+
+	// Wait for the server transport to be set up.
+	var st *http2Server
+	for {
+		server.mu.Lock()
+		for k := range server.conns {
+			var ok bool
+			if st, ok = k.(*http2Server); !ok {
+				server.mu.Unlock()
+				t.Fatalf("Server transport has type %T, want *http2Server", k)
+			}
+		}
+		server.mu.Unlock()
+		if st != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("Timed out waiting for the server transport to be set up")
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	tests := []struct {
+		name     string
+		lastRead *int64
+	}{
+		{name: "client", lastRead: &client.lastRead},
+		{name: "server", lastRead: &st.lastRead},
+	}
+	for _, test := range tests {
+		// lastRead is first set by the transport's reader once the connection
+		// preface is read, which can happen after the transport is returned.
+		var got int64
+		for {
+			if got = atomic.LoadInt64(test.lastRead); got != 0 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("Timed out waiting for the %s transport to record read activity", test.name)
+			case <-time.After(time.Millisecond):
+			}
+		}
+		// A value recorded with monotonicNanos can never be ahead of the
+		// current monotonicNanos. A wall-clock time.Now().UnixNano() value
+		// (~1.7e18) always is, since the monotonic base is the process start.
+		if now := monotonicNanos(); got < 0 || got > now {
+			t.Errorf("%s transport lastRead = %d, want in [0, %d] (monotonicNanos)", test.name, got, now)
+		}
 	}
 }
 
