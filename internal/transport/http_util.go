@@ -333,7 +333,9 @@ func (w *bufWriter) Write(b []byte) (int, error) {
 		return n, toIOError(err)
 	}
 	if w.bufHandle == nil {
-		w.bufHandle = w.pool.Get(w.batchSize)
+		// The buffer doesn't need to be initialized since only the bytes
+		// written to it are flushed.
+		w.bufHandle = w.pool.GetUninitialized(w.batchSize)
 	}
 	buf := *w.bufHandle
 	written := 0
@@ -606,7 +608,7 @@ func ioBufferPool(size int) *imem.SimpleBufferPool {
 	if ok {
 		return pool
 	}
-	pool = imem.NewDirtySimplePool()
+	pool = &imem.SimpleBufferPool{}
 	ioBufferPoolMap[size] = pool
 	return pool
 }

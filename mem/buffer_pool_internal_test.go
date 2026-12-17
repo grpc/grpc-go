@@ -22,18 +22,6 @@ import (
 	"testing"
 )
 
-var defaultBufferPoolSizeExponents = []uint8{
-	8,
-	12,
-	14, // 16KB (max HTTP/2 frame size used by gRPC)
-	15, // 32KB (default buffer size for io.Copy)
-	16, // 64KB
-	17, // 128KB
-	18, // 256KB
-	19, // 512KB
-	20, // 1MB
-}
-
 func TestNewBinaryTieredBufferPool_WordSize(t *testing.T) {
 	origUintSize := uintSize
 	defer func() { uintSize = origUintSize }()
@@ -75,16 +63,16 @@ func TestNewBinaryTieredBufferPool_WordSize(t *testing.T) {
 			uintSize = tt.wordSize
 			pool, err := NewBinaryTieredBufferPool(tt.exponents...)
 			if (err != nil) != tt.wantErr {
-				t.Fatalf("NewBinaryTieredBufferPool() error = %t, wantErr %t", err, tt.wantErr)
+				t.Fatalf("NewBinaryTieredBufferPool() error = %v, wantErr %t", err, tt.wantErr)
 			}
 			if err != nil {
 				return
 			}
 			if len(pool.exponentToNextLargestPoolMap) != tt.wordSize-1 {
-				t.Errorf("exponentToNextLargestPoolMap length = %d, want %d", len(pool.exponentToNextLargestPoolMap), tt.wordSize)
+				t.Errorf("exponentToNextLargestPoolMap length = %d, want %d", len(pool.exponentToNextLargestPoolMap), tt.wordSize-1)
 			}
 			if len(pool.exponentToPreviousLargestPoolMap) != tt.wordSize-1 {
-				t.Errorf("exponentToPreviousLargestPoolMap length = %d, want %d", len(pool.exponentToPreviousLargestPoolMap), tt.wordSize)
+				t.Errorf("exponentToPreviousLargestPoolMap length = %d, want %d", len(pool.exponentToPreviousLargestPoolMap), tt.wordSize-1)
 			}
 		})
 	}
@@ -154,12 +142,19 @@ func TestBinaryTieredBufferPool_GetZero(t *testing.T) {
 }
 
 type spyBufferPool struct {
-	getCalls []int
-	putCaps  []int
+	getCalls              []int
+	getUninitializedCalls []int
+	putCaps               []int
 }
 
 func (s *spyBufferPool) Get(length int) *[]byte {
 	s.getCalls = append(s.getCalls, length)
+	b := make([]byte, length)
+	return &b
+}
+
+func (s *spyBufferPool) GetUninitialized(length int) *[]byte {
+	s.getUninitializedCalls = append(s.getUninitializedCalls, length)
 	b := make([]byte, length)
 	return &b
 }
@@ -171,7 +166,7 @@ func (s *spyBufferPool) Put(buf *[]byte) {
 func TestMaxSizeBufferPool(t *testing.T) {
 	const maxSize = 1024
 	spy := &spyBufferPool{}
-	pool := NewMaxSizeBufferPool(spy, maxSize)
+	pool := newMaxSizeBufferPool(spy, maxSize)
 
 	getTests := []struct {
 		size       int
@@ -199,6 +194,19 @@ func TestMaxSizeBufferPool(t *testing.T) {
 		}
 		if !tt.wantPooled && cap(*buf) != tt.size {
 			t.Errorf("Get(%d) unpooled buffer capacity = %d, want %d", tt.size, cap(*buf), tt.size)
+		}
+
+		prevCalls = len(spy.getUninitializedCalls)
+		buf = pool.GetUninitialized(tt.size)
+		if len(*buf) != tt.size {
+			t.Errorf("GetUninitialized(%d) returned buffer with length %d, want %d", tt.size, len(*buf), tt.size)
+		}
+		gotPooled = len(spy.getUninitializedCalls) == prevCalls+1
+		if gotPooled != tt.wantPooled {
+			t.Errorf("GetUninitialized(%d) delegated to wrapped pool = %t, want %t", tt.size, gotPooled, tt.wantPooled)
+		}
+		if !tt.wantPooled && cap(*buf) != tt.size {
+			t.Errorf("GetUninitialized(%d) unpooled buffer capacity = %d, want %d", tt.size, cap(*buf), tt.size)
 		}
 	}
 
