@@ -156,28 +156,25 @@ const (
 var useNopBufferPool atomic.Bool
 
 type swappableBufferPool struct {
-	mem.BufferPool
+	mem.BufferPoolV2
 }
 
-func (p swappableBufferPool) Get(length int) *[]byte {
-	var pool mem.BufferPool
+func (p swappableBufferPool) GetUninitialized(length int) *[]byte {
 	if useNopBufferPool.Load() {
-		pool = mem.NopBufferPool{}
-	} else {
-		pool = p.BufferPool
+		return mem.NopBufferPool{}.GetUninitialized(length)
 	}
-	return pool.Get(length)
+	return p.BufferPoolV2.GetUninitialized(length)
 }
 
 func (p swappableBufferPool) Put(i *[]byte) {
 	if useNopBufferPool.Load() {
 		return
 	}
-	p.BufferPool.Put(i)
+	p.BufferPoolV2.Put(i)
 }
 
 func init() {
-	internal.SetDefaultBufferPool.(func(mem.BufferPool))(swappableBufferPool{mem.DefaultBufferPool()})
+	internal.SetDefaultBufferPool.(func(mem.BufferPoolV2))(swappableBufferPool{mem.DefaultBufferPoolV2()})
 }
 
 var (
