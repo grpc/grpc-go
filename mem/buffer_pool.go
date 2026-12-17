@@ -63,8 +63,8 @@ type BufferPool interface {
 
 	// Put returns a buffer to the pool.
 	//
-	// The provided pointer must hold a prefix of the buffer obtained via
-	// BufferPool.Get to ensure the buffer's entire capacity can be re-used.
+	// The provided pointer must hold a prefix of the buffer obtained from the
+	// pool to ensure the buffer's entire capacity can be re-used.
 	Put(*[]byte)
 }
 
@@ -192,16 +192,20 @@ type TieredBufferPool struct {
 // The contents of the buffer, up to its capacity, are unspecified and may
 // contain data from previous users of the buffer. Callers must write every byte
 // that they later read or expose to others.
+//
+// The returned buffer may be returned to the pool via Put.
 func (p *TieredBufferPool) GetUninitialized(length int) *[]byte {
 	return p.getPool(length).GetUninitialized(length)
 }
 
-// Get implements BufferPool.
+// Get implements BufferPool. The returned buffer's contents are zeroed.
 func (p *TieredBufferPool) Get(length int) *[]byte {
 	return p.getPool(length).Get(length)
 }
 
-// Put implements BufferPool.
+// Put implements BufferPool. The provided pointer must hold a prefix of the
+// buffer obtained from the pool via Get or GetUninitialized to ensure the
+// buffer's entire capacity can be re-used.
 func (p *TieredBufferPool) Put(buf *[]byte) {
 	p.getPool(cap(*buf)).Put(buf)
 }
@@ -303,11 +307,13 @@ type BinaryTieredBufferPool struct {
 // The contents of the buffer, up to its capacity, are unspecified and may
 // contain data from previous users of the buffer. Callers must write every byte
 // that they later read or expose to others.
+//
+// The returned buffer may be returned to the pool via Put.
 func (p *BinaryTieredBufferPool) GetUninitialized(length int) *[]byte {
 	return p.poolForGet(length).GetUninitialized(length)
 }
 
-// Get implements BufferPool.
+// Get implements BufferPool. The returned buffer's contents are zeroed.
 func (p *BinaryTieredBufferPool) Get(length int) *[]byte {
 	return p.poolForGet(length).Get(length)
 }
@@ -336,7 +342,9 @@ func (p *BinaryTieredBufferPool) poolForGet(size int) dualBufferPool {
 	return p.sizedPools[poolIdx]
 }
 
-// Put implements BufferPool.
+// Put implements BufferPool. The provided pointer must hold a prefix of the
+// buffer obtained from the pool via Get or GetUninitialized to ensure the
+// buffer's entire capacity can be re-used.
 func (p *BinaryTieredBufferPool) Put(buf *[]byte) {
 	// We pass the capacity of the buffer, and not the size of the buffer here.
 	// If we did the latter, all buffers would eventually move to the smallest
@@ -377,18 +385,20 @@ type NopBufferPool struct{}
 
 // GetUninitialized returns a newly allocated buffer with the specified length.
 // Since the buffer is always newly allocated, its contents are zeroed.
+//
+// The returned buffer may be passed to Put, which is a no-op.
 func (NopBufferPool) GetUninitialized(length int) *[]byte {
 	b := make([]byte, length)
 	return &b
 }
 
-// Get implements BufferPool.
+// Get implements BufferPool. The returned buffer's contents are zeroed.
 func (NopBufferPool) Get(length int) *[]byte {
 	b := make([]byte, length)
 	return &b
 }
 
-// Put implements BufferPool.
+// Put implements BufferPool. It is a no-op.
 func (NopBufferPool) Put(*[]byte) {}
 
 // maxSizeBufferPool wraps a buffer pool and enforces a maximum buffer size that

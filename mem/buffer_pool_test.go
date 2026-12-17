@@ -173,7 +173,7 @@ type dualBufferPool interface {
 // Tests that the concrete buffer pools in the mem package return buffers of the
 // requested length from GetUninitialized.
 func (s) TestBufferPool_GetUninitialized(t *testing.T) {
-	var poolSizes = []int{4, 8, 16, 32}
+	poolSizes := []int{4, 8, 16, 32}
 	binaryPool, err := mem.NewBinaryTieredBufferPool(2, 3, 4, 5)
 	if err != nil {
 		t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)

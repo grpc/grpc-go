@@ -52,13 +52,16 @@ type SimpleBufferPool struct {
 	pool sync.Pool
 }
 
-// Get returns a buffer with specified length from the pool.
+// Get returns a buffer with specified length from the pool, with its
+// contents zeroed.
 func (p *SimpleBufferPool) Get(size int) *[]byte {
 	return p.get(size, true)
 }
 
 // GetUninitialized returns a buffer with specified length from the pool. The
 // contents of the buffer are unspecified.
+//
+// The returned buffer may be returned to the pool via Put.
 func (p *SimpleBufferPool) GetUninitialized(size int) *[]byte {
 	return p.get(size, false)
 }
@@ -91,6 +94,10 @@ func (p *SimpleBufferPool) get(size int, zero bool) *[]byte {
 }
 
 // Put returns a buffer to the pool.
+//
+// The provided pointer must hold a prefix of the buffer obtained from the pool
+// via Get or GetUninitialized to ensure the buffer's entire capacity can be
+// re-used.
 func (p *SimpleBufferPool) Put(buf *[]byte) {
 	p.pool.Put(buf)
 }
