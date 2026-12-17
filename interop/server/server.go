@@ -42,6 +42,8 @@ import (
 )
 
 var (
+	// Keep these flags in sync with interop/otel/server/server.go; the interop
+	// driver runs that binary for all test cases when tracing is enabled.
 	useTLS     = flag.Bool("use_tls", false, "Connection uses TLS if true, else plain TCP")
 	useALTS    = flag.Bool("use_alts", false, "Connection uses ALTS if true (this option can only be used on GCP)")
 	altsHSAddr = flag.String("alts_handshaker_service_address", "", "ALTS handshaker gRPC service address")
