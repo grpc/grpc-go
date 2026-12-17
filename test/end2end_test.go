@@ -2072,9 +2072,6 @@ func testMaxMsgSizeServerAPI(t *testing.T, e env) {
 
 func (s) TestTap(t *testing.T) {
 	for _, e := range listTestEnv() {
-		if e.name == "handler-tls" {
-			continue
-		}
 		testTap(t, e)
 	}
 }
@@ -4027,7 +4024,10 @@ func (s) TestUnaryRPC_ClientCallSendMsgTwice(t *testing.T) {
 			return &testpb.SimpleResponse{}, nil
 		},
 	}
-	if err := ss.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
 	defer ss.Stop()
@@ -4060,12 +4060,148 @@ func (s) TestUnaryRPC_ClientCallSendMsgTwice(t *testing.T) {
 	}
 }
 
-// Tests the behavior for server-side streaming RPC when client misbehaves as Bidi-streaming
-// and sends multiple messages.
+// Tests the behavior for server-side streaming RPC when client misbehaves as
+// Bidi-streaming and sends multiple messages. The RPC should fail with Internal
+// error, regardless of whether the unary request cardinality check is enabled.
 func (s) TestServerStreaming_ClientSendsMultipleMessages(t *testing.T) {
-	// The initial call to recvMsg made by the generated code, will return the error.
-	ss := stubserver.StubServer{}
-	if err := ss.Start(nil); err != nil {
+	for _, enableUnaryCheck := range []bool{true, false} {
+		t.Run(fmt.Sprintf("EnableUnaryRequestCardinalityCheck=%v", enableUnaryCheck), func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.EnableUnaryRequestCardinalityCheck, enableUnaryCheck)
+			// The initial call to recvMsg made by the generated code, will return the error.
+			ss := stubserver.StubServer{}
+			if err := ss.Start(nil); err != nil {
+				t.Fatal("Error starting server:", err)
+			}
+			defer ss.Stop()
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			cc, err := grpc.NewClient(ss.Address, grpc.WithTransportCredentials(local.NewCredentials()))
+			if err != nil {
+				t.Fatalf("grpc.NewClient(%q) failed unexpectedly: %v", ss.Address, err)
+			}
+			defer cc.Close()
+
+			// Making the client bi-di to bypass the client side checks that stop a non-streaming client
+			// from sending multiple messages.
+			desc := &grpc.StreamDesc{
+				StreamName:    "StreamingOutputCall",
+				ServerStreams: true,
+				ClientStreams: true,
+			}
+
+			stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/StreamingOutputCall")
+			if err != nil {
+				t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
+			}
+
+			if err := stream.SendMsg(&testpb.Empty{}); err != nil {
+				t.Fatalf("stream.SendMsg() = %v, want <nil>", err)
+			}
+
+			if err := stream.SendMsg(&testpb.Empty{}); err != nil {
+				t.Fatalf("stream.SendMsg() = %v, want <nil>", err)
+			}
+
+			if err := stream.RecvMsg(&testpb.Empty{}); status.Code(err) != codes.Internal {
+				t.Errorf("stream.RecvMsg() = %v, want error %v", status.Code(err), codes.Internal)
+			}
+		})
+	}
+}
+
+// Tests that when the unary request cardinality check is disabled, a unary RPC
+// on which the client misbehaves as Bidi-streaming, sends multiple messages and
+// never half-closes the stream succeeds: the server invokes the handler with
+// the first message without waiting for the half-close, and the second message
+// is ignored.
+func (s) TestUnaryRPC_CardinalityCheckDisabled_ClientSendsMultipleMessages(t *testing.T) {
+	testutils.SetEnvConfig(t, &envconfig.EnableUnaryRequestCardinalityCheck, false)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	// The handler blocks until the client's second SendMsg call has returned,
+	// so that the second message is likely to reach the server before the
+	// RPC ends.
+	secondMsgSent := make(chan struct{})
+	ss := stubserver.StubServer{
+		UnaryCallF: func(_ context.Context, req *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			select {
+			case <-secondMsgSent:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			// Echo the request payload so the client can verify which
+			// message the handler was invoked with.
+			return &testpb.SimpleResponse{Payload: req.GetPayload()}, nil
+		},
+	}
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
+		t.Fatal("Error starting server:", err)
+	}
+	defer ss.Stop()
+
+	cc, err := grpc.NewClient(ss.Address, grpc.WithTransportCredentials(local.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) failed unexpectedly: %v", ss.Address, err)
+	}
+	defer cc.Close()
+
+	// Making the client bi-di to bypass the client side checks that stop a
+	// unary client from sending multiple messages and that half-close the
+	// stream after the first message.
+	desc := &grpc.StreamDesc{
+		StreamName:    "UnaryCall",
+		ServerStreams: true,
+		ClientStreams: true,
+	}
+	stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/UnaryCall")
+	if err != nil {
+		t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
+	}
+
+	firstReq := &testpb.SimpleRequest{Payload: &testpb.Payload{Body: []byte("first")}}
+	secondReq := &testpb.SimpleRequest{Payload: &testpb.Payload{Body: []byte("second")}}
+	if err := stream.SendMsg(firstReq); err != nil {
+		t.Fatalf("stream.SendMsg(%v) = %v, want <nil>", firstReq, err)
+	}
+	if err := stream.SendMsg(secondReq); err != nil {
+		t.Fatalf("stream.SendMsg(%v) = %v, want <nil>", secondReq, err)
+	}
+	close(secondMsgSent)
+
+	// The client never calls CloseSend. Receiving the response means the
+	// server invoked the handler without waiting for the half-close, and the
+	// echoed payload shows that the handler got the first message.
+	resp := &testpb.SimpleResponse{}
+	if err := stream.RecvMsg(resp); err != nil {
+		t.Fatalf("stream.RecvMsg() = %v, want <nil>", err)
+	}
+	if got, want := string(resp.GetPayload().GetBody()), "first"; got != want {
+		t.Errorf("Response payload = %q, want %q", got, want)
+	}
+	if err := stream.RecvMsg(&testpb.SimpleResponse{}); err != io.EOF {
+		t.Errorf("stream.RecvMsg() = %v, want %v", err, io.EOF)
+	}
+}
+
+// Tests that when the unary request cardinality check is enabled, a unary RPC
+// on which the client misbehaves as Bidi-streaming and sends multiple messages
+// fails with Internal error.
+func (s) TestUnaryRPC_CardinalityCheckEnabled_ClientSendsMultipleMessages(t *testing.T) {
+	testutils.SetEnvConfig(t, &envconfig.EnableUnaryRequestCardinalityCheck, true)
+	ss := stubserver.StubServer{
+		UnaryCallF: func(context.Context, *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			return &testpb.SimpleResponse{}, nil
+		},
+	}
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatal("Error starting server:", err)
 	}
 	defer ss.Stop()
@@ -4078,29 +4214,134 @@ func (s) TestServerStreaming_ClientSendsMultipleMessages(t *testing.T) {
 	}
 	defer cc.Close()
 
-	// Making the client bi-di to bypass the client side checks that stop a non-streaming client
-	// from sending multiple messages.
+	// Making the client bi-di to bypass the client side checks that stop a
+	// unary client from sending multiple messages.
 	desc := &grpc.StreamDesc{
-		StreamName:    "StreamingOutputCall",
+		StreamName:    "UnaryCall",
 		ServerStreams: true,
 		ClientStreams: true,
 	}
-
-	stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/StreamingOutputCall")
+	stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/UnaryCall")
 	if err != nil {
 		t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
 	}
 
-	if err := stream.SendMsg(&testpb.Empty{}); err != nil {
-		t.Errorf("stream.SendMsg() = %v, want <nil>", err)
+	if err := stream.SendMsg(&testpb.SimpleRequest{}); err != nil {
+		t.Fatalf("stream.SendMsg() = %v, want <nil>", err)
+	}
+	if err := stream.SendMsg(&testpb.SimpleRequest{}); err != nil {
+		t.Fatalf("stream.SendMsg() = %v, want <nil>", err)
 	}
 
-	if err := stream.SendMsg(&testpb.Empty{}); err != nil {
-		t.Errorf("stream.SendMsg() = %v, want <nil>", err)
-	}
-
-	if err := stream.RecvMsg(&testpb.Empty{}); status.Code(err) != codes.Internal {
+	// If the handler had been invoked, the RPC would have succeeded.
+	if err := stream.RecvMsg(&testpb.SimpleResponse{}); status.Code(err) != codes.Internal {
 		t.Errorf("stream.RecvMsg() = %v, want error %v", status.Code(err), codes.Internal)
+	}
+}
+
+// Tests that when the unary request cardinality check is enabled, the server
+// does not invoke the handler of a unary RPC until the client half-closes the
+// stream.
+func (s) TestUnaryRPC_CardinalityCheckEnabled_ServerWaitsForClientHalfClose(t *testing.T) {
+	testutils.SetEnvConfig(t, &envconfig.EnableUnaryRequestCardinalityCheck, true)
+	// Buffered so that the handler never blocks if the test has already failed.
+	handlerCalled := make(chan struct{}, 1)
+	ss := stubserver.StubServer{
+		UnaryCallF: func(context.Context, *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			handlerCalled <- struct{}{}
+			return &testpb.SimpleResponse{}, nil
+		},
+	}
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := ss.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
+		t.Fatal("Error starting server:", err)
+	}
+	defer ss.Stop()
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	cc, err := grpc.NewClient(ss.Address, grpc.WithTransportCredentials(local.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient(%q) failed unexpectedly: %v", ss.Address, err)
+	}
+	defer cc.Close()
+
+	// Making the client bi-di to bypass the client side check that half-closes
+	// a unary stream after the first message.
+	desc := &grpc.StreamDesc{
+		StreamName:    "UnaryCall",
+		ServerStreams: true,
+		ClientStreams: true,
+	}
+	stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/UnaryCall")
+	if err != nil {
+		t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
+	}
+
+	if err := stream.SendMsg(&testpb.SimpleRequest{}); err != nil {
+		t.Fatalf("stream.SendMsg() = %v, want <nil>", err)
+	}
+	select {
+	case <-handlerCalled:
+		t.Fatal("Unary handler called before the client half-closed the stream")
+	case <-time.After(defaultTestShortTimeout):
+	}
+
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("stream.CloseSend() = %v, want <nil>", err)
+	}
+	if err := stream.RecvMsg(&testpb.SimpleResponse{}); err != nil {
+		t.Fatalf("stream.RecvMsg() = %v, want <nil>", err)
+	}
+	if err := stream.RecvMsg(&testpb.SimpleResponse{}); err != io.EOF {
+		t.Errorf("stream.RecvMsg() = %v, want %v", err, io.EOF)
+	}
+}
+
+// Tests the behavior for unary RPC when client sends zero request messages.
+// The RPC should fail with Internal error, regardless of whether the unary
+// request cardinality check is enabled.
+func (s) TestUnaryRPC_ClientSendsZeroRequests(t *testing.T) {
+	for _, enableUnaryCheck := range []bool{true, false} {
+		t.Run(fmt.Sprintf("EnableUnaryRequestCardinalityCheck=%v", enableUnaryCheck), func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.EnableUnaryRequestCardinalityCheck, enableUnaryCheck)
+			ss := stubserver.StubServer{
+				UnaryCallF: func(context.Context, *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+					return &testpb.SimpleResponse{}, nil
+				},
+			}
+			if err := ss.Start(nil); err != nil {
+				t.Fatal("Error starting server:", err)
+			}
+			defer ss.Stop()
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			cc, err := grpc.NewClient(ss.Address, grpc.WithTransportCredentials(local.NewCredentials()))
+			if err != nil {
+				t.Fatalf("grpc.NewClient(%q) failed unexpectedly: %v", ss.Address, err)
+			}
+			defer cc.Close()
+
+			desc := &grpc.StreamDesc{
+				StreamName:    "UnaryCall",
+				ServerStreams: false,
+				ClientStreams: false,
+			}
+			stream, err := cc.NewStream(ctx, desc, "/grpc.testing.TestService/UnaryCall")
+			if err != nil {
+				t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
+			}
+
+			if err := stream.CloseSend(); err != nil {
+				t.Fatalf("stream.CloseSend() = %v, want <nil>", err)
+			}
+			if err := stream.RecvMsg(&testpb.SimpleResponse{}); status.Code(err) != codes.Internal {
+				t.Errorf("stream.RecvMsg() = %v, want error %v", err, codes.Internal)
+			}
+		})
 	}
 }
 
@@ -4162,9 +4403,10 @@ func (s) TestServerStreaming_ServerRecvZeroRequests(t *testing.T) {
 	}
 }
 
-// Tests the behavior of client for server-side streaming RPC when client sends zero request messages.
+// Tests the behavior for server-side streaming RPC when client sends zero
+// request messages. CloseSend always returns nil, and the RPC should fail with
+// Internal error when the client calls RecvMsg.
 func (s) TestServerStreaming_ClientSendsZeroRequests(t *testing.T) {
-	t.Skip("blocked on i/7286")
 	// The initial call to recvMsg made by the generated code, will return the error.
 	ss := stubserver.StubServer{}
 	if err := ss.Start(nil); err != nil {
@@ -4191,8 +4433,11 @@ func (s) TestServerStreaming_ClientSendsZeroRequests(t *testing.T) {
 		t.Fatalf("cc.NewStream() failed unexpectedly: %v", err)
 	}
 
-	if err := stream.CloseSend(); status.Code(err) != codes.Internal {
-		t.Errorf("stream.CloseSend() = %v, want error %v", status.Code(err), codes.Internal)
+	if err := stream.CloseSend(); err != nil {
+		t.Fatalf("stream.CloseSend() = %v, want <nil>", err)
+	}
+	if err := stream.RecvMsg(&testpb.Empty{}); status.Code(err) != codes.Internal {
+		t.Errorf("stream.RecvMsg() = %v, want error %v", err, codes.Internal)
 	}
 }
 
@@ -5223,7 +5468,10 @@ func (s) TestUnaryProxyDoesNotForwardMetadata(t *testing.T) {
 			return &testpb.Empty{}, nil
 		},
 	}
-	if err := endpoint.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := endpoint.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatalf("Error starting endpoint server: %v", err)
 	}
 	defer endpoint.Stop()
@@ -5238,7 +5486,10 @@ func (s) TestUnaryProxyDoesNotForwardMetadata(t *testing.T) {
 			return endpoint.Client.EmptyCall(ctx, in)
 		},
 	}
-	if err := proxy.Start(nil); err != nil {
+	// Wait for handlers on Stop, so that their reads of
+	// envconfig.EnableUnaryRequestCardinalityCheck happen before tests that
+	// modify it with testutils.SetEnvConfig.
+	if err := proxy.Start([]grpc.ServerOption{grpc.WaitForHandlers(true)}); err != nil {
 		t.Fatalf("Error starting proxy server: %v", err)
 	}
 	defer proxy.Stop()
@@ -5416,6 +5667,71 @@ func (s) TestTapTimeout(t *testing.T) {
 		}
 	}
 
+}
+
+// Tests that when an RPC is rejected before it reaches the handler, either
+// because the InTapHandle returns an error or because it returns a context that
+// is already done, the server cancels the stream context that it created for
+// the RPC. Otherwise, the context and its deadline timer stay alive until the
+// client-specified deadline expires, long after the RPC has completed.
+func (s) TestTapRejectionCancelsStreamContext(t *testing.T) {
+	tests := []struct {
+		name       string
+		tapHandler func(ctx context.Context) (context.Context, error)
+		wantCode   codes.Code
+	}{
+		{
+			name: "tap_handler_returns_error",
+			tapHandler: func(context.Context) (context.Context, error) {
+				return nil, status.Error(codes.PermissionDenied, "rejected by tap handler")
+			},
+			wantCode: codes.PermissionDenied,
+		},
+		{
+			name: "tap_handler_returns_done_context",
+			tapHandler: func(ctx context.Context) (context.Context, error) {
+				doneCtx, cancel := context.WithCancel(ctx)
+				cancel()
+				return doneCtx, nil
+			},
+			wantCode: codes.DeadlineExceeded,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var streamCtx context.Context
+			tapHandler := func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+				streamCtx = ctx
+				return test.tapHandler(ctx)
+			}
+			ss := stubserver.StartTestService(t, nil, grpc.InTapHandle(tapHandler))
+			defer ss.Stop()
+			if err := ss.StartClient(); err != nil {
+				t.Fatalf("ss.StartClient() failed: %v", err)
+			}
+
+			// Use an RPC deadline longer than the wait below, so that the stream
+			// context can only be done in time if the server cancels it.
+			rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 3*defaultTestTimeout)
+			defer rpcCancel()
+			if _, err := ss.Client.EmptyCall(rpcCtx, &testpb.Empty{}); status.Code(err) != test.wantCode {
+				t.Fatalf("EmptyCall() returned error %v; want code %v", err, test.wantCode)
+			}
+
+			// The tap handler set streamCtx before the RPC failed with the status
+			// that the tap handler produced.
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			select {
+			case <-streamCtx.Done():
+			case <-ctx.Done():
+				t.Fatal("Timeout waiting for the server to cancel the stream context of the rejected RPC")
+			}
+			if err := streamCtx.Err(); err != context.Canceled {
+				t.Fatalf("Stream context error = %v; want %v", err, context.Canceled)
+			}
+		})
+	}
 }
 
 func (s) TestClientWriteFailsAfterServerClosesStream(t *testing.T) {
@@ -7511,5 +7827,144 @@ func (s) TestEnable8KBDefaultHeaderListSize_ServerSendsLargeHeaders(t *testing.T
 				t.Fatalf("EmptyCall() failed with code: %v, want: %v; full error: %v", got, tc.wantCode, err)
 			}
 		})
+	}
+}
+
+// rpcEndStatsHandler signals done once the server-side RPC handler has called
+// WriteStatus (which invokes finishStream and sets s.state = streamDone) and
+// exited processRPC.
+type rpcEndStatsHandler struct {
+	done *grpcsync.Event
+}
+
+func (h *rpcEndStatsHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (h *rpcEndStatsHandler) HandleRPC(_ context.Context, rs stats.RPCStats) {
+	if _, ok := rs.(*stats.End); ok {
+		h.done.Fire()
+	}
+}
+
+func (h *rpcEndStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (h *rpcEndStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
+
+// readNextNonControlFrame reads the next HTTP/2 frame from st, skipping flow
+// control WINDOW_UPDATE frames and server-initiated (non-ACK) PING frames.
+func readNextNonControlFrame(st *serverTester) (http2.Frame, error) {
+	for {
+		f, err := st.readFrame()
+		if err != nil {
+			return nil, err
+		}
+		switch f := f.(type) {
+		case *http2.WindowUpdateFrame:
+			continue
+		case *http2.PingFrame:
+			if !f.IsAck() {
+				continue
+			}
+			return f, nil
+		default:
+			return f, nil
+		}
+	}
+}
+
+// Test verifies that a second DATA+END_STREAM frame sent on a stream that
+// has already transitioned to streamDone (while still in activeStreams due
+// to zero peer flow-control window) does not panic the server's HandleStreams
+// reader goroutine via a nil mem.Buffer Free() in recvBuffer.put().
+func (s) TestDataFrameAfterStreamDone(t *testing.T) {
+	lis, err := testutils.LocalTCPListener()
+	if err != nil {
+		t.Fatalf("Failed to create listener: %v", err)
+	}
+	defer lis.Close()
+
+	sh := &rpcEndStatsHandler{done: grpcsync.NewEvent()}
+	srv := grpc.NewServer(grpc.StatsHandler(sh))
+	healthgrpc.RegisterHealthServer(srv, health.NewServer())
+	go srv.Serve(lis)
+	defer srv.Stop()
+
+	conn, err := net.DialTimeout("tcp", lis.Addr().String(), defaultTestTimeout)
+	if err != nil {
+		t.Fatalf("Failed to dial server: %v", err)
+	}
+	defer conn.Close()
+
+	st := newServerTesterFromConn(t, conn)
+	// Advertise SETTINGS_INITIAL_WINDOW_SIZE = 0 so the unary response DATA
+	// frame and trailing HEADERS (cleanupStream) remain buffered in
+	// loopyWriter, keeping Stream in t.activeStreams after finishStream sets
+	// s.state = streamDone.
+	st.greetWithSettings(http2.Setting{
+		ID:  http2.SettingInitialWindowSize,
+		Val: 0,
+	})
+
+	// Open Stream 1 with initial HEADERS (EndStream=false) to invoke the
+	// unary Health/Check handler on the server.
+	st.writeHeaders(http2.HeadersFrameParam{
+		StreamID: 1,
+		BlockFragment: st.encodeHeader(
+			":method", "POST",
+			":path", "/grpc.health.v1.Health/Check",
+			":scheme", "http",
+			":authority", "localhost",
+			"content-type", "application/grpc",
+			"te", "trailers",
+		),
+		EndStream:  false,
+		EndHeaders: true,
+	})
+
+	// Send an empty request message (a 5-byte gRPC Length-Prefixed-Message
+	// header: Compressed-Flag=0, Message-Length=0) with EndStream=true. The
+	// message lets the unary handler run and produce a response DATA frame;
+	// EndStream half-closes the client side, setting s.buf.err = io.EOF and
+	// moving the server stream from streamActive to streamReadDone.
+	st.writeData(1, true, []byte{0, 0, 0, 0, 0})
+
+	// Read the server's initial response HEADERS frame.
+	f, err := readNextNonControlFrame(st)
+	if err != nil {
+		t.Fatalf("Error reading response HEADERS frame from server: %v", err)
+	}
+	if f.Header().Type != http2.FrameHeaders {
+		t.Fatalf("Received frame %v; want response HEADERS frame", f)
+	}
+
+	// Wait for the server's unary handler to finish, call finishStream
+	// (transitioning s.state from streamReadDone to streamDone), and exit.
+	select {
+	case <-sh.done.Done():
+	case <-time.After(defaultTestTimeout):
+		t.Fatal("Timed out waiting for server unary handler to finish stream")
+	}
+
+	// Send a second DATA frame with EndStream=true on the same stream now that
+	// its state is streamDone (while still present in t.activeStreams).
+	// This triggers a second s.write(recvMsg{err: io.EOF}) with a nil buffer
+	// into recvBuffer.put() when b.err is already non-nil.
+	st.writeData(1, true, nil)
+
+	// Send a PING frame after the second DATA frame and verify the server's
+	// HandleStreams reader goroutine did not panic and replies with PING ACK.
+	pingData := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
+	if err := st.fr.WritePing(false, pingData); err != nil {
+		t.Fatalf("Error writing PING frame: %v", err)
+	}
+	f, err = readNextNonControlFrame(st)
+	if err != nil {
+		t.Fatalf("Error reading PING ACK frame from server: %v", err)
+	}
+	if pf, ok := f.(*http2.PingFrame); !ok || !pf.IsAck() || pf.Data != pingData {
+		t.Fatalf("Received frame %v; want PING ACK with data %v", f, pingData)
 	}
 }

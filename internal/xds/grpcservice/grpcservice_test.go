@@ -125,6 +125,12 @@ func googleGrpcService(target string, channelPlugins, callPlugins []*anypb.Any, 
 	}
 }
 
+// withInitialMetadata sets the initial metadata of gs and returns it.
+func withInitialMetadata(gs *v3corepb.GrpcService, headers ...*v3corepb.HeaderValue) *v3corepb.GrpcService {
+	gs.InitialMetadata = headers
+	return gs
+}
+
 // protoIdentity returns the identity of a proto plugin config.
 func protoIdentity(a *anypb.Any) xdscreds.Identity {
 	return xdscreds.Identity{Type: a.GetTypeUrl(), Data: a.GetValue()}
@@ -148,6 +154,13 @@ func (s) TestParse(t *testing.T) {
 	tokenPlugin := accessTokenPlugin(t, "test-token")
 	unsupportedCallPlugin := &anypb.Any{TypeUrl: "type.googleapis.com/unsupported.CallCredentials"}
 	allowedInsecure := `{"dns:///my-service:443":{"channel_creds":[{"type":"insecure"}]}}`
+	headers := []*v3corepb.HeaderValue{
+		{Key: "key-b", Value: "b"},
+		// raw_value takes precedence over the legacy value field.
+		{Key: "key-a", Value: "legacy", RawValue: []byte("raw-a")},
+	}
+	invalidHeader := &v3corepb.HeaderValue{Key: "grpc-key", Value: "v"}
+	invalidBinHeader := &v3corepb.HeaderValue{Key: "key-bin", Value: "not base64!"}
 
 	tests := []struct {
 		name   string
@@ -174,8 +187,8 @@ func (s) TestParse(t *testing.T) {
 			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(xdsWithInsecureFallback), nil)},
 		},
 		{
-			// Call-creds plugins of unsupported types are skipped, while
-			// supported ones are built in order.
+			// Call-creds plugins of unsupported types are skipped,
+			// while supported ones are built in order.
 			name:   "trusted_with_call_creds",
 			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, []*anypb.Any{tokenPlugin, unsupportedCallPlugin}, nil),
 			sc:     trustedServerConfig(t),
@@ -208,8 +221,9 @@ func (s) TestParse(t *testing.T) {
 			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)},
 		},
 		{
-			// The proto's call-creds plugins are ignored along with its
-			// channel-creds plugins: the allowlist's call creds are used.
+			// The proto's call-creds plugins are ignored along with
+			// its channel-creds plugins: the allowlist's call creds
+			// are used.
 			name:   "untrusted_allowlisted_uses_allowlist_call_creds",
 			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, []*anypb.Any{tokenPlugin}, nil),
 			sc:     untrustedServerConfig(t),
@@ -219,8 +233,9 @@ func (s) TestParse(t *testing.T) {
 				ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil),
 				CallCredentials: []*xdscreds.CallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{
 					Type: "jwt_token_file",
-					// Bootstrap parsing normalizes the configuration JSON
-					// via json.Indent, and the identity carries the
+					// Bootstrap parsing normalizes the
+					// configuration JSON via json.Indent,
+					// and the identity carries the
 					// normalized bytes.
 					Data: json.RawMessage("{\n\"jwt_token_file\": \"/tokens/token\"\n}"),
 				}, nil)},
@@ -259,6 +274,19 @@ func (s) TestParse(t *testing.T) {
 			},
 		},
 		{
+			// Unlike initial metadata and credentials, the timeout
+			// does not depend on trust.
+			name:   "untrusted_timeout_honored",
+			gs:     googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, durationpb.New(10*time.Second)),
+			sc:     untrustedServerConfig(t),
+			config: bootstrapConfig(t, allowedInsecure),
+			want: &Config{
+				TargetURI:          target,
+				Timeout:            10 * time.Second,
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil),
+			},
+		},
+		{
 			name:    "zero_timeout_rejected",
 			gs:      googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, durationpb.New(0)),
 			sc:      trustedServerConfig(t),
@@ -266,16 +294,15 @@ func (s) TestParse(t *testing.T) {
 			wantErr: "timeout must be strictly positive",
 		},
 		{
-			name: "initial_metadata",
-			gs: func() *v3corepb.GrpcService {
-				gs := googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil)
-				gs.InitialMetadata = []*v3corepb.HeaderValue{
-					{Key: "key-b", Value: "b"},
-					// raw_value takes precedence over the legacy value field.
-					{Key: "key-a", Value: "legacy", RawValue: []byte("raw-a")},
-				}
-				return gs
-			}(),
+			name:    "untrusted_zero_timeout_rejected",
+			gs:      googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, durationpb.New(0)),
+			sc:      untrustedServerConfig(t),
+			config:  bootstrapConfig(t, allowedInsecure),
+			wantErr: "timeout must be strictly positive",
+		},
+		{
+			name:   "trusted_initial_metadata",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), headers...),
 			sc:     trustedServerConfig(t),
 			config: bootstrapConfig(t, "{}"),
 			want: &Config{
@@ -283,6 +310,213 @@ func (s) TestParse(t *testing.T) {
 				InitialMetadata:    metadata.MD{"key-b": {"b"}, "key-a": {"raw-a"}},
 				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
 			},
+		},
+		{
+			// A binary header value in the string value field is base64
+			// encoded; it must be decoded so the metadata carries the
+			// raw bytes the transport expects to encode onto the wire.
+			name:   "initial_metadata_bin_header_base64_decoded",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8="}),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"data-bin": {"hello"}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			name:   "initial_metadata_bin_header_unpadded_base64_decoded",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8"}),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"data-bin": {"hello"}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			// Per gRFC A102, raw_value takes precedence over value, and
+			// binary header values are base64-encoded whichever field
+			// carries them.
+			name:   "initial_metadata_bin_header_raw_value_base64_decoded",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "d29ybGQ=", RawValue: []byte("aGVsbG8=")}),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"data-bin": {"hello"}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			name:    "initial_metadata_bin_header_raw_value_invalid_base64",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", RawValue: []byte("!!!")}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// A header must set either value or raw_value.
+			name:    "initial_metadata_no_value_set",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key-a"}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "either value or raw_value must be set",
+		},
+		{
+			name:    "initial_metadata_bin_header_invalid_base64",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "!!!"}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// Only the values of binary headers are base64-decoded.
+			name: "initial_metadata_non_bin_header_not_decoded",
+			gs: withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil),
+				&v3corepb.HeaderValue{Key: "key-a", Value: "aGVsbG8="},
+				&v3corepb.HeaderValue{Key: "robin", Value: "aGVsbG8="},
+			),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"key-a": {"aGVsbG8="}, "robin": {"aGVsbG8="}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			// An invalid raw_value is an error, not a fallback to value.
+			name:    "initial_metadata_bin_header_invalid_raw_value_valid_value",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8=", RawValue: []byte("!!!")}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// The length limit applies to the value as it appears in the
+			// proto, i.e. before base64 decoding: this value decodes to
+			// 24579 bytes, but is 32772 bytes long when encoded.
+			name:    "initial_metadata_bin_header_too_long_before_decoding",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", RawValue: []byte(strings.Repeat("A", maxHeaderValueLen+4))}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "exceeds maximum allowed length",
+		},
+		{
+			// Base64 with incorrect padding is rejected.
+			name:    "initial_metadata_bin_header_wrong_padding",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "AP8=="}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// The URL-safe base64 alphabet is rejected.
+			name:    "initial_metadata_bin_header_url_safe_alphabet",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "data-bin", Value: "AP8-_w"}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid base64",
+		},
+		{
+			// Repeated binary headers are decoded and keep their order.
+			name: "initial_metadata_repeated_bin_header",
+			gs: withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil),
+				&v3corepb.HeaderValue{Key: "data-bin", Value: "aGVsbG8="},
+				&v3corepb.HeaderValue{Key: "data-bin", RawValue: []byte("d29ybGQ")},
+			),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"data-bin": {"hello", "world"}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			// A 32 KiB value is accepted through the exported Parse API.
+			name:   "initial_metadata_value_at_32k_accepted",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key", Value: strings.Repeat("a", maxHeaderValueLen)}),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"key": {strings.Repeat("a", maxHeaderValueLen)}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			name:    "initial_metadata_value_over_32k_rejected",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key", Value: strings.Repeat("a", maxHeaderValueLen+1)}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: fmt.Sprintf("header value exceeds maximum allowed length of %d", maxHeaderValueLen),
+		},
+		{
+			name:   "initial_metadata_key_at_32k_accepted",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: strings.Repeat("a", maxHeaderKeyLen), Value: "v"}),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{strings.Repeat("a", maxHeaderKeyLen): {"v"}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			name:    "initial_metadata_key_over_32k_rejected",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: strings.Repeat("a", maxHeaderKeyLen+1), Value: "v"}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: fmt.Sprintf("header key exceeds maximum allowed length of %d", maxHeaderKeyLen),
+		},
+		{
+			// raw_value takes precedence over the legacy value field, and is
+			// subject to the same 32 KiB limit. A non-binary key is used so
+			// the value is not base64-decoded on the way through.
+			name:   "initial_metadata_raw_value_at_32k_accepted",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key", RawValue: []byte(strings.Repeat("a", maxHeaderValueLen))}),
+			sc:     trustedServerConfig(t),
+			config: bootstrapConfig(t, "{}"),
+			want: &Config{
+				TargetURI:          target,
+				InitialMetadata:    metadata.MD{"key": {strings.Repeat("a", maxHeaderValueLen)}},
+				ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil),
+			},
+		},
+		{
+			name:    "initial_metadata_raw_value_over_32k_rejected",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), &v3corepb.HeaderValue{Key: "key-bin", RawValue: []byte(strings.Repeat("a", maxHeaderValueLen+1))}),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: fmt.Sprintf("header value exceeds maximum allowed length of %d", maxHeaderValueLen),
+		},
+		{
+			name:    "trusted_invalid_initial_metadata",
+			gs:      withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), invalidHeader),
+			sc:      trustedServerConfig(t),
+			config:  bootstrapConfig(t, "{}"),
+			wantErr: "invalid header key",
+		},
+		{
+			// The proto's initial metadata is ignored along with
+			// its credentials.
+			name:   "untrusted_initial_metadata_ignored",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), headers...),
+			sc:     untrustedServerConfig(t),
+			config: bootstrapConfig(t, allowedInsecure),
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)},
+		},
+		{
+			// Ignored initial metadata is not validated.
+			name:   "untrusted_invalid_initial_metadata_ignored",
+			gs:     withInitialMetadata(googleGrpcService(target, []*anypb.Any{insecurePlugin}, nil, nil), invalidHeader, invalidBinHeader),
+			sc:     untrustedServerConfig(t),
+			config: bootstrapConfig(t, allowedInsecure),
+			want:   &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)},
 		},
 	}
 
@@ -298,9 +532,9 @@ func (s) TestParse(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse() returned unexpected error: %v", err)
 			}
-			// The cmp.Diff below compares credentials by identity only, so it
-			// cannot tell a built credential from a nil one; verify the
-			// credentials were built.
+			// The cmp.Diff below compares credentials by identity
+			// only, so it cannot tell a built credential from a nil
+			// one; verify the credentials were built.
 			if got.ChannelCredentials.Bundle() == nil {
 				t.Error("Parse() returned channel credentials without a built bundle")
 			}
@@ -403,10 +637,12 @@ func (s) TestConfigDialTLS(t *testing.T) {
 	}
 }
 
-func (s) TestConfigEqual(t *testing.T) {
+func (s) TestConfigEqualAndKey(t *testing.T) {
 	insecurePlugin := &anypb.Any{TypeUrl: insecureCredsTypeURL}
 	protoInsecure := xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil)
 	jsonInsecure := xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)
+	callCredA := xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-a")}, nil)
+	callCredB := xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-b")}, nil)
 
 	tests := []struct {
 		name string
@@ -415,8 +651,26 @@ func (s) TestConfigEqual(t *testing.T) {
 	}{
 		{
 			name: "equal",
-			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, Timeout: 1, InitialMetadata: metadata.Pairs("k", "v")},
-			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil), Timeout: 1, InitialMetadata: metadata.Pairs("k", "v")},
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, Timeout: 1, InitialMetadata: metadata.Pairs("k", "v"), CallCredentials: []*xdscreds.CallCreds{callCredA}},
+			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, protoIdentity(insecurePlugin), nil), Timeout: 1, InitialMetadata: metadata.Pairs("k", "v"), CallCredentials: []*xdscreds.CallCreds{xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token", Data: []byte("token-a")}, nil)}},
+			want: true,
+		},
+		{
+			name: "equal_nil_and_empty_identity_data",
+			a:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure", Data: nil}, nil)},
+			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure", Data: []byte{}}, nil)},
+			want: true,
+		},
+		{
+			name: "equal_nil_and_empty_metadata_and_call_creds",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: nil, CallCredentials: nil},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.MD{}, CallCredentials: []*xdscreds.CallCreds{}},
+			want: true,
+		},
+		{
+			name: "equal_multiple_metadata_keys",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.Pairs("k1", "v1", "k2", "v2", "k1", "v3")},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.Pairs("k2", "v2", "k1", "v1", "k1", "v3")},
 			want: true,
 		},
 		{
@@ -432,6 +686,26 @@ func (s) TestConfigEqual(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "different_initial_metadata_value_order",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.Pairs("k", "v1", "k", "v2")},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.Pairs("k", "v2", "k", "v1")},
+			want: false,
+		},
+		{
+			name: "equal_nil_and_empty_metadata_values",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.MD{"k": nil}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.MD{"k": {}}},
+			want: true,
+		},
+		{
+			// Both values are invalid UTF-8: encoding them as JSON strings
+			// would map both to "\ufffd\u0001".
+			name: "different_binary_metadata_invalid_utf8",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.Pairs("k-bin", "\x80\x01")},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, InitialMetadata: metadata.Pairs("k-bin", "\x81\x01")},
+			want: false,
+		},
+		{
 			name: "different_targets",
 			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure},
 			b:    &Config{TargetURI: "dns:///other:443", ChannelCredentials: protoInsecure},
@@ -444,11 +718,27 @@ func (s) TestConfigEqual(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "different_channel_creds_data",
+			a:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: []byte("a")}, nil)},
+			b:    &Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "tls", Data: []byte("b")}, nil)},
+			want: false,
+		},
+		{
 			name: "different_call_creds",
 			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure},
-			b: &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{
-				xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token"}, nil),
-			}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredA}},
+			want: false,
+		},
+		{
+			name: "different_call_creds_data",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredA}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredB}},
+			want: false,
+		},
+		{
+			name: "different_call_creds_order",
+			a:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredA, callCredB}},
+			b:    &Config{TargetURI: target, ChannelCredentials: protoInsecure, CallCredentials: []*xdscreds.CallCreds{callCredB, callCredA}},
 			want: false,
 		},
 	}
@@ -456,6 +746,10 @@ func (s) TestConfigEqual(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if got := test.a.Equal(test.b); got != test.want {
 				t.Errorf("Equal() = %v, want %v", got, test.want)
+			}
+			keyA, keyB := test.a.Key(), test.b.Key()
+			if got := (keyA == keyB); got != test.want {
+				t.Errorf("Key() equality = %v (a.Key() = %q, b.Key() = %q), want %v", got, keyA, keyB, test.want)
 			}
 		})
 	}

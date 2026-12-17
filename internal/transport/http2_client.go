@@ -65,6 +65,13 @@ var clientConnectionCounter uint64
 
 var goAwayLoopyWriterTimeout = 5 * time.Second
 
+// clientThrottleTimeout is the maximum amount of time for which the client
+// stops reading from the connection because too many frames queued in
+// response to the server (see maxQueuedTransportResponseFrames) are waiting
+// to be written. After that, the client closes the connection instead of
+// waiting forever, since the server is most likely not reading.
+var clientThrottleTimeout = 10 * time.Second
+
 var metadataFromOutgoingContextRaw = internal.FromOutgoingContextRaw.(func(context.Context) (metadata.MD, [][]string, bool))
 
 // http2Client implements the ClientTransport interface with HTTP2.
@@ -89,7 +96,11 @@ type http2Client struct {
 	writerDone chan struct{} // sync point to enable testing.
 	// goAway is closed to notify the upper layer (i.e., addrConn.transportMonitor)
 	// that the server sent GoAway on this transport.
-	goAway        chan struct{}
+	goAway chan struct{}
+	// gracefulClose is closed when GracefulClose starts draining. It wakes
+	// NewStream callers so they fail fast instead of waiting for a long-lived
+	// stream to end.
+	gracefulClose chan struct{}
 	keepaliveDone chan struct{} // Closed when the keepalive goroutine exits.
 	framer        *framer
 	// controlBuf delivers all the control related tasks (e.g., window
@@ -106,6 +117,12 @@ type http2Client struct {
 
 	kp               keepalive.ClientParameters
 	keepaliveEnabled bool
+
+	// throttleTimeout is the maximum amount of time for which reads can
+	// stay throttled before the connection is closed. It is copied from
+	// clientThrottleTimeout on creation, so that tests can override the
+	// latter without racing with the readers of other transports.
+	throttleTimeout time.Duration
 
 	statsHandler stats.Handler
 
@@ -344,6 +361,7 @@ func NewHTTP2Client(connectCtx, ctx context.Context, addr resolver.Address, opts
 		readerDone:            make(chan struct{}),
 		writerDone:            make(chan struct{}),
 		goAway:                make(chan struct{}),
+		gracefulClose:         make(chan struct{}),
 		keepaliveDone:         make(chan struct{}),
 		framer:                newFramer(conn, writeBufSize, readBufSize, opts.SharedWriteBuffer, maxHeaderListSize, opts.BufferPool),
 		fc:                    &trInFlow{limit: uint32(icwz)},
@@ -359,9 +377,11 @@ func NewHTTP2Client(connectCtx, ctx context.Context, addr resolver.Address, opts
 		streamQuota:           defaultMaxStreamsClient,
 		streamsQuotaAvailable: make(chan struct{}, 1),
 		keepaliveEnabled:      keepaliveEnabled,
+		throttleTimeout:       clientThrottleTimeout,
 		bufferPool:            opts.BufferPool,
 		onClose:               onClose,
 	}
+	t.controlBuf = newControlBuffer(t.ctxDone, clientSide)
 	var czSecurity credentials.ChannelzSecurityValue
 	if au, ok := authInfo.(credentials.ChannelzSecurityInfo); ok {
 		czSecurity = au.GetSecurityValue()
@@ -386,7 +406,6 @@ func NewHTTP2Client(connectCtx, ctx context.Context, addr resolver.Address, opts
 	} else if md := imetadata.Get(addr); md != nil {
 		t.md = md
 	}
-	t.controlBuf = newControlBuffer(t.ctxDone, false)
 	if opts.InitialWindowSize >= defaultWindowSize {
 		t.initialWindowSize = opts.InitialWindowSize
 	}
@@ -578,16 +597,12 @@ func (t *http2Client) createHeaderFields(ctx context.Context, callHdr *CallHdr) 
 	// so this may slightly over-count, which is preferable to growing the slice.
 	md, added, mdOK := metadataFromOutgoingContextRaw(ctx)
 	if mdOK {
-		for _, vv := range md {
-			hfLen += len(vv)
-		}
+		hfLen += headerFieldsCountFromMD(md)
 		for _, vv := range added {
 			hfLen += len(vv) / 2
 		}
 	}
-	for _, vv := range t.md {
-		hfLen += len(vv)
-	}
+	hfLen += headerFieldsCountFromMD(t.md)
 	headerFields := make([]hpack.HeaderField, 0, hfLen)
 	headerFields = append(headerFields, hpack.HeaderField{Name: ":method", Value: "POST"})
 	headerFields = append(headerFields, hpack.HeaderField{Name: ":scheme", Value: t.scheme})
@@ -863,15 +878,14 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 			ch = t.streamsQuotaAvailable
 			return false
 		}
-		if !firstTry {
-			t.waitingStreams--
-		}
-		t.streamQuota--
 
 		t.mu.Lock()
 		if t.state == draining || t.activeStreams == nil { // Can be niled from Close().
 			t.mu.Unlock()
-			return false // Don't create a stream if the transport is already closed.
+			ch = nil
+			// The stream is not created, so leave streamQuota and
+			// waitingStreams untouched.
+			return false // Don't create a stream if the transport is draining or closed.
 		}
 
 		hdr.streamID = t.nextID
@@ -885,6 +899,10 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 		t.activeStreams[s.id] = s
 		t.mu.Unlock()
 
+		if !firstTry {
+			t.waitingStreams--
+		}
+		t.streamQuota--
 		if t.streamQuota > 0 && t.waitingStreams > 0 {
 			select {
 			case t.streamsQuotaAvailable <- struct{}{}:
@@ -932,6 +950,8 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 			return nil, &NewStreamError{Err: ContextErr(ctx.Err())}
 		case <-t.goAway:
 			return nil, &NewStreamError{Err: errStreamDrain, AllowTransparentRetry: true}
+		case <-t.gracefulClose:
+			return nil, &NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}
 		case <-t.ctx.Done():
 			return nil, &NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}
 		}
@@ -1115,6 +1135,8 @@ func (t *http2Client) GracefulClose() {
 	}
 	t.onClose(GoAwayInfo{Reason: GoAwayInvalid, GoAwayCode: http2.ErrCodeNo})
 	t.state = draining
+	// The state check above ensures this runs at most once.
+	close(t.gracefulClose)
 	active := len(t.activeStreams)
 	t.mu.Unlock()
 	if active == 0 {
@@ -1727,16 +1749,19 @@ func (t *http2Client) reader(errCh chan<- error) {
 		atomic.StoreInt64(&t.lastRead, time.Now().UnixNano())
 	}
 
-	// Loop to keep reading incoming messages on this transport. Never throttle
-	// the reader based on the number of items in the controlBuf. We do not
-	// expect the client to be vulnerable to a malicious server that causes the
-	// controlBuf to grow unbounded. Instead throttling the client can lead to a
-	// deadlock as the server may be throttling as well, and in that case,
-	// neither side will be able to make progress. The client is expected to be
-	// able to read incoming messages from the server at all times, and the
-	// controlBuf is expected to be drained by the loopyWriter in a timely
-	// manner.
+	// Loop to keep reading incoming messages on this transport.
 	for {
+		// Stop reading while too many items that the server can make
+		// the client queue (see cbItem.isTransportResponseFrame) are
+		// waiting to be written, to bound the memory that a server
+		// can make the client use by flooding it without reading. If
+		// reads stay throttled for t.throttleTimeout, close the
+		// connection instead of waiting forever.
+		if err := t.controlBuf.throttleWithTimeout(t.throttleTimeout); err != nil {
+			t.logger.Warningf("Closing connection since the server is not reading: %v", err)
+			errClose = connectionErrorf(true, err, "closing connection since the server is not reading: %v", err)
+			return
+		}
 		frame, err := t.framer.readFrame()
 		if t.keepaliveEnabled {
 			atomic.StoreInt64(&t.lastRead, time.Now().UnixNano())

@@ -21,6 +21,8 @@
 package grpcservice
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"net/url"
@@ -40,8 +42,8 @@ import (
 )
 
 const (
-	maxHeaderKeyLen   = 16384
-	maxHeaderValueLen = 16384
+	maxHeaderKeyLen   = 32768
+	maxHeaderValueLen = 32768
 )
 
 // Config is the parsed form of a GrpcService proto. It carries the built,
@@ -53,6 +55,7 @@ type Config struct {
 	// channel.
 	Timeout time.Duration
 	// InitialMetadata is the metadata to add to RPCs on the side channel.
+	// It is empty for untrusted management servers.
 	InitialMetadata metadata.MD
 	// ChannelCredentials are the channel credentials to create the side
 	// channel with, paired with the identity of their source configuration.
@@ -61,6 +64,53 @@ type Config struct {
 	// side channel, paired with the identities of their source
 	// configurations, preserving order.
 	CallCredentials []*xdscreds.CallCreds
+}
+
+// Key returns a string that uniquely identifies the config , suitable for use
+// as a map key. Two configs return the same value from Key if and only if they
+// are Equal.
+func (c *Config) Key() string {
+	// identityKey mirrors xdscreds.Identity. omitempty makes nil and empty
+	// Data encode the same way.
+	type identityKey struct {
+		Type string
+		Data []byte `json:",omitempty"`
+	}
+	toKey := func(id xdscreds.Identity) identityKey {
+		return identityKey{Type: id.Type, Data: id.Data}
+	}
+	// Metadata values are encoded as []byte, which encoding/json renders as
+	// base64. Encoding them as strings would coerce invalid UTF-8 (allowed in
+	// "-bin" values) to U+FFFD, mapping distinct values to the same key.
+	md := make(map[string][][]byte, len(c.InitialMetadata))
+	for k, vs := range c.InitialMetadata {
+		bs := make([][]byte, len(vs))
+		for i, v := range vs {
+			bs[i] = []byte(v)
+		}
+		md[k] = bs
+	}
+	callCreds := make([]identityKey, len(c.CallCredentials))
+	for i, cc := range c.CallCredentials {
+		callCreds[i] = toKey(cc.Identity())
+	}
+	key := &struct {
+		TargetURI       string              `json:"TargetURI"`
+		Timeout         time.Duration       `json:"Timeout,omitempty"`
+		InitialMetadata map[string][][]byte `json:"InitialMetadata,omitempty"`
+		ChannelCreds    identityKey         `json:"ChannelCreds"`
+		CallCreds       []identityKey       `json:"CallCreds,omitempty"`
+	}{
+		TargetURI:       c.TargetURI,
+		Timeout:         c.Timeout,
+		InitialMetadata: md,
+		ChannelCreds:    toKey(c.ChannelCredentials.Identity()),
+		CallCreds:       callCreds,
+	}
+	// Marshal cannot fail: the key contains only strings, integers, and byte
+	// slices, and maps and slices of those.
+	res, _ := json.Marshal(key)
+	return string(res)
 }
 
 // Equal reports whether c and other are equal.
@@ -109,11 +159,12 @@ func (c *Config) Dial(opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 // that received the resource, and sc is the configuration of the management
 // server that sent it; both must be non-nil.
 //
-// Credentials configured in the proto are honored only when the delivering
-// management server is trusted, i.e. configured with the trusted_xds_server
-// server feature. For untrusted management servers the target must be present
-// in the bootstrap allowed_grpc_services map, and the returned Config carries
-// the credentials configured there.
+// Initial metadata and credentials configured in the proto are honored only
+// when the delivering management server is trusted, i.e. configured with the
+// trusted_xds_server server feature. For untrusted management servers they
+// are ignored without being validated, the target must be present in the
+// bootstrap allowed_grpc_services map, and the returned Config carries the
+// credentials configured there.
 //
 // The credentials in the returned Config are built and ready to use. The
 // caller owns the Config and releases its credentials via Close when it is no
@@ -137,13 +188,13 @@ func Parse(gs *v3corepb.GrpcService, bc *bootstrap.Config, sc *bootstrap.ServerC
 	if cfg.Timeout, err = parseTimeout(gs); err != nil {
 		return nil, err
 	}
-	if cfg.InitialMetadata, err = parseInitialMetadata(gs.GetInitialMetadata()); err != nil {
-		return nil, err
-	}
 
-	// Credentials are built last, so that no error path can drop built
-	// credentials.
 	if sc.ServerFeaturesTrustedXDSServer() {
+		if cfg.InitialMetadata, err = parseInitialMetadata(gs.GetInitialMetadata()); err != nil {
+			return nil, err
+		}
+		// Credentials are built last, so that no error path can drop
+		// built credentials.
 		if cfg.ChannelCredentials, err = buildChannelCredentials(googleGrpc.GetChannelCredentialsPlugin(), bc); err != nil {
 			return nil, err
 		}
@@ -156,9 +207,9 @@ func Parse(gs *v3corepb.GrpcService, bc *bootstrap.Config, sc *bootstrap.ServerC
 		if svc == nil {
 			return nil, fmt.Errorf("grpcservice: target_uri %q is not present in allowed_grpc_services", targetURI)
 		}
-		// The allowlisted credentials are owned by the bootstrap config:
-		// their pairs carry no cleanup, so Config.Close does not affect
-		// them.
+		// The allowlisted credentials are owned by the bootstrap
+		// config: their pairs carry no cleanup, so Config.Close does
+		// not affect them.
 		cfg.ChannelCredentials, cfg.CallCredentials = svc.SideChannelCredentials()
 	}
 	return cfg, nil
@@ -256,7 +307,8 @@ func parseTimeout(gs *v3corepb.GrpcService) (time.Duration, error) {
 }
 
 // parseInitialMetadata validates the HeaderValue protos and returns them as
-// metadata.MD, preserving the control-plane order for each key.
+// metadata.MD, preserving the control-plane order for each key. Values of
+// binary ("-bin") headers are base64-decoded.
 func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) {
 	if len(headers) == 0 {
 		return nil, nil
@@ -264,16 +316,30 @@ func parseInitialMetadata(headers []*v3corepb.HeaderValue) (metadata.MD, error) 
 	md := metadata.MD{}
 	for _, h := range headers {
 		key := h.GetKey()
-		// raw_value takes precedence over the legacy value field.
+		// Per gRFC A102, raw_value takes precedence over the legacy value
+		// field.
 		val := h.GetValue()
-		if len(h.GetRawValue()) > 0 {
-			val = string(h.GetRawValue())
+		if raw := h.GetRawValue(); len(raw) > 0 {
+			val = string(raw)
 		}
 		if err := validateHeaderKey(key); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid header key %q: %v", key, err)
 		}
+		if val == "" {
+			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: either value or raw_value must be set", key)
+		}
 		if err := validateHeaderValue(key, val); err != nil {
 			return nil, fmt.Errorf("grpcservice: invalid value for header key %q: %v", key, err)
+		}
+		if strings.HasSuffix(key, "-bin") {
+			// Per gRFC A102, binary header values are base64-encoded. Decode
+			// them, since metadata.MD holds the raw bytes of binary headers,
+			// and the transport base64-encodes them when sending.
+			b, err := decodeBinHeader(val)
+			if err != nil {
+				return nil, fmt.Errorf("grpcservice: invalid base64 value for binary header key %q: %v", key, err)
+			}
+			val = string(b)
 		}
 		md.Append(key, val)
 	}
@@ -300,7 +366,19 @@ func validateHeaderValue(key, val string) error {
 	if len(val) > maxHeaderValueLen {
 		return fmt.Errorf("header value exceeds maximum allowed length of %d", maxHeaderValueLen)
 	}
-	// ValidatePair skips value validation for "-bin" keys, which may carry
-	// arbitrary bytes.
+	// ValidatePair skips value validation for "-bin" keys. Their values are
+	// base64-encoded here, and are validated by decoding them in
+	// parseInitialMetadata. The length limit above applies to the value as it
+	// appears in the proto, i.e. before base64 decoding.
 	return imetadata.ValidatePair(key, val)
+}
+
+// decodeBinHeader decodes a base64-encoded binary header value, tolerating
+// both padded and unpadded encodings.
+func decodeBinHeader(v string) ([]byte, error) {
+	if len(v)%4 == 0 {
+		// Input was padded, or padding was not necessary.
+		return base64.StdEncoding.DecodeString(v)
+	}
+	return base64.RawStdEncoding.DecodeString(v)
 }
