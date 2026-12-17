@@ -269,11 +269,11 @@ type interceptor struct {
 	chainEngine *rbac.ChainEngine
 }
 
-func (i *interceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
+func (i *interceptor) InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 	if err := i.chainEngine.IsAuthorized(ss.Context()); err != nil {
-		return nil, err
+		return err
 	}
-	return ss, nil
+	return handler(ss)
 }
 
 func (i *interceptor) Close() {}
