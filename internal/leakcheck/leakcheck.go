@@ -49,20 +49,20 @@ import (
 var failTestsOnLeakedBuffers = false
 
 func init() {
-	defaultPool := mem.DefaultBufferPool()
+	defaultPool := mem.DefaultBufferPoolV2()
 	globalPool.Store(&defaultPool)
-	internal.SetDefaultBufferPool.(func(mem.BufferPool))(&globalPool)
+	internal.SetDefaultBufferPool.(func(mem.BufferPoolV2))(&globalPool)
 }
 
 var globalPool swappableBufferPool
 var globalTimerTracker *timerFactory
 
 type swappableBufferPool struct {
-	atomic.Pointer[mem.BufferPool]
+	atomic.Pointer[mem.BufferPoolV2]
 }
 
-func (b *swappableBufferPool) Get(length int) *[]byte {
-	return (*b.Load()).Get(length)
+func (b *swappableBufferPool) GetUninitialized(length int) *[]byte {
+	return (*b.Load()).GetUninitialized(length)
 }
 
 func (b *swappableBufferPool) Put(buf *[]byte) {
@@ -74,7 +74,7 @@ func (b *swappableBufferPool) Put(buf *[]byte) {
 // then be invoked at the end of the test to validate that all buffers pulled
 // from the pool were returned.
 func SetTrackingBufferPool(logger Logger) {
-	newPool := mem.BufferPool(&trackingBufferPool{
+	newPool := mem.BufferPoolV2(&trackingBufferPool{
 		pool:             *globalPool.Load(),
 		logger:           logger,
 		allocatedBuffers: make(map[*[]byte][]uintptr),
@@ -140,7 +140,7 @@ func CheckTrackingBufferPool() {
 }
 
 type trackingBufferPool struct {
-	pool   mem.BufferPool
+	pool   mem.BufferPoolV2
 	logger Logger
 
 	lock             sync.Mutex
@@ -148,11 +148,11 @@ type trackingBufferPool struct {
 	allocatedBuffers map[*[]byte][]uintptr
 }
 
-func (p *trackingBufferPool) Get(length int) *[]byte {
+func (p *trackingBufferPool) GetUninitialized(length int) *[]byte {
 	p.lock.Lock()
 	defer p.lock.Unlock()
 	p.bufferCount++
-	buf := p.pool.Get(length)
+	buf := p.pool.GetUninitialized(length)
 	p.allocatedBuffers[buf] = currentStack(2)
 	return buf
 }

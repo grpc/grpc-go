@@ -23,24 +23,9 @@ import (
 	"io"
 	"net"
 	"syscall"
+
+	"google.golang.org/grpc/mem"
 )
-
-// BufferPool is a pool of buffers that hands out uninitialized buffers.
-//
-// TODO: i/8790 - Remove this interface and use mem.BufferPoolV2 once it is
-// added.
-type BufferPool interface {
-	// GetUninitialized returns a buffer with the specified length from the
-	// pool. The contents of the buffer, up to its capacity, are unspecified
-	// and may contain data from previous users of the buffer.
-	GetUninitialized(length int) *[]byte
-
-	// Put returns a buffer to the pool.
-	//
-	// The provided pointer must hold a prefix of the buffer obtained via
-	// GetUninitialized to ensure the buffer's entire capacity can be re-used.
-	Put(*[]byte)
-}
 
 // Reader is an optional interface that can be implemented by [net.Conn]
 // implementations to enable gRPC to perform non-memory-pinning reads.
@@ -58,7 +43,7 @@ type Reader interface {
 	// Callers should always process the n > 0 bytes returned before considering
 	// the error. Doing so correctly handles I/O errors that happen after
 	// reading some bytes, as well as both of the allowed EOF behaviors.
-	ReadOnReady(bufSize int, pool BufferPool) (b *[]byte, n int, err error)
+	ReadOnReady(bufSize int, pool mem.BufferPoolV2) (b *[]byte, n int, err error)
 }
 
 // nonBlockingReader is optimized for non-memory-pinning reads using the RawConn
@@ -73,7 +58,7 @@ type nonBlockingReader struct {
 type readState struct {
 	// Request params.
 	bufSize int
-	pool    BufferPool
+	pool    mem.BufferPoolV2
 
 	// Response params.
 	readError error
@@ -126,7 +111,7 @@ func NewNonBlocking(r io.Reader) Reader {
 	return rr
 }
 
-func (c *nonBlockingReader) ReadOnReady(bufSize int, pool BufferPool) (*[]byte, int, error) {
+func (c *nonBlockingReader) ReadOnReady(bufSize int, pool mem.BufferPoolV2) (*[]byte, int, error) {
 	c.state = readState{
 		pool:    pool,
 		bufSize: bufSize,
@@ -161,7 +146,7 @@ type blockingReader struct {
 	reader io.Reader
 }
 
-func (c *blockingReader) ReadOnReady(bufSize int, pool BufferPool) (*[]byte, int, error) {
+func (c *blockingReader) ReadOnReady(bufSize int, pool mem.BufferPoolV2) (*[]byte, int, error) {
 	// The buffer doesn't need to be initialized since callers only read the
 	// bytes that were read into it.
 	buf := pool.GetUninitialized(bufSize)
@@ -187,7 +172,7 @@ func New(r io.Reader) Reader {
 // A new bufReadyReader is created by calling [NewBuffered].
 type bufReadyReader struct {
 	buf       *[]byte
-	pool      BufferPool
+	pool      mem.BufferPoolV2
 	bufSize   int
 	rd        Reader // reader provided by the caller
 	r, w      int    // buf read and write positions
@@ -197,7 +182,7 @@ type bufReadyReader struct {
 
 // NewBuffered returns a new [io.Reader] with a buffer of the specified size
 // which is fetched from the provided pool without being initialized.
-func NewBuffered(rd Reader, size int, pool BufferPool) io.Reader {
+func NewBuffered(rd Reader, size int, pool mem.BufferPoolV2) io.Reader {
 	return &bufReadyReader{
 		rd:      rd,
 		pool:    pool,

@@ -34,7 +34,7 @@ import (
 )
 
 // A Buffer represents a reference counted piece of data (in bytes) that can be
-// acquired by a call to NewBuffer() or Copy(). A reference to a Buffer may be
+// acquired by a call to NewBufferV2() or CopyV2(). A reference to a Buffer may be
 // released by calling Free(), which invokes the free function given at creation
 // only after all references are released.
 //
@@ -89,14 +89,14 @@ type buffer struct {
 
 	// The following fields are only set for root buffers.
 	origData *[]byte
-	pool     BufferPool
+	pool     BufferPoolV2
 }
 
 func newBuffer() *buffer {
 	return bufferObjectPool.Get().(*buffer)
 }
 
-// NewBuffer creates a new Buffer from the given data, initializing the reference
+// NewBufferV2 creates a new Buffer from the given data, initializing the reference
 // counter to 1. The data will then be returned to the given pool when all
 // references to the returned Buffer are released. As a special case to avoid
 // additional allocations, if the given buffer pool is nil, the returned buffer
@@ -104,7 +104,7 @@ func newBuffer() *buffer {
 // underlying data is never freed.
 //
 // Note that the backing array of the given data is not copied.
-func NewBuffer(data *[]byte, pool BufferPool) Buffer {
+func NewBufferV2(data *[]byte, pool BufferPoolV2) Buffer {
 	// Use the buffer's capacity instead of the length, otherwise buffers may
 	// not be reused under certain conditions. For example, if a large buffer
 	// is acquired from the pool, but fewer bytes than the buffering threshold
@@ -121,22 +121,38 @@ func NewBuffer(data *[]byte, pool BufferPool) Buffer {
 	return b
 }
 
-// Copy creates a new Buffer from the given data, initializing the reference
+// NewBuffer is like NewBufferV2, but it accepts a BufferPool.
+//
+// Deprecated: Use NewBufferV2 instead. See
+// https://github.com/grpc/grpc-go/issues/8790.
+func NewBuffer(data *[]byte, pool BufferPool) Buffer {
+	return NewBufferV2(data, toV2(pool))
+}
+
+// CopyV2 creates a new Buffer from the given data, initializing the reference
 // counter to 1.
 //
 // It acquires a []byte from the given pool and copies over the backing array
 // of the given data. The []byte acquired from the pool is returned to the
 // pool when all references to the returned Buffer are released.
-func Copy(data []byte, pool BufferPool) Buffer {
+func CopyV2(data []byte, pool BufferPoolV2) Buffer {
 	if IsBelowBufferPoolingThreshold(len(data)) {
 		buf := make(SliceBuffer, len(data))
 		copy(buf, data)
 		return buf
 	}
 
-	buf := pool.Get(len(data))
+	buf := mem.GetZeroed(pool, len(data))
 	copy(*buf, data)
-	return NewBuffer(buf, pool)
+	return NewBufferV2(buf, pool)
+}
+
+// Copy is like CopyV2, but it accepts a BufferPool.
+//
+// Deprecated: Use CopyV2 instead. See
+// https://github.com/grpc/grpc-go/issues/8790.
+func Copy(data []byte, pool BufferPool) Buffer {
+	return CopyV2(data, toV2(pool))
 }
 
 func (b *buffer) ReadOnlyData() []byte {

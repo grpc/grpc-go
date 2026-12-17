@@ -39,7 +39,7 @@ type emptyServiceServer any
 type testServer struct{}
 
 type namedBufferPool struct {
-	mem.BufferPool
+	mem.BufferPoolV2
 	name string
 }
 
@@ -191,17 +191,17 @@ func (s) TestStreamContext(t *testing.T) {
 // uses the default buffer pool in effect when NewServer is called, and that
 // an explicit pool option takes precedence.
 func (s) TestServerBufferPool(t *testing.T) {
-	originalPool := mem.DefaultBufferPool()
-	defaultPool := &namedBufferPool{BufferPool: originalPool, name: "default"}
-	explicitPool := &namedBufferPool{BufferPool: originalPool, name: "explicit"}
-	setPool := internal.SetDefaultBufferPool.(func(mem.BufferPool))
+	originalPool := mem.DefaultBufferPoolV2()
+	defaultPool := &namedBufferPool{BufferPoolV2: originalPool, name: "default"}
+	explicitPool := &namedBufferPool{BufferPoolV2: originalPool, name: "explicit"}
+	setPool := internal.SetDefaultBufferPool.(func(mem.BufferPoolV2))
 	t.Cleanup(func() { setPool(originalPool) })
 	setPool(defaultPool)
 
 	for _, test := range []struct {
 		name string
 		opts []ServerOption
-		want mem.BufferPool
+		want mem.BufferPoolV2
 	}{
 		{
 			name: "default",
