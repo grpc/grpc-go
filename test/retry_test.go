@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1069,8 +1070,8 @@ func (s) TestAuthorityOverrideNotReusedAcrossAttempts(t *testing.T) {
 	}
 }
 
-// TestRetryWriteOnEndedStream checks that the final server status survives a
-// failed write, including a write made while replaying a buffered request.
+// TestRetryWriteOnEndedStream checks that a failed write preserves the
+// server's status and any response, including during replay.
 func (s) TestRetryWriteOnEndedStream(t *testing.T) {
 	const config = `{
 		"methodConfig": [{
@@ -1088,12 +1089,24 @@ func (s) TestRetryWriteOnEndedStream(t *testing.T) {
 		name        string
 		codes       []codes.Code
 		readFirst   bool
+		retryHeader bool
 		wantWrapped bool
 		wantSendEOF bool
 	}{
 		{
 			name:      "replay fails with non-retryable status",
 			codes:     []codes.Code{codes.Unavailable, codes.PermissionDenied},
+			readFirst: true,
+		},
+		{
+			name:        "header triggers replay rejected by server",
+			codes:       []codes.Code{codes.Unavailable, codes.PermissionDenied},
+			readFirst:   true,
+			retryHeader: true,
+		},
+		{
+			name:      "server responds before replay finishes",
+			codes:     []codes.Code{codes.Unavailable, codes.OK},
 			readFirst: true,
 		},
 		{
@@ -1110,6 +1123,7 @@ func (s) TestRetryWriteOnEndedStream(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var attempts atomic.Int32
+			wantResponse := &testpb.StreamingInputCallResponse{AggregatedPayloadSize: 42}
 			ss := &stubserver.StubServer{
 				StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
 					attempt := int(attempts.Add(1))
@@ -1127,7 +1141,11 @@ func (s) TestRetryWriteOnEndedStream(t *testing.T) {
 							}
 						}
 					}
-					return status.Errorf(test.codes[attempt-1], "server rejected attempt %d", attempt)
+					code := test.codes[attempt-1]
+					if code == codes.OK {
+						return stream.SendAndClose(wantResponse)
+					}
+					return status.Errorf(code, "server rejected attempt %d", attempt)
 				},
 			}
 			// Use fixed windows so the whole request cannot be sent if the
@@ -1136,14 +1154,16 @@ func (s) TestRetryWriteOnEndedStream(t *testing.T) {
 				grpc.StaticStreamWindowSize(65535),
 				grpc.StaticConnWindowSize(65535),
 			}
-			if err := ss.Start(serverOpts, grpc.WithDefaultServiceConfig(config)); err != nil {
+			sh := &retryStatsHandler{}
+			if err := ss.Start(serverOpts, grpc.WithDefaultServiceConfig(config), grpc.WithStatsHandler(sh)); err != nil {
 				t.Fatalf("Failed to start endpoints: %v", err)
 			}
 			defer ss.Stop()
 
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 			defer cancel()
-			stream, err := ss.Client.StreamingInputCall(ctx)
+			finishErr := make(chan error, 1)
+			stream, err := ss.Client.StreamingInputCall(ctx, grpc.OnFinish(func(err error) { finishErr <- err }))
 			if err != nil {
 				t.Fatalf("StreamingInputCall() failed: %v", err)
 			}
@@ -1164,23 +1184,57 @@ func (s) TestRetryWriteOnEndedStream(t *testing.T) {
 			if test.wantSendEOF && err != io.EOF {
 				t.Fatalf("Send() = %v, want io.EOF", err)
 			}
+			if test.retryHeader {
+				if err := stream.CloseSend(); err != nil {
+					t.Fatalf("CloseSend() failed: %v", err)
+				}
+				if _, err := stream.Header(); err != nil {
+					t.Fatalf("Header() failed: %v", err)
+				}
+			}
+			var response *testpb.StreamingInputCallResponse
 			if err == nil || err == io.EOF {
-				_, err = stream.CloseAndRecv()
+				response, err = stream.CloseAndRecv()
 			}
 			wantAttempts := len(test.codes)
 			wantCode := test.codes[wantAttempts-1]
 			if got := status.Code(err); got != wantCode {
 				t.Errorf("RPC error = %v, want code %v", err, wantCode)
 			}
-			if test.wantWrapped {
-				err = errors.Unwrap(err)
-			}
-			wantStatus := status.New(wantCode, fmt.Sprintf("server rejected attempt %d", wantAttempts))
-			if got := status.Convert(err); !proto.Equal(got.Proto(), wantStatus.Proto()) {
-				t.Errorf("Final server status = %v, want %v", got, wantStatus)
+			if wantCode == codes.OK {
+				if !proto.Equal(response, wantResponse) {
+					t.Errorf("CloseAndRecv() response = %v, want %v", response, wantResponse)
+				}
+			} else {
+				if test.wantWrapped {
+					err = errors.Unwrap(err)
+				}
+				wantStatus := status.New(wantCode, fmt.Sprintf("server rejected attempt %d", wantAttempts))
+				if got := status.Convert(err); !proto.Equal(got.Proto(), wantStatus.Proto()) {
+					t.Errorf("Final server status = %v, want %v", got, wantStatus)
+				}
 			}
 			if got := attempts.Load(); int(got) != wantAttempts {
 				t.Errorf("Server saw %d attempts, want %d", got, wantAttempts)
+			}
+			select {
+			case err := <-finishErr:
+				if got := status.Code(err); got != wantCode {
+					t.Errorf("OnFinish error = %v, want code %v", err, wantCode)
+				}
+			case <-ctx.Done():
+				t.Fatal("Timed out waiting for OnFinish")
+			}
+			var endCodes []codes.Code
+			sh.mu.Lock()
+			for _, event := range sh.s {
+				if end, ok := event.(*stats.End); ok {
+					endCodes = append(endCodes, status.Code(end.Error))
+				}
+			}
+			sh.mu.Unlock()
+			if !slices.Equal(endCodes, test.codes) {
+				t.Errorf("Attempt end status codes = %v, want %v", endCodes, test.codes)
 			}
 		})
 	}
