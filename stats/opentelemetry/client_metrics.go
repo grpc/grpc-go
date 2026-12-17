@@ -60,6 +60,11 @@ func (h *clientMetricsHandler) initializeMetrics() {
 	h.clientMetrics.attemptSentTotalCompressedMessageSize = createInt64Histogram(metrics.Metrics(), "grpc.client.attempt.sent_total_compressed_message_size", meter, otelmetric.WithUnit("By"), otelmetric.WithDescription("Compressed message bytes sent per client call attempt."), otelmetric.WithExplicitBucketBoundaries(DefaultSizeBounds...))
 	h.clientMetrics.attemptRcvdTotalCompressedMessageSize = createInt64Histogram(metrics.Metrics(), "grpc.client.attempt.rcvd_total_compressed_message_size", meter, otelmetric.WithUnit("By"), otelmetric.WithDescription("Compressed message bytes received per call attempt."), otelmetric.WithExplicitBucketBoundaries(DefaultSizeBounds...))
 	h.clientMetrics.callDuration = createFloat64Histogram(metrics.Metrics(), "grpc.client.call.duration", meter, otelmetric.WithUnit("s"), otelmetric.WithDescription("Time taken by gRPC to complete an RPC from application's perspective."), otelmetric.WithExplicitBucketBoundaries(DefaultLatencyBounds...))
+	h.clientMetrics.callRetries = createInt64Histogram(metrics.Metrics(), ClientCallRetriesMetricName, meter, otelmetric.WithUnit("{retry}"), otelmetric.WithDescription("Number of retries during the client call. If there were no retries, 0 is not reported."), otelmetric.WithExplicitBucketBoundaries(DefaultRetryBounds...))
+	h.clientMetrics.callTransparentRetries = createInt64Histogram(metrics.Metrics(), ClientCallTransparentRetriesMetricName, meter, otelmetric.WithUnit("{transparent_retry}"), otelmetric.WithDescription("Number of transparent retries during the client call. If there were no transparent retries, 0 is not reported."), otelmetric.WithExplicitBucketBoundaries(DefaultTransparentRetryBounds...))
+	// TODO: Add the grpc.client.call.hedges metric (gRFC A96) once grpc-go
+	// supports hedging.
+	h.clientMetrics.callRetryDelay = createFloat64Histogram(metrics.Metrics(), ClientCallRetryDelayMetricName, meter, otelmetric.WithUnit("s"), otelmetric.WithDescription("Total time of delay while there is no active attempt during the client call."), otelmetric.WithExplicitBucketBoundaries(DefaultLatencyBounds...))
 
 	rm := &registryMetrics{
 		optionalLabels: h.options.MetricsOptions.OptionalLabels,
@@ -138,7 +143,6 @@ func (h *clientMetricsHandler) perCallMetrics(ctx context.Context, err error, st
 	attributes := []otelattribute.KeyValue{
 		otelattribute.String("grpc.method", ci.method),
 		otelattribute.String("grpc.target", ci.target),
-		otelattribute.String("grpc.status", canonicalString(status.Code(err))),
 	}
 	for _, o := range h.options.MetricsOptions.OptionalLabels {
 		if o == "grpc.client.call.custom" {
@@ -146,6 +150,24 @@ func (h *clientMetricsHandler) perCallMetrics(ctx context.Context, err error, st
 			attributes = append(attributes, otelattribute.String(o, label))
 		}
 	}
+
+	// A96 defines no grpc.status label for the retry metrics, so they are
+	// recorded before it is added for call duration.
+	retryAttrs := otelmetric.WithAttributeSet(otelattribute.NewSet(attributes...))
+	if numAttempts := ci.numAttempts.Load(); numAttempts > 1 {
+		h.clientMetrics.callRetries.Record(ctx, int64(numAttempts-1), retryAttrs)
+	}
+	if transparentRetries := ci.numTransparentRetries.Load(); transparentRetries > 0 {
+		h.clientMetrics.callTransparentRetries.Record(ctx, int64(transparentRetries), retryAttrs)
+	}
+	// Unlike retries and transparent_retries, retry_delay is recorded for
+	// every call (as 0 when there were no retries): A96 does not apply the
+	// "if there were no X, 0 is not reported" rule to it. This matches
+	// grpc-java.
+	delaySec := float64(ci.retryDelay.Load()) / float64(time.Second)
+	h.clientMetrics.callRetryDelay.Record(ctx, delaySec, retryAttrs)
+
+	attributes = append(attributes, otelattribute.String("grpc.status", canonicalString(status.Code(err))))
 	attrs := otelmetric.WithAttributeSet(otelattribute.NewSet(attributes...))
 	h.clientMetrics.callDuration.Record(ctx, callLatency, attrs)
 }
@@ -190,6 +212,21 @@ func (h *clientMetricsHandler) processRPCEvent(ctx context.Context, s stats.RPCS
 			return
 		}
 
+		// Track retry attempts.
+		if st.IsTransparentRetryAttempt {
+			ci.numTransparentRetries.Add(1)
+		} else {
+			ci.numAttempts.Add(1)
+		}
+		// Accumulate retry delay.
+		if ci.activeAttempts.Add(1) == 1 {
+			if lastEndTime := ci.lastAttemptEndTime.Swap(0); lastEndTime > 0 {
+				if delay := st.BeginTime.Sub(time.Unix(0, lastEndTime)); delay > 0 {
+					ci.retryDelay.Add(int64(delay))
+				}
+			}
+		}
+
 		attributes := []otelattribute.KeyValue{
 			otelattribute.String("grpc.method", ci.method),
 			otelattribute.String("grpc.target", ci.target),
@@ -212,6 +249,9 @@ func (h *clientMetricsHandler) processRPCEvent(ctx context.Context, s stats.RPCS
 	case *stats.InTrailer:
 		h.setLabelsFromPluginOption(ai, st.Trailer)
 	case *stats.End:
+		if ci := getCallInfo(ctx); ci != nil && ci.activeAttempts.Add(-1) == 0 {
+			ci.lastAttemptEndTime.Store(st.EndTime.UnixNano())
+		}
 		h.processRPCEnd(ctx, ai, st)
 	default:
 	}
@@ -284,4 +324,13 @@ const (
 	// ClientCallDurationMetricName is the time taken by gRPC to complete an RPC
 	// from application's perspective.
 	ClientCallDurationMetricName string = "grpc.client.call.duration"
+	// ClientCallRetriesMetricName is the number of retries during the
+	// client call.
+	ClientCallRetriesMetricName string = "grpc.client.call.retries"
+	// ClientCallTransparentRetriesMetricName is the number of transparent
+	// retries during the client call.
+	ClientCallTransparentRetriesMetricName string = "grpc.client.call.transparent_retries"
+	// ClientCallRetryDelayMetricName is the total time of delay while there is no
+	// active attempt during the client call.
+	ClientCallRetryDelayMetricName string = "grpc.client.call.retry_delay"
 )

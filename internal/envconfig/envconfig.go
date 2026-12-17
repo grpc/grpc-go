@@ -133,8 +133,9 @@ var (
 	Enable8KBDefaultHeaderListSize = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_8KB_DEFAULT_HEADER_LIST_SIZE", false)
 
 	// ControlBufferThrottleLimit is the maximum number of control frames that can
-	// be queued in the control buffer before throttling is applied. The value
-	// must be between 1 and 100,000, and is set to 10,000 by default.
+	// be queued in the control buffer before throttling is applied. Throttling
+	// may begin once half of this limit is queued. The value must be between 1
+	// and 100,000, and is set to 10,000 by default.
 	//
 	// This environment variable serves as an escape hatch to increase the
 	// throttling limit if unforeseen issues arise, and it will be removed in a
@@ -149,16 +150,6 @@ var (
 	// 512KiB to match altsWriteBufferMaxSize in
 	// credentials/alts/internal/conn/record.go).
 	ALTSMaxFrameSize = uint64FromEnv("GRPC_GO_EXPERIMENTAL_ALTS_MAX_FRAME_SIZE", 64*1024, 4096, 512*1024)
-
-	// EnableReceiveBufferCompaction enables the compaction of data buffers
-	// to reduce the number of buffers in the receive buffer.
-	//
-	// This environment variable serves as an escape hatch to disable the
-	// feature if unforeseen issues arise, and it will be removed in a future
-	// release.
-	//
-	// TODO: Remove this env var once v1.85.0 is released.
-	EnableReceiveBufferCompaction = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_RECEIVE_BUFFER_COMPACTION", true)
 
 	// EnableUnaryRequestCardinalityCheck controls whether the server enforces
 	// the request cardinality check for unary RPCs. When enabled (the
@@ -179,6 +170,16 @@ var (
 	//
 	// TODO: Remove this env var in release v1.92.0.
 	EnableUnaryRequestCardinalityCheck = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_UNARY_REQUEST_CARDINALITY_CHECK", true)
+
+	// EnableBDPPingBackoff makes the BDP estimator send pings less often
+	// while its estimate does not grow.
+	//
+	// This environment variable serves as an escape hatch to disable the
+	// feature if unforeseen issues arise, and it will be removed in a future
+	// release.
+	//
+	// TODO: Remove this env var once v1.88.0 is released.
+	EnableBDPPingBackoff = boolFromEnv("GRPC_GO_EXPERIMENTAL_ENABLE_BDP_PING_BACKOFF", true)
 )
 
 func boolFromEnv(envVar string, def bool) bool {

@@ -96,7 +96,11 @@ type http2Client struct {
 	writerDone chan struct{} // sync point to enable testing.
 	// goAway is closed to notify the upper layer (i.e., addrConn.transportMonitor)
 	// that the server sent GoAway on this transport.
-	goAway        chan struct{}
+	goAway chan struct{}
+	// gracefulClose is closed when GracefulClose starts draining. It wakes
+	// NewStream callers so they fail fast instead of waiting for a long-lived
+	// stream to end.
+	gracefulClose chan struct{}
 	keepaliveDone chan struct{} // Closed when the keepalive goroutine exits.
 	framer        *framer
 	// controlBuf delivers all the control related tasks (e.g., window
@@ -357,6 +361,7 @@ func NewHTTP2Client(connectCtx, ctx context.Context, addr resolver.Address, opts
 		readerDone:            make(chan struct{}),
 		writerDone:            make(chan struct{}),
 		goAway:                make(chan struct{}),
+		gracefulClose:         make(chan struct{}),
 		keepaliveDone:         make(chan struct{}),
 		framer:                newFramer(conn, writeBufSize, readBufSize, opts.SharedWriteBuffer, maxHeaderListSize, opts.BufferPool),
 		fc:                    &trInFlow{limit: uint32(icwz)},
@@ -592,16 +597,12 @@ func (t *http2Client) createHeaderFields(ctx context.Context, callHdr *CallHdr) 
 	// so this may slightly over-count, which is preferable to growing the slice.
 	md, added, mdOK := metadataFromOutgoingContextRaw(ctx)
 	if mdOK {
-		for _, vv := range md {
-			hfLen += len(vv)
-		}
+		hfLen += headerFieldsCountFromMD(md)
 		for _, vv := range added {
 			hfLen += len(vv) / 2
 		}
 	}
-	for _, vv := range t.md {
-		hfLen += len(vv)
-	}
+	hfLen += headerFieldsCountFromMD(t.md)
 	headerFields := make([]hpack.HeaderField, 0, hfLen)
 	headerFields = append(headerFields, hpack.HeaderField{Name: ":method", Value: "POST"})
 	headerFields = append(headerFields, hpack.HeaderField{Name: ":scheme", Value: t.scheme})
@@ -877,15 +878,14 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 			ch = t.streamsQuotaAvailable
 			return false
 		}
-		if !firstTry {
-			t.waitingStreams--
-		}
-		t.streamQuota--
 
 		t.mu.Lock()
 		if t.state == draining || t.activeStreams == nil { // Can be niled from Close().
 			t.mu.Unlock()
-			return false // Don't create a stream if the transport is already closed.
+			ch = nil
+			// The stream is not created, so leave streamQuota and
+			// waitingStreams untouched.
+			return false // Don't create a stream if the transport is draining or closed.
 		}
 
 		hdr.streamID = t.nextID
@@ -899,6 +899,10 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 		t.activeStreams[s.id] = s
 		t.mu.Unlock()
 
+		if !firstTry {
+			t.waitingStreams--
+		}
+		t.streamQuota--
 		if t.streamQuota > 0 && t.waitingStreams > 0 {
 			select {
 			case t.streamsQuotaAvailable <- struct{}{}:
@@ -946,6 +950,8 @@ func (t *http2Client) NewStream(ctx context.Context, callHdr *CallHdr, handler s
 			return nil, &NewStreamError{Err: ContextErr(ctx.Err())}
 		case <-t.goAway:
 			return nil, &NewStreamError{Err: errStreamDrain, AllowTransparentRetry: true}
+		case <-t.gracefulClose:
+			return nil, &NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}
 		case <-t.ctx.Done():
 			return nil, &NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}
 		}
@@ -1129,6 +1135,8 @@ func (t *http2Client) GracefulClose() {
 	}
 	t.onClose(GoAwayInfo{Reason: GoAwayInvalid, GoAwayCode: http2.ErrCodeNo})
 	t.state = draining
+	// The state check above ensures this runs at most once.
+	close(t.gracefulClose)
 	active := len(t.activeStreams)
 	t.mu.Unlock()
 	if active == 0 {
