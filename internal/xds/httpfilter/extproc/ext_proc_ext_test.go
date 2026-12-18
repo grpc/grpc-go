@@ -4483,9 +4483,8 @@ func (s) TestUnaryMetrics(t *testing.T) {
 }
 
 // TestStreamingMetrics tests the client-side ext_proc metrics for a Streaming
-// RPC in both normal mode and observability mode. It verifies that all 4
-// duration metrics are recorded synchronously step-by-step with the correct
-// labels and that their values match the expected duration.
+// RPC in both normal mode and observability mode. It verifies the labels and
+// values of all four duration metrics.
 func (s) TestStreamingMetrics(t *testing.T) {
 	const wantDurationSeconds = 0.125
 	overrideTimeForMetricsTesting(t)
@@ -4624,24 +4623,27 @@ func (s) TestStreamingMetrics(t *testing.T) {
 				t.Fatalf("stream.CloseSend() failed: %v", err)
 			}
 
-			// Verify client_half_close_duration (recorded during CloseSend).
-			md, err = tmr.ReadFloat64Histo(ctx)
-			if err != nil {
-				t.Fatalf("Failed to read client_half_close_duration: %v", err)
-			}
-			verifyMetric(t, md, "grpc.client_ext_proc.client_half_close_duration", grpcTarget, wantDurationSeconds)
-
 			// Receive EOF.
 			if _, err := stream.Recv(); err != io.EOF {
 				t.Fatalf("stream.Recv() returned error: %v, want EOF", err)
 			}
 
-			// Verify server_trailers_duration (recorded when Recv returns EOF).
-			md, err = tmr.ReadFloat64Histo(ctx)
-			if err != nil {
-				t.Fatalf("Failed to read server_trailers_duration: %v", err)
+			// In normal mode, the trailers metric can replace the unread
+			// half-close metric in the recorder's histogram channel. Look up
+			// both metrics by name once the RPC has completed.
+			for _, name := range []string{
+				"grpc.client_ext_proc.client_half_close_duration",
+				"grpc.client_ext_proc.server_trailers_duration",
+			} {
+				md := tmr.MetricsData(name)
+				if md == nil {
+					t.Fatalf("Metric %s was not recorded", name)
+				}
+				if md.RecordCount != 1 {
+					t.Fatalf("Metric %s recorded %d times, want 1", name, md.RecordCount)
+				}
+				verifyMetric(t, *md, name, grpcTarget, wantDurationSeconds)
 			}
-			verifyMetric(t, md, "grpc.client_ext_proc.server_trailers_duration", grpcTarget, wantDurationSeconds)
 		})
 	}
 }
