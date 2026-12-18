@@ -213,6 +213,54 @@ func newHTTPFilter(t *testing.T, name, typeURL, path string) *v3httppb.HttpFilte
 	}
 }
 
+// newListenerWithTrackingFilter returns a server-side Listener resource for the
+// given host and port. Its default filter chain contains a tracking HTTP filter
+// of the given type URL configured with cfgPath, followed by the router filter,
+// and an inline route configuration with a single route matching routePrefix.
+func newListenerWithTrackingFilter(t *testing.T, host string, port uint32, filterTypeURL, cfgPath, routePrefix string) *v3listenerpb.Listener {
+	t.Helper()
+	vhs := []*v3routepb.VirtualHost{{
+		Domains: []string{"*"},
+		Routes: []*v3routepb.Route{{
+			Match: &v3routepb.RouteMatch{
+				PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: routePrefix},
+			},
+			Action: &v3routepb.Route_NonForwardingAction{},
+		}},
+	}}
+	return &v3listenerpb.Listener{
+		Name: fmt.Sprintf(e2e.ServerListenerResourceNameTemplate, net.JoinHostPort(host, strconv.Itoa(int(port)))),
+		Address: &v3corepb.Address{
+			Address: &v3corepb.Address_SocketAddress{
+				SocketAddress: &v3corepb.SocketAddress{
+					Address:       host,
+					PortSpecifier: &v3corepb.SocketAddress_PortValue{PortValue: port},
+				},
+			},
+		},
+		DefaultFilterChain: &v3listenerpb.FilterChain{
+			Name: "default",
+			Filters: []*v3listenerpb.Filter{{
+				Name: "filter-1",
+				ConfigType: &v3listenerpb.Filter_TypedConfig{
+					TypedConfig: testutils.MarshalAny(t, &v3httppb.HttpConnectionManager{
+						HttpFilters: []*v3httppb.HttpFilter{
+							newHTTPFilter(t, "tracker", filterTypeURL, cfgPath),
+							e2e.HTTPFilter("router", &v3routerpb.Router{}),
+						},
+						RouteSpecifier: &v3httppb.HttpConnectionManager_RouteConfig{
+							RouteConfig: &v3routepb.RouteConfiguration{
+								Name:         "routeName",
+								VirtualHosts: vhs,
+							},
+						},
+					}),
+				},
+			}},
+		},
+	}
+}
+
 func (t *trackingHTTPFilterBuilder) BuildClientFilter(httpfilter.ClientFilterOptions) httpfilter.ClientFilter {
 	t.filtersCreated.Add(1)
 	return t
@@ -754,50 +802,8 @@ func (s) TestServerSideXDS_InterceptorKeptAliveUntilDrainedConnCloses(t *testing
 		SecLevel:   e2e.SecurityLevelNone,
 	})
 
-	makeListener := func(cfgPath string) *v3listenerpb.Listener {
-		vhs := []*v3routepb.VirtualHost{{
-			Domains: []string{"*"},
-			Routes: []*v3routepb.Route{{
-				Match: &v3routepb.RouteMatch{
-					PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: "/grpc.testing.TestService/"},
-				},
-				Action: &v3routepb.Route_NonForwardingAction{},
-			}},
-		}}
-		return &v3listenerpb.Listener{
-			Name: fmt.Sprintf(e2e.ServerListenerResourceNameTemplate, net.JoinHostPort(host, strconv.Itoa(int(port)))),
-			Address: &v3corepb.Address{
-				Address: &v3corepb.Address_SocketAddress{
-					SocketAddress: &v3corepb.SocketAddress{
-						Address:       host,
-						PortSpecifier: &v3corepb.SocketAddress_PortValue{PortValue: port},
-					},
-				},
-			},
-			DefaultFilterChain: &v3listenerpb.FilterChain{
-				Name: "default",
-				Filters: []*v3listenerpb.Filter{{
-					Name: "filter-1",
-					ConfigType: &v3listenerpb.Filter_TypedConfig{
-						TypedConfig: testutils.MarshalAny(t, &v3httppb.HttpConnectionManager{
-							HttpFilters: []*v3httppb.HttpFilter{
-								newHTTPFilter(t, "tracker", testFilterTypeURL, cfgPath),
-								e2e.HTTPFilter("router", &v3routerpb.Router{}),
-							},
-							RouteSpecifier: &v3httppb.HttpConnectionManager_RouteConfig{
-								RouteConfig: &v3routepb.RouteConfiguration{
-									Name:         "routeName",
-									VirtualHosts: vhs,
-								},
-							},
-						}),
-					},
-				}},
-			},
-		}
-	}
-
-	resources.Listeners = append(resources.Listeners, makeListener("initial-path"))
+	const routePrefix = "/grpc.testing.TestService/"
+	resources.Listeners = append(resources.Listeners, newListenerWithTrackingFilter(t, host, port, testFilterTypeURL, "initial-path", routePrefix))
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -837,7 +843,7 @@ func (s) TestServerSideXDS_InterceptorKeptAliveUntilDrainedConnCloses(t *testing
 	}
 
 	// Push an LDS update with a new filter config.
-	resources.Listeners[len(resources.Listeners)-1] = makeListener("final-path")
+	resources.Listeners[len(resources.Listeners)-1] = newListenerWithTrackingFilter(t, host, port, testFilterTypeURL, "final-path", routePrefix)
 	if err := managementServer.Update(ctx, resources); err != nil {
 		t.Fatal(err)
 	}
@@ -923,50 +929,8 @@ func (s) TestServerSideXDS_InterceptorNotClosedWhileConnsActive_ConcurrentUpdate
 		SecLevel:   e2e.SecurityLevelNone,
 	})
 
-	makeListener := func(cfgPath string) *v3listenerpb.Listener {
-		vhs := []*v3routepb.VirtualHost{{
-			Domains: []string{"*"},
-			Routes: []*v3routepb.Route{{
-				Match: &v3routepb.RouteMatch{
-					PathSpecifier: &v3routepb.RouteMatch_Prefix{Prefix: "/grpc.testing.TestService/EmptyCall"},
-				},
-				Action: &v3routepb.Route_NonForwardingAction{},
-			}},
-		}}
-		return &v3listenerpb.Listener{
-			Name: fmt.Sprintf(e2e.ServerListenerResourceNameTemplate, net.JoinHostPort(host, strconv.Itoa(int(port)))),
-			Address: &v3corepb.Address{
-				Address: &v3corepb.Address_SocketAddress{
-					SocketAddress: &v3corepb.SocketAddress{
-						Address:       host,
-						PortSpecifier: &v3corepb.SocketAddress_PortValue{PortValue: port},
-					},
-				},
-			},
-			DefaultFilterChain: &v3listenerpb.FilterChain{
-				Name: "default",
-				Filters: []*v3listenerpb.Filter{{
-					Name: "filter-1",
-					ConfigType: &v3listenerpb.Filter_TypedConfig{
-						TypedConfig: testutils.MarshalAny(t, &v3httppb.HttpConnectionManager{
-							HttpFilters: []*v3httppb.HttpFilter{
-								newHTTPFilter(t, "tracker", testFilterTypeURL, cfgPath),
-								e2e.HTTPFilter("router", &v3routerpb.Router{}),
-							},
-							RouteSpecifier: &v3httppb.HttpConnectionManager_RouteConfig{
-								RouteConfig: &v3routepb.RouteConfiguration{
-									Name:         "routeName",
-									VirtualHosts: vhs,
-								},
-							},
-						}),
-					},
-				}},
-			},
-		}
-	}
-
-	resources.Listeners = append(resources.Listeners, makeListener("path-0"))
+	const routePrefix = "/grpc.testing.TestService/EmptyCall"
+	resources.Listeners = append(resources.Listeners, newListenerWithTrackingFilter(t, host, port, testFilterTypeURL, "path-0", routePrefix))
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -1015,7 +979,7 @@ func (s) TestServerSideXDS_InterceptorNotClosedWhileConnsActive_ConcurrentUpdate
 
 	const numUpdates = 20
 	for i := 1; i <= numUpdates; i++ {
-		resources.Listeners[len(resources.Listeners)-1] = makeListener(fmt.Sprintf("path-%d", i))
+		resources.Listeners[len(resources.Listeners)-1] = newListenerWithTrackingFilter(t, host, port, testFilterTypeURL, fmt.Sprintf("path-%d", i), routePrefix)
 		if err := managementServer.Update(ctx, resources); err != nil {
 			stopRPCs()
 			wg.Wait()

@@ -568,20 +568,24 @@ func (il *interceptorList) Close() {
 
 // refCountedServerFilter wraps a ServerFilter along with a reference count.
 // This is used to manage server filters that are shared across filter chains
-// within a filter chain manager.
+// within a filter chain manager. The wrapped ServerFilter is closed when the
+// last reference is released, after which the wrapper must not be reused.
 type refCountedServerFilter struct {
 	httpfilter.ServerFilter
-	refCnt atomic.Int32
+	rc *grpcsync.RefCounted[httpfilter.ServerFilter]
 }
 
-func (rsf *refCountedServerFilter) incRef() {
-	rsf.refCnt.Add(1)
-}
-
-func (rsf *refCountedServerFilter) Close() {
-	if rsf.refCnt.Add(-1) == 0 {
-		rsf.ServerFilter.Close()
+// newRefCountedServerFilter wraps sf with a reference count of one.
+func newRefCountedServerFilter(sf httpfilter.ServerFilter) *refCountedServerFilter {
+	return &refCountedServerFilter{
+		ServerFilter: sf,
+		rc:           grpcsync.NewRefCounted(sf, sf.Close),
 	}
+}
+
+// Close releases a reference to the wrapped ServerFilter.
+func (rsf *refCountedServerFilter) Close() {
+	rsf.rc.Decrement()
 }
 
 // newServerFilterKey generates a key for the given filter using the filter name
