@@ -26,6 +26,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/transport"
 	"google.golang.org/grpc/internal/xds/xdsclient/xdsresource"
 	"google.golang.org/grpc/metadata"
@@ -51,8 +52,9 @@ func (s *testServerStream) Context() context.Context {
 }
 
 func (s) TestRouteAndProcess_MissingAuthority(t *testing.T) {
-	var ptr atomic.Pointer[usableRouteConfiguration]
-	ptr.Store(&usableRouteConfiguration{})
+	var ptr atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]
+	urc := &usableRouteConfiguration{}
+	ptr.Store(grpcsync.NewRefCounted(urc, urc.stop))
 	cw := &connWrapper{urc: &ptr}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -88,8 +90,9 @@ func (s) TestRouteAndProcess_MixedCaseAuthority(t *testing.T) {
 		{VirtualHost: vhosts[0], routes: []routeWithInterceptors{{matcher: anyPath, actionType: xdsresource.RouteActionNonForwardingAction}}},
 		{VirtualHost: vhosts[1], routes: []routeWithInterceptors{{matcher: anyPath, actionType: xdsresource.RouteActionRoute}}},
 	}
-	var ptr atomic.Pointer[usableRouteConfiguration]
-	ptr.Store(&usableRouteConfiguration{vhosts: vhosts, vhs: vhs})
+	var ptr atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]
+	urc := &usableRouteConfiguration{vhosts: vhosts, vhs: vhs}
+	ptr.Store(grpcsync.NewRefCounted(urc, urc.stop))
 	cw := &connWrapper{urc: &ptr}
 
 	tests := []struct {
@@ -116,5 +119,99 @@ func (s) TestRouteAndProcess_MixedCaseAuthority(t *testing.T) {
 				t.Fatalf("RouteAndProcess() with authority %q returned error %v with code %v, want code %v", tt.authority, err, got, tt.wantCode)
 			}
 		})
+	}
+}
+
+type blockingInterceptor struct {
+	entered    chan struct{}
+	unblock    chan struct{}
+	closeCount atomic.Int32
+}
+
+func (b *blockingInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
+	close(b.entered)
+	<-b.unblock
+	return ss, nil
+}
+
+func (b *blockingInterceptor) Close() {
+	b.closeCount.Add(1)
+}
+
+// Tests that an RDS update swapping usableRouteConfiguration does not close
+// the previous configuration's interceptors while an in-flight RouteAndProcess
+// call is still executing on them.
+func (s) TestRouteAndProcess_ConcurrentRDSUpdateDefersClose(t *testing.T) {
+	anyPath := xdsresource.RouteToMatcher(&xdsresource.Route{Prefix: newStringP("/")})
+	vhosts := []*xdsresource.VirtualHost{{Domains: []string{"*"}}}
+	oldInterceptor := &blockingInterceptor{
+		entered: make(chan struct{}),
+		unblock: make(chan struct{}),
+	}
+	oldURC := &usableRouteConfiguration{
+		vhosts: vhosts,
+		vhs: []virtualHostWithInterceptors{{
+			VirtualHost: vhosts[0],
+			routes: []routeWithInterceptors{{
+				matcher:     anyPath,
+				actionType:  xdsresource.RouteActionNonForwardingAction,
+				interceptor: oldInterceptor,
+			}},
+		}},
+	}
+	fc := &filterChain{
+		usableRouteConfiguration: &atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]{},
+	}
+	fc.applyConfiguration(oldURC)
+	cw := &connWrapper{urc: fc.usableRouteConfiguration}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+	ctx = transport.SetConnection(ctx, cw)
+	ctx = grpc.NewContextWithServerTransportStream(ctx, &testServerTransportStream{method: "/test.Service/Method"})
+	ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(":authority", "example.com"))
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := RouteAndProcess(&testServerStream{ctx: ctx})
+		done <- err
+	}()
+
+	select {
+	case <-oldInterceptor.entered:
+	case <-ctx.Done():
+		t.Fatalf("Timed out waiting for InterceptRPC to start")
+	}
+
+	// Simulate an RDS update replacing the route configuration while the RPC
+	// is inside oldInterceptor.InterceptRPC.
+	newURC := &usableRouteConfiguration{
+		vhosts: vhosts,
+		vhs: []virtualHostWithInterceptors{{
+			VirtualHost: vhosts[0],
+			routes: []routeWithInterceptors{{
+				matcher:    anyPath,
+				actionType: xdsresource.RouteActionNonForwardingAction,
+			}},
+		}},
+	}
+	fc.applyConfiguration(newURC)
+
+	if got := oldInterceptor.closeCount.Load(); got != 0 {
+		t.Fatalf("oldInterceptor.closeCount = %d while InterceptRPC is in flight, want 0", got)
+	}
+
+	close(oldInterceptor.unblock)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RouteAndProcess() failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("Timed out waiting for RouteAndProcess to finish")
+	}
+
+	if got := oldInterceptor.closeCount.Load(); got != 1 {
+		t.Fatalf("oldInterceptor.closeCount = %d after InterceptRPC finished, want 1", got)
 	}
 }
