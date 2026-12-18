@@ -501,12 +501,12 @@ func (w *wrappedTestStream) Context() context.Context {
 // Streaming RPCs.
 func (s) TestXDSFilterWrapperOption(t *testing.T) {
 	var wrapperCallCount atomic.Int32
-	wrapper := func(ss grpc.ServerStream) (grpc.ServerStream, error) {
+	wrapper := func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 		wrapperCallCount.Add(1)
-		return &wrappedTestStream{ServerStream: ss}, nil
+		return handler(&wrappedTestStream{ServerStream: ss})
 	}
 
-	opt := internal.XDSFilterWrapperOption.(func(func(grpc.ServerStream) (grpc.ServerStream, error)) grpc.ServerOption)(wrapper)
+	opt := internal.XDSFilterWrapperOption.(func(func(grpc.ServerStream, func(grpc.ServerStream) error) error) grpc.ServerOption)(wrapper)
 
 	ss := &stubserver.StubServer{
 		EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
@@ -552,11 +552,11 @@ func (s) TestXDSFilterWrapperOption(t *testing.T) {
 // the RPC is rejected early with that status error before executing
 // handlers.
 func (s) TestXDSFilterWrapperOption_EarlyRejection(t *testing.T) {
-	wrapper := func(grpc.ServerStream) (grpc.ServerStream, error) {
-		return nil, status.Error(codes.PermissionDenied, "early rejection by internal wrapper")
+	wrapper := func(grpc.ServerStream, func(grpc.ServerStream) error) error {
+		return status.Error(codes.PermissionDenied, "early rejection by internal wrapper")
 	}
 
-	opt := internal.XDSFilterWrapperOption.(func(func(grpc.ServerStream) (grpc.ServerStream, error)) grpc.ServerOption)(wrapper)
+	opt := internal.XDSFilterWrapperOption.(func(func(grpc.ServerStream, func(grpc.ServerStream) error) error) grpc.ServerOption)(wrapper)
 
 	ss := &stubserver.StubServer{
 		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {

@@ -83,15 +83,15 @@ type GRPCServer struct {
 // The underlying gRPC server has no service registered and has not started to
 // accept requests yet.
 func NewGRPCServer(opts ...grpc.ServerOption) (*GRPCServer, error) {
-	// xdsFilterWrapper is a callback passed to the underlying gRPC server.
+	// xDSFilterWrapper is a callback passed to the underlying gRPC server.
 	// It adapts the generic stream parameter and delegates to RouteAndProcess
 	// to execute xDS HTTP filter interceptors for each incoming RPC.
-	xDSFilterWrapper := func(ss grpc.ServerStream) (grpc.ServerStream, error) {
-		return server.RouteAndProcess(ss)
+	xDSFilterWrapper := func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
+		return server.RouteAndProcess(ss, handler)
 	}
 	// Construct a grpc.ServerOption that registers xDSFilterWrapper on
 	// the server.
-	xDSFilterWrapperOption := internal.XDSFilterWrapperOption.(func(func(grpc.ServerStream) (grpc.ServerStream, error)) grpc.ServerOption)
+	xDSFilterWrapperOption := internal.XDSFilterWrapperOption.(func(func(grpc.ServerStream, func(grpc.ServerStream) error) error) grpc.ServerOption)
 	newOpts := append([]grpc.ServerOption{xDSFilterWrapperOption(xDSFilterWrapper)}, opts...)
 	s := &GRPCServer{
 		gs:   newGRPCServer(newOpts...),

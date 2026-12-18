@@ -555,15 +555,18 @@ type interceptorList struct {
 	interceptors []httpfilter.ServerInterceptor
 }
 
-func (il *interceptorList) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
-	var err error
-	for _, i := range il.interceptors {
-		ss, err = i.InterceptRPC(ss)
-		if err != nil {
-			return nil, err
+// InterceptRPC runs the RPC through the interceptors in order, with each of
+// them wrapping the ones after it, and the last one wrapping handler.
+func (il *interceptorList) InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
+	// Wrap handler with the interceptors, last one first, so that the first
+	// interceptor ends up being the outermost one.
+	for i := len(il.interceptors) - 1; i >= 0; i-- {
+		interceptor, next := il.interceptors[i], handler
+		handler = func(ss grpc.ServerStream) error {
+			return interceptor.InterceptRPC(ss, next)
 		}
 	}
-	return ss, nil
+	return handler(ss)
 }
 
 func (il *interceptorList) Close() {
