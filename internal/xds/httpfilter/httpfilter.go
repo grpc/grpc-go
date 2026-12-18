@@ -145,6 +145,8 @@ type ServerInterceptor interface {
 	// RPC with that error. Implementations are expected to return an error
 	// created using the status package; otherwise, the RPC will fail with an
 	// UNKNOWN status code.
+	//
+	// Implementations must not return a nil error without invoking handler.
 	InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error
 
 	// Close closes the interceptor. No new RPCs will be dispatched to this

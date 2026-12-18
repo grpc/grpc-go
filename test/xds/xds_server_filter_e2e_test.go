@@ -275,14 +275,27 @@ func (s) TestServerSideXDSHTTPFilter_InterceptRPCEarlyRejection(t *testing.T) {
 	}
 }
 
+type eventRecordingStream struct {
+	grpc.ServerStream
+	eventsCh chan<- string
+}
+
+func (w *eventRecordingStream) RecvMsg(m any) error {
+	err := w.ServerStream.RecvMsg(m)
+	if err == nil {
+		w.eventsCh <- "handler"
+	}
+	return err
+}
+
 // Test verifies that multiple server-side xDS HTTP filters in a chain execute
 // their InterceptRPC methods in nested order (filter 1 before -> filter 2
 // before -> handler -> filter 2 after -> filter 1 after) for both Unary and
 // Streaming RPCs.
 func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	typeURL1, typeURL2 := fmt.Sprintf("%s-1", t.Name()), fmt.Sprintf("%s-2", t.Name())
-	eventsCh := make(chan string, 4)
-	wantOrder := []string{"filter-1-before", "filter-2-before", "filter-2-after", "filter-1-after"}
+	eventsCh := make(chan string, 5)
+	wantOrder := []string{"filter-1-before", "filter-2-before", "handler", "filter-2-after", "filter-1-after"}
 
 	fb1 := newTrackingHTTPFilterBuilder(typeURL1)
 	fb1.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
@@ -294,7 +307,7 @@ func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	fb2 := newTrackingHTTPFilterBuilder(typeURL2)
 	fb2.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 		eventsCh <- "filter-2-before"
-		err := handler(ss)
+		err := handler(&eventRecordingStream{ServerStream: ss, eventsCh: eventsCh})
 		eventsCh <- "filter-2-after"
 		return err
 	}
