@@ -907,6 +907,21 @@ func (a *csAttempt) shouldRetry(err error) (bool, error) {
 	}
 }
 
+func (cs *clientStream) waitForReplayDone(done <-chan struct{}) error {
+	// The cancellation handler needs cs.mu to finish the attempt.
+	select {
+	case <-done:
+	case <-cs.ctx.Done():
+		// Use the transport status if it is already available.
+		select {
+		case <-done:
+		default:
+			return toRPCErr(cs.ctx.Err())
+		}
+	}
+	return nil
+}
+
 // retryLocked retries a failed attempt. A nil return lets withRetry resume
 // the original operation on the current attempt.
 func (cs *clientStream) retryLocked(attempt *csAttempt, lastErr error) error {
@@ -916,7 +931,9 @@ func (cs *clientStream) retryLocked(attempt *csAttempt, lastErr error) error {
 		var writeStatus error
 		if lastErr == io.EOF && attempt.transportStream != nil {
 			// A replayed write can fail before the stream has published its status.
-			<-attempt.transportStream.Done()
+			if err := cs.waitForReplayDone(attempt.transportStream.Done()); err != nil {
+				return err
+			}
 			writeStatus = attempt.transportStream.Status().Err()
 			if writeStatus == nil {
 				// The server completed the RPC before reading the whole request.
