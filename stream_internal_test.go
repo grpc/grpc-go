@@ -27,7 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestWaitForReplayDone(t *testing.T) {
+func (s) TestWaitForReplayDone(t *testing.T) {
 	t.Run("cancel while waiting", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
