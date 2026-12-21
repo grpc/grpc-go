@@ -61,7 +61,10 @@ func (s) TestRouteAndProcess_MissingAuthority(t *testing.T) {
 	ctx = metadata.NewIncomingContext(ctx, metadata.MD{})
 
 	ss := &testServerStream{ctx: ctx}
-	err := RouteAndProcess(ss, func(grpc.ServerStream) error { return nil })
+	err := RouteAndProcess(ss, func(grpc.ServerStream) error {
+		t.Error("handler unexpectedly invoked")
+		return nil
+	})
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("RouteAndProcess() returned error code %v, want %v", status.Code(err), codes.Internal)
 	}

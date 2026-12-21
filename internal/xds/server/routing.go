@@ -29,8 +29,8 @@ import (
 )
 
 // RouteAndProcess routes the incoming RPC to a configured route in the route
-// table and also processes the RPC by running the incoming RPC through any HTTP
-// Filters configured, which invoke handler unless they fail the RPC.
+// table, runs it through any configured HTTP filters, and then invokes handler
+// unless routing or a filter fails the RPC.
 func RouteAndProcess(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 	ctx := ss.Context()
 	conn := transport.GetConnection(ctx)

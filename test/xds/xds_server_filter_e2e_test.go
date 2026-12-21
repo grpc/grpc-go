@@ -33,6 +33,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/internal/stubserver"
 	"google.golang.org/grpc/internal/testutils"
 	"google.golang.org/grpc/internal/testutils/xds/e2e"
 	"google.golang.org/grpc/internal/testutils/xds/e2e/setup"
@@ -79,6 +80,14 @@ func makeStreamingRPC(ctx context.Context, client testgrpc.TestServiceClient) er
 // enter SERVING mode, and returns a TestServiceClient.
 func setupXDSListenerAndClient(t *testing.T, httpFilters ...*v3httppb.HttpFilter) testgrpc.TestServiceClient {
 	t.Helper()
+	return setupXDSListenerAndClientWithStub(t, defaultStubServer(), httpFilters...)
+}
+
+// setupXDSListenerAndClientWithStub is like setupXDSListenerAndClient, but the
+// gRPC server uses the test service implementation from the provided stub
+// server instead of the default one.
+func setupXDSListenerAndClientWithStub(t *testing.T, stub *stubserver.StubServer, httpFilters ...*v3httppb.HttpFilter) testgrpc.TestServiceClient {
+	t.Helper()
 	const serviceName = "my-service"
 	managementServer, nodeID, bootstrapContents, xdsResolver := setup.ManagementServerAndResolver(t)
 
@@ -90,7 +99,7 @@ func setupXDSListenerAndClient(t *testing.T, httpFilters ...*v3httppb.HttpFilter
 			close(servingCh)
 		}
 	})
-	lis, stopServer := setupGRPCServer(t, bootstrapContents, opt)
+	lis, stopServer := setupGRPCServerWithStub(t, bootstrapContents, stub, opt)
 	t.Cleanup(stopServer)
 
 	host, port, err := hostPortFromListener(lis)
@@ -275,27 +284,14 @@ func (s) TestServerSideXDSHTTPFilter_InterceptRPCEarlyRejection(t *testing.T) {
 	}
 }
 
-type eventRecordingStream struct {
-	grpc.ServerStream
-	eventsCh chan<- string
-}
-
-func (w *eventRecordingStream) RecvMsg(m any) error {
-	err := w.ServerStream.RecvMsg(m)
-	if err == nil {
-		w.eventsCh <- "handler"
-	}
-	return err
-}
-
 // Test verifies that multiple server-side xDS HTTP filters in a chain execute
 // their InterceptRPC methods in nested order (filter 1 before -> filter 2
 // before -> handler -> filter 2 after -> filter 1 after) for both Unary and
 // Streaming RPCs.
 func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	typeURL1, typeURL2 := fmt.Sprintf("%s-1", t.Name()), fmt.Sprintf("%s-2", t.Name())
-	eventsCh := make(chan string, 5)
 	wantOrder := []string{"filter-1-before", "filter-2-before", "handler", "filter-2-after", "filter-1-after"}
+	eventsCh := make(chan string, len(wantOrder))
 
 	fb1 := newTrackingHTTPFilterBuilder(typeURL1)
 	fb1.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
@@ -307,9 +303,29 @@ func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	fb2 := newTrackingHTTPFilterBuilder(typeURL2)
 	fb2.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 		eventsCh <- "filter-2-before"
-		err := handler(&eventRecordingStream{ServerStream: ss, eventsCh: eventsCh})
+		err := handler(ss)
 		eventsCh <- "filter-2-after"
 		return err
+	}
+
+	// The stub server's handlers record the "handler" event right before they
+	// return, so the event marks the completion of the handler.
+	stub := &stubserver.StubServer{
+		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
+			eventsCh <- "handler"
+			return &testpb.Empty{}, nil
+		},
+		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+			defer func() { eventsCh <- "handler" }()
+			for {
+				if _, err := stream.Recv(); err != nil {
+					if err == io.EOF {
+						return nil
+					}
+					return err
+				}
+			}
+		},
 	}
 
 	httpfilter.Register(fb1)
@@ -320,7 +336,7 @@ func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	f1 := newHTTPFilter(t, "filter-1", typeURL1, "")
 	f2 := newHTTPFilter(t, "filter-2", typeURL2, "")
 
-	client := setupXDSListenerAndClient(t, f1, f2)
+	client := setupXDSListenerAndClientWithStub(t, stub, f1, f2)
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()

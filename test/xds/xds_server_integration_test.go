@@ -75,28 +75,10 @@ func (l *acceptNotifyingListener) Accept() (net.Conn, error) {
 	return l.Listener.Accept()
 }
 
-// setupGRPCServer performs the following:
-//   - spin up an xDS-enabled gRPC server, configure it with xdsCredentials and
-//     register the test service on it
-//   - create a local TCP listener and start serving on it
-//
-// Returns the following:
-// - local listener on which the xDS-enabled gRPC server is serving on
-// - cleanup function to be invoked by the tests when done
-func setupGRPCServer(t *testing.T, bootstrapContents []byte, opts ...grpc.ServerOption) (net.Listener, func()) {
-	t.Helper()
-
-	// Configure xDS credentials to be used on the server-side.
-	creds, err := xdscreds.NewServerCredentials(xdscreds.ServerOptions{
-		FallbackCreds: insecure.NewCredentials(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Initialize a test gRPC server, assign it to the stub server, and start
-	// the test service.
-	stub := &stubserver.StubServer{
+// defaultStubServer returns a stub server with the default implementation of
+// the test service used by setupGRPCServer.
+func defaultStubServer() *stubserver.StubServer {
+	return &stubserver.StubServer{
 		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
 			return &testpb.Empty{}, nil
 		},
@@ -115,7 +97,37 @@ func setupGRPCServer(t *testing.T, bootstrapContents []byte, opts ...grpc.Server
 			}
 		},
 	}
+}
 
+// setupGRPCServer performs the following:
+//   - spin up an xDS-enabled gRPC server, configure it with xdsCredentials and
+//     register the test service on it
+//   - create a local TCP listener and start serving on it
+//
+// Returns the following:
+// - local listener on which the xDS-enabled gRPC server is serving on
+// - cleanup function to be invoked by the tests when done
+func setupGRPCServer(t *testing.T, bootstrapContents []byte, opts ...grpc.ServerOption) (net.Listener, func()) {
+	t.Helper()
+	return setupGRPCServerWithStub(t, bootstrapContents, defaultStubServer(), opts...)
+}
+
+// setupGRPCServerWithStub is like setupGRPCServer, but registers the test
+// service implementation from the provided stub server instead of the default
+// one.
+func setupGRPCServerWithStub(t *testing.T, bootstrapContents []byte, stub *stubserver.StubServer, opts ...grpc.ServerOption) (net.Listener, func()) {
+	t.Helper()
+
+	// Configure xDS credentials to be used on the server-side.
+	creds, err := xdscreds.NewServerCredentials(xdscreds.ServerOptions{
+		FallbackCreds: insecure.NewCredentials(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Initialize a test gRPC server, assign it to the stub server, and start
+	// the test service.
 	opts = append([]grpc.ServerOption{
 		grpc.Creds(creds),
 		testModeChangeServerOption(t),

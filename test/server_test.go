@@ -560,9 +560,11 @@ func (s) TestXDSFilterWrapperOption_EarlyRejection(t *testing.T) {
 
 	ss := &stubserver.StubServer{
 		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
+			t.Error("EmptyCall handler unexpectedly invoked")
 			return &testpb.Empty{}, nil
 		},
 		FullDuplexCallF: func(testgrpc.TestService_FullDuplexCallServer) error {
+			t.Error("FullDuplexCall handler unexpectedly invoked")
 			return nil
 		},
 	}

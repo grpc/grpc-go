@@ -1431,14 +1431,15 @@ func (s *Server) processRPC(ctx context.Context, stream *transport.ServerStream,
 
 	ss.ctx = newContextWithRPCInfo(ss.ctx, false, ss.codec, ss.compressorV0, ss.compressorV1)
 
-	// Execute the xDS HTTP filter interceptors.
+	// Run the RPC handler, wrapped by the xDS HTTP filter interceptors if
+	// configured.
 	var appErr error
 	if s.opts.streamWrapper != nil {
 		appErr = s.opts.streamWrapper(ss, func(wrappedStream ServerStream) error {
-			return s.callHandler(wrappedStream, stream, info, sd, trInfo)
+			return s.callHandler(wrappedStream, stream.Method(), info, sd, trInfo)
 		})
 	} else {
-		appErr = s.callHandler(ss, stream, info, sd, trInfo)
+		appErr = s.callHandler(ss, stream.Method(), info, sd, trInfo)
 	}
 	if appErr != nil {
 		appStatus, ok := status.FromError(appErr)
@@ -1500,9 +1501,9 @@ func (s *Server) processRPC(ctx context.Context, stream *transport.ServerStream,
 }
 
 // callHandler invokes the stream interceptor, if any, and the method handler
-// of the RPC with ss, the stream to use for the RPC, which is either the
-// stream of the RPC itself or one wrapping it.
-func (s *Server) callHandler(ss ServerStream, stream *transport.ServerStream, info *serviceInfo, sd *StreamDesc, trInfo *traceInfo) error {
+// using stream, which is either the RPC's own stream or one wrapping it. method
+// is the full method name of the RPC.
+func (s *Server) callHandler(stream ServerStream, method string, info *serviceInfo, sd *StreamDesc, trInfo *traceInfo) error {
 	if trInfo != nil {
 		trInfo.tr.LazyLog(&trInfo.firstLine, false)
 	}
@@ -1514,14 +1515,14 @@ func (s *Server) callHandler(ss ServerStream, stream *transport.ServerStream, in
 		// If there is no stream interceptor, or if this is a unary RPC, call
 		// the handler directly. The wrapped unary handler will call the unary
 		// interceptor if it exists.
-		return sd.Handler(server, ss)
+		return sd.Handler(server, stream)
 	}
 	streamInfo := &StreamServerInfo{
-		FullMethod:     stream.Method(),
+		FullMethod:     method,
 		IsClientStream: sd.ClientStreams,
 		IsServerStream: sd.ServerStreams,
 	}
-	return s.opts.streamInt(server, ss, streamInfo, sd.Handler)
+	return s.opts.streamInt(server, stream, streamInfo, sd.Handler)
 }
 
 func (s *Server) handleMalformedMethodName(stream *transport.ServerStream, ti *traceInfo) {

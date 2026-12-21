@@ -724,6 +724,9 @@ func (s) TestHTTPFilterInstantiation(t *testing.T) {
 			var errs []string
 			for _, vh := range urc.vhs {
 				for _, r := range vh.routes {
+					// A nil stream and a nil handler are safe here only
+					// because serverInterceptor returns its error without
+					// using the stream or invoking handler.
 					err := r.interceptor.InterceptRPC(nil, nil)
 					errs = append(errs, err.Error())
 				}

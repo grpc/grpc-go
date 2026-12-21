@@ -136,17 +136,23 @@ type ServerInterceptor interface {
 	// InterceptRPC intercepts an incoming RPC on the server side.
 	//
 	// To let the RPC proceed, implementations must invoke handler exactly
-	// once, with either the original ServerStream or a wrapped ServerStream,
-	// and return the error it returns. handler invokes the subsequent
-	// interceptors and the method handler of the RPC, and returns once the
-	// latter has returned.
+	// once, synchronously, with either the original ServerStream or a wrapped
+	// ServerStream. handler invokes the subsequent interceptors and the method
+	// handler of the RPC, and returns once the latter has returned.
+	// Implementations typically return the error that handler returns but they
+	// may return a different error to override the status of the RPC.
 	//
 	// Returning a non-nil error without invoking handler will terminate the
 	// RPC with that error. Implementations are expected to return an error
 	// created using the status package; otherwise, the RPC will fail with an
 	// UNKNOWN status code.
 	//
-	// Implementations must not return a nil error without invoking handler.
+	// Implementations must invoke handler before returning a nil error. If
+	// they return nil without invoking it, the server ends the RPC with an OK
+	// status even though the method handler never ran.
+	//
+	// Implementations must not use ss, or a stream wrapping it, after
+	// InterceptRPC returns.
 	InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error
 
 	// Close closes the interceptor. No new RPCs will be dispatched to this
