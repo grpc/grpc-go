@@ -21,7 +21,6 @@ package rls
 import (
 	"fmt"
 	"sync/atomic"
-	"unsafe"
 
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/balancer/base"
@@ -66,7 +65,7 @@ type childPolicyWrapper struct {
 	// While this field is written to by the LB policy, it is read by the picker
 	// at Pick time. Making this an atomic to enable the picker to read this value
 	// without a mutex.
-	state unsafe.Pointer // *balancer.State
+	state atomic.Pointer[balancer.State]
 }
 
 // newChildPolicyWrapper creates a child policy wrapper for the given target,
@@ -75,11 +74,11 @@ func newChildPolicyWrapper(target string) *childPolicyWrapper {
 	c := &childPolicyWrapper{
 		target: target,
 		refCnt: 1,
-		state: unsafe.Pointer(&balancer.State{
-			ConnectivityState: connectivity.Connecting,
-			Picker:            base.NewErrPicker(balancer.ErrNoSubConnAvailable),
-		}),
 	}
+	c.state.Store(&balancer.State{
+		ConnectivityState: connectivity.Connecting,
+		Picker:            base.NewErrPicker(balancer.ErrNoSubConnAvailable),
+	})
 	c.logger = internalgrpclog.NewPrefixLogger(logger, fmt.Sprintf("[rls-child-policy-wrapper %s %p] ", c.target, c))
 	c.logger.Infof("Created")
 	return c
@@ -102,8 +101,8 @@ func (c *childPolicyWrapper) releaseRef() bool {
 // build and parse the child policy configuration.
 func (c *childPolicyWrapper) lamify(err error) {
 	c.logger.Warningf("Entering lame mode: %v", err)
-	atomic.StorePointer(&c.state, unsafe.Pointer(&balancer.State{
+	c.state.Store(&balancer.State{
 		ConnectivityState: connectivity.TransientFailure,
 		Picker:            base.NewErrPicker(err),
-	}))
+	})
 }
