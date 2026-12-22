@@ -30,6 +30,19 @@ import (
 
 // FromProto creates a header matcher from the corresponding proto.
 func FromProto(matcherProto *v3routepb.HeaderMatcher) (matcher.HeaderMatcher, error) {
+	m, err := fromProto(matcherProto)
+	if err != nil {
+		return nil, err
+	}
+	// Presence is matched on the header itself, so the flag does not apply to
+	// a present matcher.
+	if _, ok := m.(*matcher.HeaderPresentMatcher); !ok && matcherProto.GetTreatMissingHeaderAsEmpty() {
+		return matcher.NewHeaderTreatMissingAsEmptyMatcher(matcherProto.GetName(), m), nil
+	}
+	return m, nil
+}
+
+func fromProto(matcherProto *v3routepb.HeaderMatcher) (matcher.HeaderMatcher, error) {
 	if matcherProto == nil {
 		return nil, errors.New("input HeaderMatcher proto is nil")
 	}

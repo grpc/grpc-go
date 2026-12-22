@@ -272,3 +272,35 @@ func (hsm *HeaderStringMatcher) Match(md metadata.MD) bool {
 func (hsm *HeaderStringMatcher) String() string {
 	return fmt.Sprintf("headerString:%v:%v", hsm.key, hsm.stringMatcher)
 }
+
+// HeaderTreatMissingAsEmptyMatcher wraps a HeaderMatcher so that a header that
+// is not present is matched as if it were present with an empty value. This
+// implements the treat_missing_header_as_empty field of the xDS HeaderMatcher.
+type HeaderTreatMissingAsEmptyMatcher struct {
+	key     string
+	matcher HeaderMatcher
+}
+
+// NewHeaderTreatMissingAsEmptyMatcher returns a matcher that delegates to m,
+// treating a missing header with the given key as an empty header.
+func NewHeaderTreatMissingAsEmptyMatcher(key string, m HeaderMatcher) *HeaderTreatMissingAsEmptyMatcher {
+	return &HeaderTreatMissingAsEmptyMatcher{key: strings.ToLower(key), matcher: m}
+}
+
+// Match returns whether the passed in HTTP Headers match according to the
+// wrapped matcher, with a missing header treated as empty.
+func (htm *HeaderTreatMissingAsEmptyMatcher) Match(md metadata.MD) bool {
+	if _, ok := md[htm.key]; ok {
+		return htm.matcher.Match(md)
+	}
+	withEmpty := make(metadata.MD, len(md)+1)
+	for k, v := range md {
+		withEmpty[k] = v
+	}
+	withEmpty[htm.key] = []string{""}
+	return htm.matcher.Match(withEmpty)
+}
+
+func (htm *HeaderTreatMissingAsEmptyMatcher) String() string {
+	return fmt.Sprintf("headerTreatMissingAsEmpty:%v", htm.matcher)
+}
