@@ -421,10 +421,10 @@ func (r *requestedServerNameMatcher) match(*rpcData) bool {
 	return r.stringMatcher.Match("")
 }
 
-// authenticatedMatcher matches on the name of the Principal. If set, the URI
-// SAN or DNS SAN in that order is used from the certificate, otherwise the
-// subject field is used. If unset, it applies to any user that is
-// authenticated. authenticatedMatcher implements the matcher interface.
+// authenticatedMatcher matches on the name of the Principal. If set, it matches
+// if any URI SAN, any DNS SAN or the subject field of the certificate matches.
+// If unset, it applies to any user that is authenticated. authenticatedMatcher
+// implements the matcher interface.
 type authenticatedMatcher struct {
 	stringMatcher *internalmatcher.StringMatcher
 }
@@ -458,23 +458,19 @@ func (am *authenticatedMatcher) match(data *rpcData) bool {
 		return am.stringMatcher.Match("")
 	}
 	cert := data.certs[0]
-	// Use the first non-empty identity source in priority order:
-	// URI SANs, then DNS SANs, then Subject.
-	if len(cert.URIs) > 0 {
-		for _, uriSAN := range cert.URIs {
-			if am.stringMatcher.Match(uriSAN.String()) {
-				return true
-			}
+	// "If there is a client certificate, the principal_name is said to match if
+	// any SubjectAltName entry with URI type (type 6) matches, any
+	// SubjectAltName entry with DNS type (type 2) matches, or the Subject's
+	// distinguished name formatted as an RFC 2253 Name matches." - A41
+	for _, uriSAN := range cert.URIs {
+		if am.stringMatcher.Match(uriSAN.String()) {
+			return true
 		}
-		return false
 	}
-	if len(cert.DNSNames) > 0 {
-		for _, dnsSAN := range cert.DNSNames {
-			if am.stringMatcher.Match(dnsSAN) {
-				return true
-			}
+	for _, dnsSAN := range cert.DNSNames {
+		if am.stringMatcher.Match(dnsSAN) {
+			return true
 		}
-		return false
 	}
 	return am.stringMatcher.Match(cert.Subject.String())
 }

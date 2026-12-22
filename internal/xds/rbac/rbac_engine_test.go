@@ -1637,9 +1637,9 @@ func (s) TestChainEngine(t *testing.T) {
 				},
 			},
 			rbacQueries: []rbacQuery{
-				// This incoming RPC should match the service admin policy. No
-				// authentication info is provided, so the authenticated matcher
-				// evaluates the empty string.
+				// This incoming RPC should match the service admin policy. The
+				// client certificate has a URI SAN that does not match, but its
+				// subject is empty and matches the empty string.
 				{
 					rpcData: &rpcData{
 						fullMethod: "some method",
@@ -1661,7 +1661,7 @@ func (s) TestChainEngine(t *testing.T) {
 							},
 						},
 					},
-					wantStatusCode: codes.PermissionDenied,
+					wantStatusCode: codes.OK,
 				},
 				{
 					rpcData: &rpcData{
@@ -2504,7 +2504,9 @@ func createXDSTypedStruct(t *testing.T, in map[string]any, name string) *anypb.A
 	return customConfig
 }
 
-func TestAuthenticatedMatcherIdentitySourcePrecedence(t *testing.T) {
+// Tests that the authenticated matcher matches if any URI SAN, any DNS SAN or
+// the subject of the client certificate matches, as specified in gRFC A41.
+func TestAuthenticatedMatcherIdentitySources(t *testing.T) {
 	tests := []struct {
 		name            string
 		uris            []string
@@ -2520,18 +2522,18 @@ func TestAuthenticatedMatcherIdentitySourcePrecedence(t *testing.T) {
 			wantMatch:       true,
 		},
 		{
-			name:            "uriSANPresentDoesNotFallbackToDNS",
+			name:            "dnsSANMatchesWhenURIPresent",
 			uris:            []string{"spiffe://corp.example/svc/other"},
-			dnsNames:        []string{"spiffe://corp.example/svc/legitimate"},
-			matcherContains: "spiffe://corp.example/svc/legitimate",
-			wantMatch:       false,
+			dnsNames:        []string{"other.internal", "svc.legitimate.internal"},
+			matcherContains: "svc.legitimate.internal",
+			wantMatch:       true,
 		},
 		{
-			name:            "uriSANPresentDoesNotFallbackToSubject",
+			name:            "subjectMatchesWhenURIPresent",
 			uris:            []string{"spiffe://corp.example/svc/other"},
-			subjectCN:       "spiffe://corp.example/svc/legitimate",
-			matcherContains: "spiffe://corp.example/svc/legitimate",
-			wantMatch:       false,
+			subjectCN:       "svc.legitimate.internal",
+			matcherContains: "svc.legitimate.internal",
+			wantMatch:       true,
 		},
 		{
 			name:            "dnsSANPresentAndMatchesWhenNoURI",
@@ -2540,10 +2542,18 @@ func TestAuthenticatedMatcherIdentitySourcePrecedence(t *testing.T) {
 			wantMatch:       true,
 		},
 		{
-			name:            "dnsSANPresentDoesNotFallbackToSubject",
+			name:            "subjectMatchesWhenDNSPresent",
 			dnsNames:        []string{"svc.other.internal"},
 			subjectCN:       "svc.legitimate.internal",
 			matcherContains: "svc.legitimate.internal",
+			wantMatch:       true,
+		},
+		{
+			name:            "noneMatches",
+			uris:            []string{"spiffe://corp.example/svc/other"},
+			dnsNames:        []string{"svc.other.internal"},
+			subjectCN:       "other",
+			matcherContains: "legitimate",
 			wantMatch:       false,
 		},
 		{
