@@ -39,6 +39,8 @@ import (
 
 var randIntN = rand.IntN
 
+var errChildClosed = errors.New("endpointsharding: NewSubConn called after child balancer was closed")
+
 // ChildState is the state of a child balancer.
 type ChildState struct {
 	Endpoint resolver.Endpoint // Endpoint of the child balancer.
@@ -346,9 +348,17 @@ type endpointState struct {
 
 func (es *endpointState) NewSubConn(addrs []resolver.Address, opts balancer.NewSubConnOptions) (balancer.SubConn, error) {
 	if es.closed.Load() {
-		return nil, errors.New("endpointsharding: NewSubConn called after child balancer was closed")
+		return nil, errChildClosed
 	}
-	return es.ClientConn.NewSubConn(addrs, opts)
+	sc, err := es.ClientConn.NewSubConn(addrs, opts)
+	if err != nil {
+		return nil, err
+	}
+	if es.closed.Load() { // child balancer was closed during this call
+		sc.Shutdown()
+		return nil, errChildClosed
+	}
+	return sc, nil
 }
 
 func (es *endpointState) UpdateState(state balancer.State) {

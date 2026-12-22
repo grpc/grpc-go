@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/balancer/base"
 	"google.golang.org/grpc/connectivity"
 	iringhash "google.golang.org/grpc/internal/ringhash"
 	"google.golang.org/grpc/internal/testutils"
@@ -177,6 +178,7 @@ func (s) TestPickerIdleEndpointCallsExitIdle(t *testing.T) {
 	exitIdleCalled := false
 	es := epStates[testSubConns[0].String()]
 	es.exitIdle = func() { exitIdleCalled = true }
+	es.state.Picker = base.NewErrPicker(errors.New("child picker should not be called"))
 	epStates[testSubConns[0].String()] = es
 	p := &picker{
 		ring:           ring,
