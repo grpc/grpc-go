@@ -60,11 +60,14 @@ func makeStreamingRPC(ctx context.Context, client testgrpc.TestServiceClient) er
 	if err != nil {
 		return fmt.Errorf("FullDuplexCall() failed: %w", err)
 	}
-	if err := stream.Send(&testpb.StreamingOutputCallRequest{}); err != nil {
+	// If the server terminates the stream early, Send returns io.EOF and the
+	// actual RPC status must be retrieved via Recv.
+	if err := stream.Send(&testpb.StreamingOutputCallRequest{}); err == nil {
+		if err := stream.CloseSend(); err != nil {
+			return fmt.Errorf("stream.CloseSend() failed: %w", err)
+		}
+	} else if err != io.EOF {
 		return fmt.Errorf("stream.Send() failed: %w", err)
-	}
-	if err := stream.CloseSend(); err != nil {
-		return fmt.Errorf("stream.CloseSend() failed: %w", err)
 	}
 	if _, err := stream.Recv(); err != io.EOF {
 		return err
