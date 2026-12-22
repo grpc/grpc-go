@@ -45,7 +45,6 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/internal"
 	"google.golang.org/grpc/internal/channelz"
-	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpctest"
 	"google.golang.org/grpc/internal/leakcheck"
 	imem "google.golang.org/grpc/internal/mem"
@@ -773,7 +772,7 @@ func (s) TestClientTransportDrainsAfterStreamIDExhausted(t *testing.T) {
 // as a protocol error and preserves maxStreamID.
 func (s) TestServerOperateHeadersTruncatedStreamIDMonotonicity(t *testing.T) {
 	serverTransport := &http2Server{
-		controlBuf: newControlBuffer(make(<-chan struct{}), true),
+		controlBuf: newControlBuffer(make(<-chan struct{}), serverSide),
 	}
 	ctx, ctxCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer ctxCancel()
@@ -1077,6 +1076,152 @@ func (s) TestGracefulClose(t *testing.T) {
 		t.Fatalf("Client expected EOF from the server. Got: %v", err)
 	}
 	wg.Wait()
+}
+
+// TestNewStreamOnDrainingTransport ensures NewStream returns promptly when the
+// client transport is draining and a stream is still open. Verifies that it
+// does not hang when the context has no deadline.
+func (s) TestNewStreamOnDrainingTransport(t *testing.T) {
+	server, ct, cancel := setUp(t, 0, pingpong)
+	defer cancel()
+	defer server.stop()
+
+	ctx, ctxCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer ctxCancel()
+
+	// Open a stream and complete one exchange so it is established.
+	// GracefulClose then drains instead of closing the transport immediately.
+	s, err := ct.NewStream(ctx, &CallHdr{}, nil)
+	if err != nil {
+		t.Fatalf("NewStream() returned error %v, want nil", err)
+	}
+	exchangePingPong(t, s)
+
+	ct.GracefulClose()
+
+	// Cancellable so a hanging NewStream is released when the test fails.
+	// The context has no deadline: that is the case that used to block forever.
+	noDeadline, noDeadlineCancel := context.WithCancel(context.Background())
+	defer noDeadlineCancel()
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := ct.NewStream(noDeadline, &CallHdr{}, nil)
+		doneCh <- err
+	}()
+	select {
+	case err := <-doneCh:
+		var nse *NewStreamError
+		if !errors.As(err, &nse) || nse.Err != ErrConnClosing || !nse.AllowTransparentRetry {
+			t.Fatalf("NewStream() returned error %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
+		}
+	case <-ctx.Done():
+		noDeadlineCancel()
+		// Wait for the goroutine to exit so it doesn't leak.
+		<-doneCh
+		t.Fatal("NewStream timed out waiting to return an error after graceful close")
+	}
+
+	// Finish the open stream so the draining transport closes.
+	finishPingPong(t, s)
+}
+
+// TestNewStreamWaitingForQuotaOnGracefulClose covers a NewStream that is
+// already blocked because the stream quota is exhausted when GracefulClose is
+// called. Verifies that it returns ErrConnClosing promptly even though the
+// streams that hold the quota stay open.
+func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
+	const maxStreams = 2
+	server, ct, cancel := setUpWithOptions(t, 0, &ServerConfig{
+		BufferPool: mem.DefaultBufferPool(),
+		MaxStreams: maxStreams,
+	}, pingpong, ConnectOptions{
+		BufferPool: mem.DefaultBufferPool(),
+	})
+	defer cancel()
+	defer server.stop()
+
+	ctx, ctxCancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer ctxCancel()
+
+	// Fill every slot and leave the streams established so GracefulClose drains
+	// instead of closing the transport.
+	streams := make([]*ClientStream, maxStreams)
+	for i := range streams {
+		s, err := ct.NewStream(ctx, &CallHdr{}, nil)
+		if err != nil {
+			t.Fatalf("NewStream() returned error %v, want nil", err)
+		}
+		exchangePingPong(t, s)
+		streams[i] = s
+	}
+
+	// Use a cancellable context with no deadline.
+	noDeadlineCtx, noDeadlineCancel := context.WithCancel(context.Background())
+	defer noDeadlineCancel()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		_, err := ct.NewStream(noDeadlineCtx, &CallHdr{}, nil)
+		doneCh <- err
+	}()
+
+	select {
+	case err := <-doneCh:
+		t.Fatalf("NewStream returned before a quota slot was free: %v", err)
+	case <-time.After(defaultTestShortTimeout):
+	}
+
+	ct.GracefulClose()
+
+	// Both streams are still open, so no quota is returned. The waiter must be
+	// woken by GracefulClose itself.
+	select {
+	case err := <-doneCh:
+		var nse *NewStreamError
+		if !errors.As(err, &nse) || nse.Err != ErrConnClosing || !nse.AllowTransparentRetry {
+			t.Fatalf("NewStream() returned %v, want NewStreamError{Err: ErrConnClosing, AllowTransparentRetry: true}", err)
+		}
+	case <-ctx.Done():
+		noDeadlineCancel()
+		<-doneCh
+		t.Fatal("Timeout waiting for blocked NewStream to return after GracefulClose")
+	}
+
+	// Finish the open streams so the draining transport closes.
+	for _, s := range streams {
+		finishPingPong(t, s)
+	}
+}
+
+// exchangePingPong writes one framed message on s and reads the echoed response
+// from a pingpong server, ensuring the stream is established.
+func exchangePingPong(t *testing.T, s *ClientStream) {
+	t.Helper()
+	msg := make([]byte, 1024)
+	outgoingHeader := make([]byte, 5)
+	binary.BigEndian.PutUint32(outgoingHeader[1:], uint32(len(msg)))
+	if err := s.Write(outgoingHeader, newBufferSlice(msg), &WriteOptions{}); err != nil {
+		t.Fatalf("Error while writing: %v", err)
+	}
+	incomingHeader := make([]byte, 5)
+	if _, err := s.readTo(incomingHeader); err != nil {
+		t.Fatalf("Error while reading: %v", err)
+	}
+	sz := binary.BigEndian.Uint32(incomingHeader[1:])
+	if _, err := s.readTo(make([]byte, int(sz))); err != nil {
+		t.Fatalf("Error while reading: %v", err)
+	}
+}
+
+// finishPingPong half-closes s and waits for the pingpong server's EOF.
+func finishPingPong(t *testing.T, s *ClientStream) {
+	t.Helper()
+	if err := s.Write(nil, nil, &WriteOptions{Last: true}); err != nil {
+		t.Fatalf("Error while writing: %v", err)
+	}
+	if _, err := s.readTo(make([]byte, 5)); err != io.EOF {
+		t.Fatalf("s.readTo() returned err = %v, want io.EOF", err)
+	}
 }
 
 func (s) TestLargeMessageSuspension(t *testing.T) {
@@ -2852,7 +2997,7 @@ func newTestHTTP2Client(cs *ClientStream) *http2Client {
 		activeStreams: map[uint32]*ClientStream{
 			1: cs,
 		},
-		controlBuf: newControlBuffer(make(<-chan struct{}), false),
+		controlBuf: newControlBuffer(make(<-chan struct{}), clientSide),
 	}
 }
 
@@ -4016,7 +4161,7 @@ func (s) TestClientTransport_Handle1xxHeaders(t *testing.T) {
 			activeStreams: map[uint32]*ClientStream{
 				0: ts,
 			},
-			controlBuf: newControlBuffer(make(<-chan struct{}), false),
+			controlBuf: newControlBuffer(make(<-chan struct{}), clientSide),
 		}
 	}
 
@@ -4534,40 +4679,6 @@ func (s) TestRecvBufferCompactionSkippedLargeBuffer(t *testing.T) {
 	}
 	if b.uncompactedBytes != 0 {
 		t.Fatalf("Got uncompactedBytes %d, want %d", b.uncompactedBytes, 0)
-	}
-
-	select {
-	case msg1 := <-b.c:
-		msg1.buffer.Free()
-	default:
-		t.Fatal("Expected first message to be in the channel, but channel is empty")
-	}
-	for _, msg := range b.backlog {
-		if msg.buffer != nil {
-			msg.buffer.Free()
-		}
-	}
-}
-
-func (s) TestRecvBufferCompactionDisabled(t *testing.T) {
-	testutils.SetEnvConfig(t, &envconfig.EnableReceiveBufferCompaction, false)
-
-	pool := mem.DefaultBufferPool()
-	b := &recvBuffer{}
-	b.init(pool)
-
-	numMessages := imem.BufferPoolingThreshold + 2
-	payload := []byte{0x0a}
-
-	for i := 0; i < numMessages; i++ {
-		b.put(recvMsg{buffer: mem.Copy(payload, pool)})
-	}
-
-	// Verify no compaction occurred.
-	// The first message is in the channel.
-	// The remaining (numMessages - 1) messages should be in the backlog.
-	if got, want := len(b.backlog), numMessages-1; got != want {
-		t.Fatalf("Got backlog length %d, want %d", got, want)
 	}
 
 	select {

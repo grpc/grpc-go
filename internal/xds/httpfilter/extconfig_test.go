@@ -23,9 +23,11 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/internal/grpctest"
+	"google.golang.org/grpc/internal/xds/grpcservice"
 	"google.golang.org/grpc/internal/xds/matcher"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -34,6 +36,7 @@ import (
 	v3mutationpb "github.com/envoyproxy/go-control-plane/envoy/config/common/mutation_rules/v3"
 	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3matcherpb "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
+	xdscreds "google.golang.org/grpc/internal/xds/credentials"
 )
 
 type s struct {
@@ -149,6 +152,18 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 				{Header: &v3corepb.HeaderValue{Key: "a", Value: "1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
 			},
 			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{},
+			wantErr: true,
+		},
+		{
+			name: "DisallowExprMatch_DisallowIsErrorIsTrue_NoPartialMutation",
+			hmr:  &HeaderMutationRules{DisallowExpr: regexp.MustCompile("^a1$"), DisallowIsError: true},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "k1", Value: "v1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &v3corepb.HeaderValue{Key: "a1", Value: "v1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{"initial": []string{"val"}},
+			wantMD:  metadata.MD{"initial": []string{"val"}},
 			wantErr: true,
 		},
 		{
@@ -220,7 +235,7 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 			name: "InvalidHeaderKeyTooLong",
 			hmr:  &HeaderMutationRules{},
 			hvos: []*v3corepb.HeaderValueOption{
-				{Header: &v3corepb.HeaderValue{Key: strings.Repeat("a", 16385), Value: "1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &v3corepb.HeaderValue{Key: strings.Repeat("a", maxHeaderSize+1), Value: "1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
 			},
 			inputMD: metadata.MD{},
 			wantErr: true,
@@ -274,7 +289,7 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 			name: "InvalidHeaderValueTooLong",
 			hmr:  &HeaderMutationRules{},
 			hvos: []*v3corepb.HeaderValueOption{
-				{Header: &v3corepb.HeaderValue{Key: "a", Value: strings.Repeat("1", 16385)}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &v3corepb.HeaderValue{Key: "a", Value: strings.Repeat("1", maxHeaderSize+1)}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
 			},
 			inputMD: metadata.MD{},
 			wantErr: true,
@@ -283,7 +298,7 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 			name: "InvalidBinaryHeaderValueTooLong",
 			hmr:  &HeaderMutationRules{},
 			hvos: []*v3corepb.HeaderValueOption{
-				{Header: &v3corepb.HeaderValue{Key: "a-bin", RawValue: make([]byte, 16385)}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+				{Header: &v3corepb.HeaderValue{Key: "a-bin", RawValue: make([]byte, maxHeaderSize+1)}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
 			},
 			inputMD: metadata.MD{},
 			wantErr: true,
@@ -296,6 +311,61 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 			},
 			inputMD: metadata.MD{},
 			wantMD:  metadata.MD{"a-bin": []string{string([]byte{1, 2, 3})}},
+		},
+		{
+			// A header key at the 32 KiB limit is accepted, per gRFC A102.
+			name: "HeaderKeyAt32K",
+			hmr:  &HeaderMutationRules{},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: strings.Repeat("a", maxHeaderSize), Value: "1"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{strings.Repeat("a", maxHeaderSize): []string{"1"}},
+		},
+		{
+			name: "HeaderValueAt32K",
+			hmr:  &HeaderMutationRules{},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "a", Value: strings.Repeat("1", maxHeaderSize)}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{"a": []string{strings.Repeat("1", maxHeaderSize)}},
+		},
+		{
+			name: "BinaryHeaderValueAt32K",
+			hmr:  &HeaderMutationRules{},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "a-bin", RawValue: make([]byte, maxHeaderSize)}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{"a-bin": []string{string(make([]byte, maxHeaderSize))}},
+		},
+		{
+			name: "RawValuePreferredForNonBinHeader",
+			hmr:  &HeaderMutationRules{},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "x-foo", Value: "value", RawValue: []byte("raw")}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{"x-foo": []string{"raw"}},
+		},
+		{
+			name: "RawValueEmptyFallsBackToValue",
+			hmr:  &HeaderMutationRules{},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "a-bin", Value: "value"}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{},
+			wantMD:  metadata.MD{"a-bin": []string{"value"}},
+		},
+		{
+			name: "InvalidRawValueNonPrintable",
+			hmr:  &HeaderMutationRules{},
+			hvos: []*v3corepb.HeaderValueOption{
+				{Header: &v3corepb.HeaderValue{Key: "x-nul", Value: "ok", RawValue: []byte("a\x00b")}, AppendAction: v3corepb.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD},
+			},
+			inputMD: metadata.MD{},
+			wantErr: true,
 		},
 		{
 			name: "AppendIfExistsOrAdd_Exists",
@@ -376,11 +446,10 @@ func (s) TestHeaderMutationRules_ApplyAdditons(t *testing.T) {
 			if err := tt.hmr.ApplyAdditions(tt.hvos, tt.inputMD); (err != nil) != tt.wantErr {
 				t.Fatalf("ApplyAdditions() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if tt.wantErr {
-				return
-			}
-			if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
-				t.Fatalf("ApplyAdditions() returned diff in metadata (-want +got):\n%s", diff)
+			if tt.wantMD != nil {
+				if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
+					t.Fatalf("ApplyAdditions() returned diff in metadata (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -421,6 +490,15 @@ func (s) TestHeaderMutationRules_ApplyRemovals(t *testing.T) {
 			hmr:             &HeaderMutationRules{DisallowExpr: regexp.MustCompile("^a$"), DisallowIsError: true},
 			headersToRemove: []string{"a"},
 			inputMD:         metadata.MD{"a": []string{"1"}},
+			wantMD:          metadata.MD{"a": []string{"1"}},
+			wantErr:         true,
+		},
+		{
+			name:            "DisallowExprMatch_DisallowIsErrorIsTrue_NoPartialMutation",
+			hmr:             &HeaderMutationRules{DisallowExpr: regexp.MustCompile("^a1$"), DisallowIsError: true},
+			headersToRemove: []string{"k1", "a1"},
+			inputMD:         metadata.MD{"k1": []string{"v1"}, "a1": []string{"v1"}},
+			wantMD:          metadata.MD{"k1": []string{"v1"}, "a1": []string{"v1"}},
 			wantErr:         true,
 		},
 		{
@@ -475,8 +553,8 @@ func (s) TestHeaderMutationRules_ApplyRemovals(t *testing.T) {
 		{
 			name:            "InvalidHeaderKeyTooLong",
 			hmr:             &HeaderMutationRules{},
-			headersToRemove: []string{strings.Repeat("a", 16385)},
-			inputMD:         metadata.MD{strings.Repeat("a", 16385): []string{"1"}},
+			headersToRemove: []string{strings.Repeat("a", maxHeaderSize+1)},
+			inputMD:         metadata.MD{strings.Repeat("a", maxHeaderSize+1): []string{"1"}},
 			wantErr:         true,
 		},
 		{
@@ -521,11 +599,10 @@ func (s) TestHeaderMutationRules_ApplyRemovals(t *testing.T) {
 			if err := tt.hmr.ApplyRemovals(tt.headersToRemove, tt.inputMD); (err != nil) != tt.wantErr {
 				t.Fatalf("ApplyRemovals() error = %v, wantErr %v", err, tt.wantErr)
 			}
-			if tt.wantErr {
-				return
-			}
-			if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
-				t.Fatalf("ApplyRemovals() returned diff in metadata (-want +got):\n%s", diff)
+			if tt.wantMD != nil {
+				if diff := cmp.Diff(tt.wantMD, tt.inputMD); diff != "" {
+					t.Fatalf("ApplyRemovals() returned diff in metadata (-want +got):\n%s", diff)
+				}
 			}
 		})
 	}
@@ -706,6 +783,55 @@ func (s) TestConstructHeaderMap(t *testing.T) {
 			}
 			if diff := cmp.Diff(tt.wantHeaderMap, gotHeaderMap, protocmp.Transform()); diff != "" {
 				t.Fatalf("constructHeaderMap() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// Tests that channel sharing considers the target and the credential
+// identities, and ignores the per-RPC timeout and initial metadata.
+func (s) TestSharesChannel(t *testing.T) {
+	insecureCreds := func() *xdscreds.ChannelCreds {
+		return xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "insecure"}, nil)
+	}
+	const target = "dns:///proc-server:443"
+
+	tests := []struct {
+		name string
+		a, b *grpcservice.Config
+		want bool
+	}{
+		{
+			name: "equal_identities_share_despite_timeout_and_metadata",
+			a:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds(), Timeout: time.Second},
+			b:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds(), InitialMetadata: metadata.Pairs("k", "v")},
+			want: true,
+		},
+		{
+			name: "different_targets",
+			a:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds()},
+			b:    &grpcservice.Config{TargetURI: "dns:///other:443", ChannelCredentials: insecureCreds()},
+			want: false,
+		},
+		{
+			name: "different_channel_creds",
+			a:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds()},
+			b:    &grpcservice.Config{TargetURI: target, ChannelCredentials: xdscreds.NewChannelCreds(nil, xdscreds.Identity{Type: "other"}, nil)},
+			want: false,
+		},
+		{
+			name: "different_call_creds",
+			a:    &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds()},
+			b: &grpcservice.Config{TargetURI: target, ChannelCredentials: insecureCreds(), CallCredentials: []*xdscreds.CallCreds{
+				xdscreds.NewCallCreds(nil, xdscreds.Identity{Type: "access_token"}, nil),
+			}},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SharesChannel(tt.a, tt.b); got != tt.want {
+				t.Errorf("SharesChannel() = %v, want %v", got, tt.want)
 			}
 		})
 	}
