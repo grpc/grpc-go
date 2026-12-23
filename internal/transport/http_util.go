@@ -36,7 +36,6 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/internal/envconfig"
 	imem "google.golang.org/grpc/internal/mem"
 	"google.golang.org/grpc/internal/transport/readyreader"
 	"google.golang.org/grpc/mem"
@@ -334,7 +333,9 @@ func (w *bufWriter) Write(b []byte) (int, error) {
 		return n, toIOError(err)
 	}
 	if w.bufHandle == nil {
-		w.bufHandle = w.pool.Get(w.batchSize)
+		// The buffer doesn't need to be initialized since only the bytes
+		// written to it are flushed.
+		w.bufHandle = w.pool.GetUninitialized(w.batchSize)
 	}
 	buf := *w.bufHandle
 	written := 0
@@ -428,11 +429,9 @@ func bufferedReader(r io.Reader, bufSize int) io.Reader {
 	if bufSize <= 0 {
 		return r
 	}
-	if envconfig.EnableHTTPFramerReadBufferPooling {
-		if rr := readyreader.NewNonBlocking(r); rr != nil {
-			readPool := ioBufferPool(bufSize)
-			return readyreader.NewBuffered(rr, bufSize, readPool)
-		}
+	if rr := readyreader.NewNonBlocking(r); rr != nil {
+		readPool := ioBufferPool(bufSize)
+		return readyreader.NewBuffered(rr, bufSize, readPool)
 	}
 	return bufio.NewReaderSize(r, bufSize)
 }
@@ -609,7 +608,7 @@ func ioBufferPool(size int) *imem.SimpleBufferPool {
 	if ok {
 		return pool
 	}
-	pool = imem.NewDirtySimplePool()
+	pool = &imem.SimpleBufferPool{}
 	ioBufferPoolMap[size] = pool
 	return pool
 }

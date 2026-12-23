@@ -34,82 +34,66 @@ func Test(t *testing.T) {
 	grpctest.RunSubTests(t, s{})
 }
 
-func (s) TestBufferPool_Clears(t *testing.T) {
-	poolConfigs := []struct {
+// marker is the byte written to buffers before they are returned to a pool,
+// to detect whether a reused buffer was cleared.
+const marker = 0xAA
+
+// TestSimpleBufferPool_Clears verifies that reused buffers are cleared when
+// they are fetched using Get, and are not cleared when they are fetched using
+// GetUninitialized.
+func (s) TestSimpleBufferPool_Clears(t *testing.T) {
+	const bufferSize = 8
+	getters := []struct {
 		name        string
-		factory     func() (*mem.BinaryTieredBufferPool, error)
+		get         func(pool *mem.SimpleBufferPool, size int) *[]byte
 		wantCleared bool
-		bufferSize  int
 	}{
 		{
-			name: "regular_sized",
-			factory: func() (*mem.BinaryTieredBufferPool, error) {
-				return mem.NewBinaryTieredBufferPool(3) // 8 bytes
-			},
-			bufferSize:  8,
+			name:        "Get",
+			get:         func(pool *mem.SimpleBufferPool, size int) *[]byte { return pool.Get(size) },
 			wantCleared: true,
 		},
 		{
-			name: "regular_fallback",
-			factory: func() (*mem.BinaryTieredBufferPool, error) {
-				return mem.NewBinaryTieredBufferPool(3)
-			},
-			bufferSize:  10,
-			wantCleared: true,
-		},
-		{
-			name: "dirty_sized",
-			factory: func() (*mem.BinaryTieredBufferPool, error) {
-				return mem.NewDirtyBinaryTieredBufferPool(3)
-			},
-			bufferSize:  8,
-			wantCleared: false,
-		},
-		{
-			name: "dirty_fallback",
-			factory: func() (*mem.BinaryTieredBufferPool, error) {
-				return mem.NewDirtyBinaryTieredBufferPool(3)
-			},
-			bufferSize:  10,
+			name:        "GetUninitialized",
+			get:         func(pool *mem.SimpleBufferPool, size int) *[]byte { return pool.GetUninitialized(size) },
 			wantCleared: false,
 		},
 	}
 
-	for _, tc := range poolConfigs {
-		t.Run(tc.name, func(t *testing.T) {
-			pool, err := tc.factory()
-			if err != nil {
-				t.Fatalf("Failed to create pool: %v", err)
-			}
+	for _, getter := range getters {
+		t.Run(getter.name, func(t *testing.T) {
+			pool := &mem.SimpleBufferPool{}
 
 			for {
-				buf1 := pool.Get(tc.bufferSize)
+				buf1 := pool.Get(bufferSize)
 				// Mark the buffer with data.
 				for i := range *buf1 {
-					(*buf1)[i] = 0xAA
+					(*buf1)[i] = marker
 				}
 				pool.Put(buf1)
 
-				buf2 := pool.Get(tc.bufferSize)
-				// Check if we got the same underlying array.
+				buf2 := getter.get(pool, bufferSize)
+				if got, want := len(*buf2), bufferSize; got != want {
+					t.Fatalf("Buffer length = %d, want %d", got, want)
+				}
+				// Check if we got the same underlying array. This test is
+				// only relevant if a buffer is reused, otherwise try again.
+				// Buffers may not be reused if a GC cycle runs between putting
+				// the buffer back in the pool and getting a new one.
 				if unsafe.SliceData(*buf1) != unsafe.SliceData(*buf2) {
 					pool.Put(buf2)
 					continue
 				}
 
-				// We have a reused buffer. Check if it's cleared.
-				gotCleared := true
-				for _, b := range *buf2 {
-					if b != 0 {
-						gotCleared = false
-						break
+				wantByte := byte(marker)
+				if getter.wantCleared {
+					wantByte = 0
+				}
+				for i, b := range *buf2 {
+					if b != wantByte {
+						t.Fatalf("Reused buffer has byte %#x at index %d, want %#x (wantCleared = %t)", b, i, wantByte, getter.wantCleared)
 					}
 				}
-
-				if tc.wantCleared != gotCleared {
-					t.Fatalf("buffer cleared state mismatch: want %t, got %v", tc.wantCleared, gotCleared)
-				}
-
 				pool.Put(buf2)
 				break
 			}

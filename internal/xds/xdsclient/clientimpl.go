@@ -91,11 +91,11 @@ var (
 	})
 )
 
-// clientImpl embed xdsclient.XDSClient and implement internal XDSClient
+// clientImpl embeds xdsclient.Client and implements the internal XDSClient
 // interface with ref counting so that it can be shared by the xds resolver and
 // balancer implementations, across multiple ClientConns and Servers.
 type clientImpl struct {
-	*xdsclient.XDSClient // TODO: #8313 - get rid of embedding, if possible.
+	*xdsclient.Client // TODO: #8313 - get rid of embedding, if possible.
 
 	// The following fields are initialized at creation time and are read-only
 	// after that.
@@ -103,7 +103,7 @@ type clientImpl struct {
 	bootstrapConfig *bootstrap.Config
 	logger          *grpclog.PrefixLogger
 	target          string
-	lrsClient       *lrsclient.LRSClient
+	lrsClient       *lrsclient.Client
 
 	// Accessed atomically
 	refCount int32
@@ -134,7 +134,7 @@ func (mr *metricsReporter) ReportMetric(metric any) {
 	}
 }
 
-func newClientImpl(config *bootstrap.Config, metricsRecorder estats.MetricsRecorder, target string, watchExpiryTimeout time.Duration) (*clientImpl, error) {
+func newClientImpl(config *bootstrap.Config, metricsRecorder estats.MetricsRecorder, target string, watchExpiryTimeout, minLoadReportingInterval time.Duration) (*clientImpl, error) {
 	gConfig, err := BuildXDSClientConfig(config, metricsRecorder, target, watchExpiryTimeout)
 	if err != nil {
 		return nil, err
@@ -144,14 +144,15 @@ func newClientImpl(config *bootstrap.Config, metricsRecorder estats.MetricsRecor
 		return nil, err
 	}
 	lrsC, err := lrsclient.New(lrsclient.Config{
-		Node:             gConfig.Node,
-		TransportBuilder: gConfig.TransportBuilder,
+		Node:                     gConfig.Node,
+		TransportBuilder:         gConfig.TransportBuilder,
+		MinLoadReportingInterval: minLoadReportingInterval,
 	})
 	if err != nil {
 		return nil, err
 	}
 	c := &clientImpl{
-		XDSClient:       client,
+		Client:          client,
 		xdsClientConfig: gConfig,
 		bootstrapConfig: config,
 		target:          target,
