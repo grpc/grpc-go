@@ -91,7 +91,7 @@ type trackingHTTPFilterBuilder struct {
 	closeSendCount        atomic.Int32
 	typeURL               string
 	pathCh                chan string
-	interceptRPCFunc      func(ss grpc.ServerStream) (grpc.ServerStream, error)
+	interceptRPCFunc      func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error
 }
 
 func newTrackingHTTPFilterBuilder(typeURL string) *trackingHTTPFilterBuilder {
@@ -148,18 +148,18 @@ type trackingServerInterceptor struct {
 	basePath string
 }
 
-func (i *trackingServerInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
+func (i *trackingServerInterceptor) InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 	i.parent.interceptRPCCount.Add(1)
 	if i.pathCh != nil {
 		i.pathCh <- i.basePath
 	}
 	if i.parent.interceptRPCFunc != nil {
-		return i.parent.interceptRPCFunc(ss)
+		return i.parent.interceptRPCFunc(ss, handler)
 	}
-	return &wrappedServerStream{
+	return handler(&wrappedServerStream{
 		ServerStream: ss,
 		parent:       i.parent,
-	}, nil
+	})
 }
 
 func (i *trackingServerInterceptor) Close() {

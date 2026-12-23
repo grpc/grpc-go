@@ -182,7 +182,7 @@ type serverOptions struct {
 	bufferPool            mem.BufferPool
 	waitForHandlers       bool
 	staticWindowSize      bool
-	streamWrapper         func(ServerStream) (ServerStream, error)
+	streamWrapper         func(ServerStream, func(ServerStream) error) error
 }
 
 func defaultServerOptions() serverOptions {
@@ -668,7 +668,7 @@ func bufferPool(bufferPool mem.BufferPool) ServerOption {
 
 // xdsFilterWrapperOption returns a ServerOption that sets the server-level
 // stream wrapper (used internally by xDS server filters).
-func xdsFilterWrapperOption(w func(ServerStream) (ServerStream, error)) ServerOption {
+func xdsFilterWrapperOption(w func(ServerStream, func(ServerStream) error) error) ServerOption {
 	return newFuncServerOption(func(o *serverOptions) {
 		o.streamWrapper = w
 	})
@@ -1431,34 +1431,15 @@ func (s *Server) processRPC(ctx context.Context, stream *transport.ServerStream,
 
 	ss.ctx = newContextWithRPCInfo(ss.ctx, false, ss.codec, ss.compressorV0, ss.compressorV1)
 
-	// Execute the xDS HTTP filter interceptors.
+	// Run the RPC handler, wrapped by the xDS HTTP filter interceptors if
+	// configured.
 	var appErr error
-	var wrappedStream ServerStream = ss
 	if s.opts.streamWrapper != nil {
-		wrappedStream, appErr = s.opts.streamWrapper(ss)
-	}
-
-	if appErr == nil {
-		if trInfo != nil {
-			trInfo.tr.LazyLog(&trInfo.firstLine, false)
-		}
-		var server any
-		if info != nil {
-			server = info.serviceImpl
-		}
-		if s.opts.streamInt == nil || (!sd.ClientStreams && !sd.ServerStreams) {
-			// If there is no stream interceptor, or if this is a unary RPC, call
-			// the handler directly. The wrapped unary handler will call the unary
-			// interceptor if it exists.
-			appErr = sd.Handler(server, wrappedStream)
-		} else {
-			info := &StreamServerInfo{
-				FullMethod:     stream.Method(),
-				IsClientStream: sd.ClientStreams,
-				IsServerStream: sd.ServerStreams,
-			}
-			appErr = s.opts.streamInt(server, wrappedStream, info, sd.Handler)
-		}
+		appErr = s.opts.streamWrapper(ss, func(wrappedStream ServerStream) error {
+			return s.callHandler(wrappedStream, stream.Method(), info, sd, trInfo)
+		})
+	} else {
+		appErr = s.callHandler(ss, stream.Method(), info, sd, trInfo)
 	}
 	if appErr != nil {
 		appStatus, ok := status.FromError(appErr)
@@ -1517,6 +1498,31 @@ func (s *Server) processRPC(ctx context.Context, stream *transport.ServerStream,
 		channelz.Warningf(logger, s.channelz, "grpc: Server.processRPC failed to write status: %v", err)
 	}
 	return err
+}
+
+// callHandler invokes the stream interceptor, if any, and the method handler
+// using stream, which is either the RPC's own stream or one wrapping it. method
+// is the full method name of the RPC.
+func (s *Server) callHandler(stream ServerStream, method string, info *serviceInfo, sd *StreamDesc, trInfo *traceInfo) error {
+	if trInfo != nil {
+		trInfo.tr.LazyLog(&trInfo.firstLine, false)
+	}
+	var server any
+	if info != nil {
+		server = info.serviceImpl
+	}
+	if s.opts.streamInt == nil || (!sd.ClientStreams && !sd.ServerStreams) {
+		// If there is no stream interceptor, or if this is a unary RPC, call
+		// the handler directly. The wrapped unary handler will call the unary
+		// interceptor if it exists.
+		return sd.Handler(server, stream)
+	}
+	streamInfo := &StreamServerInfo{
+		FullMethod:     method,
+		IsClientStream: sd.ClientStreams,
+		IsServerStream: sd.ServerStreams,
+	}
+	return s.opts.streamInt(server, stream, streamInfo, sd.Handler)
 }
 
 func (s *Server) handleMalformedMethodName(stream *transport.ServerStream, ti *traceInfo) {

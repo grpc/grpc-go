@@ -61,7 +61,10 @@ func (s) TestRouteAndProcess_MissingAuthority(t *testing.T) {
 	ctx = metadata.NewIncomingContext(ctx, metadata.MD{})
 
 	ss := &testServerStream{ctx: ctx}
-	_, err := RouteAndProcess(ss)
+	err := RouteAndProcess(ss, func(grpc.ServerStream) error {
+		t.Error("handler unexpectedly invoked")
+		return nil
+	})
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("RouteAndProcess() returned error code %v, want %v", status.Code(err), codes.Internal)
 	}
@@ -111,7 +114,7 @@ func (s) TestRouteAndProcess_MixedCaseAuthority(t *testing.T) {
 			ctx = grpc.NewContextWithServerTransportStream(ctx, &testServerTransportStream{method: "/test.Service/Method"})
 			ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(":authority", tt.authority))
 
-			_, err := RouteAndProcess(&testServerStream{ctx: ctx})
+			err := RouteAndProcess(&testServerStream{ctx: ctx}, func(grpc.ServerStream) error { return nil })
 			if got := status.Code(err); got != tt.wantCode {
 				t.Fatalf("RouteAndProcess() with authority %q returned error %v with code %v, want code %v", tt.authority, err, got, tt.wantCode)
 			}
