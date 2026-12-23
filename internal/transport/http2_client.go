@@ -560,11 +560,15 @@ func (t *http2Client) outgoingGoAwayHandler(g *goAway) (bool, error) {
 
 func (t *http2Client) createHeaderFields(ctx context.Context, callHdr *CallHdr) ([]hpack.HeaderField, error) {
 	aud := t.createAudience(callHdr)
-	ri := credentials.RequestInfo{
-		Method:   callHdr.Method,
-		AuthInfo: t.authInfo,
+	// Only attach RequestInfo to the context if per-RPC credentials need it.
+	ctxWithRequestInfo := ctx
+	if len(t.perRPCCreds) > 0 || callHdr.Creds != nil {
+		ri := credentials.RequestInfo{
+			Method:   callHdr.Method,
+			AuthInfo: t.authInfo,
+		}
+		ctxWithRequestInfo = credentials.NewContextWithRequestInfo(ctx, ri)
 	}
-	ctxWithRequestInfo := credentials.NewContextWithRequestInfo(ctx, ri)
 	authData, err := t.getTrAuthData(ctxWithRequestInfo, aud)
 	if err != nil {
 		return nil, err
