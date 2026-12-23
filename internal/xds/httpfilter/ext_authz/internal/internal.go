@@ -34,7 +34,9 @@ var (
 	}
 
 	// RegisterForTesting registers the external authorization HTTP Filter for
-	// testing purposes.
+	// testing purposes. The filter is registered for the sides on which it is
+	// enabled through the corresponding environment variables at the time of
+	// the call, and is not registered if it is enabled on neither side.
 	RegisterForTesting func()
 
 	// UnregisterForTesting unregisters the external authorization HTTP Filter for
