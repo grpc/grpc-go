@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/balancer"
+	"google.golang.org/grpc/balancer/base"
 	"google.golang.org/grpc/connectivity"
 	iringhash "google.golang.org/grpc/internal/ringhash"
 	"google.golang.org/grpc/internal/testutils"
@@ -164,6 +165,30 @@ func (s) TestPickerPickFirstTwo(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Tests that the picker calls exitIdle on an IDLE endpoint instead of using its
+// picker.
+func (s) TestPickerIdleEndpointCallsExitIdle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	ring, epStates := testRingAndEndpointStates([]connectivity.State{connectivity.Idle})
+	exitIdleCalled := false
+	es := epStates[testSubConns[0].String()]
+	es.exitIdle = func() { exitIdleCalled = true }
+	es.state.Picker = base.NewErrPicker(errors.New("child picker should not be called"))
+	epStates[testSubConns[0].String()] = es
+	p := &picker{
+		ring:           ring,
+		endpointStates: epStates,
+	}
+	if _, err := p.Pick(balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(ctx, 0)}); err != balancer.ErrNoSubConnAvailable {
+		t.Fatalf("Pick() error = %v, want %v", err, balancer.ErrNoSubConnAvailable)
+	}
+	if !exitIdleCalled {
+		t.Fatal("Pick() did not call exitIdle on the IDLE endpoint")
 	}
 }
 
