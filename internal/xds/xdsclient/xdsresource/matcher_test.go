@@ -42,7 +42,7 @@ func (s) TestAndMatcherMatch(t *testing.T) {
 		{
 			name: "both_match",
 			pm:   newPathExactMatcher("/a/b", false),
-			hm:   matcher.NewHeaderExactMatcher("th", "tv", false),
+			hm:   matcher.NewHeaderExactMatcher("th", "tv", matcher.HeaderMatcherOptions{}),
 			info: iresolver.RPCInfo{
 				Method:  "/a/b",
 				Context: metadata.NewOutgoingContext(ctx, metadata.Pairs("th", "tv")),
@@ -52,7 +52,7 @@ func (s) TestAndMatcherMatch(t *testing.T) {
 		{
 			name: "both_match_with_path_case_insensitive",
 			pm:   newPathExactMatcher("/A/B", true),
-			hm:   matcher.NewHeaderExactMatcher("th", "tv", false),
+			hm:   matcher.NewHeaderExactMatcher("th", "tv", matcher.HeaderMatcherOptions{}),
 			info: iresolver.RPCInfo{
 				Method:  "/a/b",
 				Context: metadata.NewOutgoingContext(ctx, metadata.Pairs("th", "tv")),
@@ -62,7 +62,7 @@ func (s) TestAndMatcherMatch(t *testing.T) {
 		{
 			name: "only_one_match",
 			pm:   newPathExactMatcher("/a/b", false),
-			hm:   matcher.NewHeaderExactMatcher("th", "tv", false),
+			hm:   matcher.NewHeaderExactMatcher("th", "tv", matcher.HeaderMatcherOptions{}),
 			info: iresolver.RPCInfo{
 				Method:  "/z/y",
 				Context: metadata.NewOutgoingContext(ctx, metadata.Pairs("th", "tv")),
@@ -72,7 +72,7 @@ func (s) TestAndMatcherMatch(t *testing.T) {
 		{
 			name: "both_not match",
 			pm:   newPathExactMatcher("/z/y", false),
-			hm:   matcher.NewHeaderExactMatcher("th", "abc", false),
+			hm:   matcher.NewHeaderExactMatcher("th", "abc", matcher.HeaderMatcherOptions{}),
 			info: iresolver.RPCInfo{
 				Method:  "/a/b",
 				Context: metadata.NewOutgoingContext(ctx, metadata.Pairs("th", "tv")),
@@ -82,7 +82,7 @@ func (s) TestAndMatcherMatch(t *testing.T) {
 		{
 			name: "fake_header",
 			pm:   newPathPrefixMatcher("/", false),
-			hm:   matcher.NewHeaderExactMatcher("content-type", "fake", false),
+			hm:   matcher.NewHeaderExactMatcher("content-type", "fake", matcher.HeaderMatcherOptions{}),
 			info: iresolver.RPCInfo{
 				Method: "/a/b",
 				Context: grpcutil.WithExtraMetadata(ctx, metadata.Pairs(
@@ -94,7 +94,7 @@ func (s) TestAndMatcherMatch(t *testing.T) {
 		{
 			name: "binary_header",
 			pm:   newPathPrefixMatcher("/", false),
-			hm:   matcher.NewHeaderPresentMatcher("t-bin", true, false),
+			hm:   matcher.NewHeaderPresentMatcher("t-bin", true, matcher.HeaderMatcherOptions{}),
 			info: iresolver.RPCInfo{
 				Method: "/a/b",
 				Context: grpcutil.WithExtraMetadata(

@@ -103,10 +103,30 @@ func (s) TestFromProto(t *testing.T) {
 			wantMatch: true,
 		},
 		{
-			name: "missing_header_as_empty_does_not_change_present_match",
+			name: "missing_header_as_empty_present_match",
 			matcherProto: &v3routepb.HeaderMatcher{
 				Name:                      "X-Test",
 				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md:        metadata.MD{},
+			wantMatch: true,
+		},
+		{
+			name: "missing_header_as_empty_inverted_present_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+				InvertMatch:               true,
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md: metadata.MD{},
+		},
+		{
+			name: "missing_header_as_empty_absent_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: false},
 				TreatMissingHeaderAsEmpty: true,
 			},
 			md: metadata.MD{},
