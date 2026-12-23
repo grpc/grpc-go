@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/balancer"
@@ -187,7 +186,7 @@ func errToPickResult(err error) string {
 func (p *rlsPicker) delegateToChildPoliciesLocked(dcEntry *cacheEntry, info balancer.PickInfo) (balancer.PickResult, func(), error) {
 	const rlsDataHeaderName = "x-google-rls-data"
 	for i, cpw := range dcEntry.childPolicyWrappers {
-		state := (*balancer.State)(atomic.LoadPointer(&cpw.state))
+		state := cpw.state.Load()
 		// Delegate to the child policy if it is not in TRANSIENT_FAILURE, or if
 		// it is the last one (which handles the case of delegating to the last
 		// child picker if all child policies are in TRANSIENT_FAILURE).
@@ -232,7 +231,7 @@ func (p *rlsPicker) useDefaultPickIfPossible(info balancer.PickInfo, errOnNoDefa
 	customLabel := estats.CustomLabelFromContext(info.Ctx)
 
 	if p.defaultPolicy != nil {
-		state := (*balancer.State)(atomic.LoadPointer(&p.defaultPolicy.state))
+		state := p.defaultPolicy.state.Load()
 		res, err := state.Picker.Pick(info)
 		pr := errToPickResult(err)
 		return res, func() {

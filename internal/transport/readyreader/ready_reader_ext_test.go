@@ -49,6 +49,24 @@ func Test(t *testing.T) {
 	grpctest.RunSubTests(t, s{})
 }
 
+// defaultBufferPoolAdapter adapts mem.DefaultBufferPool() to
+// readyreader.BufferPool so that grpctest's buffer leak detection
+// (-tags=checkbuffers) continues to cover these tests.
+//
+// TODO: i/8790 - Remove this adapter and pass mem.DefaultBufferPool() directly
+// once it implements mem.BufferPoolV2.
+type defaultBufferPoolAdapter struct {
+	mem.BufferPool
+}
+
+func (p defaultBufferPoolAdapter) GetUninitialized(length int) *[]byte {
+	return p.Get(length)
+}
+
+func defaultBufferPool() readyreader.BufferPool {
+	return defaultBufferPoolAdapter{mem.DefaultBufferPool()}
+}
+
 // TestReadyReader_NonRawConn verifies that ReadOnReady correctly reads data
 // from a net.Conn that doesn't support non-memory-pinning reads.
 func (s) TestReadyReader_NonRawConn(t *testing.T) {
@@ -56,7 +74,7 @@ func (s) TestReadyReader_NonRawConn(t *testing.T) {
 	reader, writer := net.Pipe()
 	go writer.Write(data)
 
-	pool := mem.DefaultBufferPool()
+	pool := defaultBufferPool()
 	readyReader := readyreader.New(reader)
 
 	bufHandle, n, err := readyReader.ReadOnReady(1024, pool)
@@ -99,7 +117,7 @@ func (s) TestReadyReader_EOF(t *testing.T) {
 	}
 	defer conn.Close()
 
-	pool := mem.DefaultBufferPool()
+	pool := defaultBufferPool()
 	rr := readyreader.New(conn)
 	res, _, err := rr.ReadOnReady(len(data), pool)
 	if err != nil {
@@ -193,7 +211,7 @@ func (s) TestReadyReader_TCP(t *testing.T) {
 			serverConn := <-connCh
 			defer serverConn.Close()
 
-			pool := newTrackingPool(mem.DefaultBufferPool())
+			pool := newTrackingPool(defaultBufferPool())
 			const readBufSize = 1024
 
 			resCh := make(chan []byte)
@@ -244,16 +262,16 @@ func (s) TestReadyReader_TCP(t *testing.T) {
 	}
 }
 
-// trackingBufferPool wraps a mem.BufferPool and provides channels to track
-// when buffers are requested and returned, useful for verifying allocation
-// behavior in tests.
+// trackingBufferPool wraps a readyreader.BufferPool and provides channels to
+// track when buffers are requested and returned, useful for verifying
+// allocation behavior in tests.
 type trackingBufferPool struct {
-	mem.BufferPool
+	readyreader.BufferPool
 	requestChan testutils.Channel
 	putChan     testutils.Channel
 }
 
-func newTrackingPool(pool mem.BufferPool) *trackingBufferPool {
+func newTrackingPool(pool readyreader.BufferPool) *trackingBufferPool {
 	return &trackingBufferPool{
 		BufferPool:  pool,
 		requestChan: *testutils.NewChannelWithSize(1),
@@ -261,9 +279,9 @@ func newTrackingPool(pool mem.BufferPool) *trackingBufferPool {
 	}
 }
 
-func (p *trackingBufferPool) Get(size int) *[]byte {
+func (p *trackingBufferPool) GetUninitialized(size int) *[]byte {
 	p.requestChan.Replace(size)
-	return p.BufferPool.Get(size)
+	return p.BufferPool.GetUninitialized(size)
 }
 
 func (p *trackingBufferPool) Put(b *[]byte) {
@@ -322,7 +340,7 @@ func (s) TestBufReader(t *testing.T) {
 				// We don't use t.Run() here to avoid excessive logging due to
 				// the large number of subtests.
 				read := readyreader.New(strings.NewReader(text))
-				buf := readyreader.NewBuffered(read, bufsize, mem.DefaultBufferPool())
+				buf := readyreader.NewBuffered(read, bufsize, defaultBufferPool())
 				s := bufreader.fn(buf)
 				if s != text {
 					t.Errorf("fn=%s bufsize=%d want=%q got=%q", bufreader.name, bufsize, text, s)
@@ -334,7 +352,7 @@ func (s) TestBufReader(t *testing.T) {
 
 func (s) TestBufReader_ReadEmptyBuffer(t *testing.T) {
 	rr := readyreader.New(new(bytes.Buffer))
-	l := readyreader.NewBuffered(rr, minReadBufferSize, mem.DefaultBufferPool())
+	l := readyreader.NewBuffered(rr, minReadBufferSize, defaultBufferPool())
 	b := make([]byte, 100)
 	n, err := l.Read(b)
 	if err != io.EOF {
@@ -360,7 +378,7 @@ func (r *errorThenGoodReader) Read(p []byte) (int, error) {
 
 func (s) TestBufReader_ClearError(t *testing.T) {
 	r := &errorThenGoodReader{}
-	b := readyreader.NewBuffered(readyreader.New(r), minReadBufferSize, mem.DefaultBufferPool())
+	b := readyreader.NewBuffered(readyreader.New(r), minReadBufferSize, defaultBufferPool())
 	buf := make([]byte, 1)
 	if _, err := b.Read(nil); err != nil {
 		t.Fatalf("1st nil Read = %v; want nil", err)
@@ -376,6 +394,10 @@ func (s) TestBufReader_ClearError(t *testing.T) {
 	}
 	if r.nread != 2 {
 		t.Errorf("num reads = %d; want 2", r.nread)
+	}
+	// Drain the remaining buffered bytes so the pooled buffer is returned.
+	if _, err := b.Read(make([]byte, minReadBufferSize-len(buf))); err != nil {
+		t.Fatalf("Draining remaining buffered bytes failed: %v", err)
 	}
 }
 
@@ -396,7 +418,7 @@ func (s) TestBufReader_ReadZero(t *testing.T) {
 	for _, size := range []int{100, 2} {
 		t.Run(fmt.Sprintf("bufsize=%d", size), func(t *testing.T) {
 			r := io.MultiReader(strings.NewReader("abc"), &emptyThenNonEmptyReader{r: strings.NewReader("def"), n: 1})
-			br := readyreader.NewBuffered(readyreader.New(r), size, mem.DefaultBufferPool())
+			br := readyreader.NewBuffered(readyreader.New(r), size, defaultBufferPool())
 			want := func(s string, wantErr error) {
 				p := make([]byte, 50)
 				n, err := br.Read(p)

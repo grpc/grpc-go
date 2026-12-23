@@ -28,10 +28,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/internal/stubserver"
 	"google.golang.org/grpc/internal/testutils"
 	"google.golang.org/grpc/internal/testutils/xds/e2e"
 	"google.golang.org/grpc/internal/testutils/xds/e2e/setup"
@@ -78,6 +80,14 @@ func makeStreamingRPC(ctx context.Context, client testgrpc.TestServiceClient) er
 // enter SERVING mode, and returns a TestServiceClient.
 func setupXDSListenerAndClient(t *testing.T, httpFilters ...*v3httppb.HttpFilter) testgrpc.TestServiceClient {
 	t.Helper()
+	return setupXDSListenerAndClientWithStub(t, defaultStubServer(), httpFilters...)
+}
+
+// setupXDSListenerAndClientWithStub is like setupXDSListenerAndClient, but the
+// gRPC server uses the test service implementation from the provided stub
+// server instead of the default one.
+func setupXDSListenerAndClientWithStub(t *testing.T, stub *stubserver.StubServer, httpFilters ...*v3httppb.HttpFilter) testgrpc.TestServiceClient {
+	t.Helper()
 	const serviceName = "my-service"
 	managementServer, nodeID, bootstrapContents, xdsResolver := setup.ManagementServerAndResolver(t)
 
@@ -89,7 +99,7 @@ func setupXDSListenerAndClient(t *testing.T, httpFilters ...*v3httppb.HttpFilter
 			close(servingCh)
 		}
 	})
-	lis, stopServer := setupGRPCServer(t, bootstrapContents, opt)
+	lis, stopServer := setupGRPCServerWithStub(t, bootstrapContents, stub, opt)
 	t.Cleanup(stopServer)
 
 	host, port, err := hostPortFromListener(lis)
@@ -243,8 +253,8 @@ func (s) TestServerSideXDSHTTPFilter_InterceptRPCEarlyRejection(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			typeURL := t.Name()
 			fb := newTrackingHTTPFilterBuilder(typeURL)
-			fb.interceptRPCFunc = func(grpc.ServerStream) (grpc.ServerStream, error) {
-				return nil, test.errToRet
+			fb.interceptRPCFunc = func(grpc.ServerStream, func(grpc.ServerStream) error) error {
+				return test.errToRet
 			}
 			httpfilter.Register(fb)
 			defer httpfilter.UnregisterForTesting(fb.typeURL)
@@ -275,22 +285,47 @@ func (s) TestServerSideXDSHTTPFilter_InterceptRPCEarlyRejection(t *testing.T) {
 }
 
 // Test verifies that multiple server-side xDS HTTP filters in a chain execute
-// their InterceptRPC methods sequentially in the configured order for both
-// Unary and Streaming RPCs.
+// their InterceptRPC methods in nested order (filter 1 before -> filter 2
+// before -> handler -> filter 2 after -> filter 1 after) for both Unary and
+// Streaming RPCs.
 func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	typeURL1, typeURL2 := fmt.Sprintf("%s-1", t.Name()), fmt.Sprintf("%s-2", t.Name())
-	eventsCh := make(chan string, 2)
-	const filter1, filter2 = "intercepted-filter-1", "intercepted-filter-2"
+	wantOrder := []string{"filter-1-before", "filter-2-before", "handler", "filter-2-after", "filter-1-after"}
+	eventsCh := make(chan string, len(wantOrder))
 
 	fb1 := newTrackingHTTPFilterBuilder(typeURL1)
-	fb1.interceptRPCFunc = func(ss grpc.ServerStream) (grpc.ServerStream, error) {
-		eventsCh <- filter1
-		return ss, nil
+	fb1.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
+		eventsCh <- "filter-1-before"
+		err := handler(ss)
+		eventsCh <- "filter-1-after"
+		return err
 	}
 	fb2 := newTrackingHTTPFilterBuilder(typeURL2)
-	fb2.interceptRPCFunc = func(ss grpc.ServerStream) (grpc.ServerStream, error) {
-		eventsCh <- filter2
-		return ss, nil
+	fb2.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
+		eventsCh <- "filter-2-before"
+		err := handler(ss)
+		eventsCh <- "filter-2-after"
+		return err
+	}
+
+	// The stub server's handlers record the "handler" event right before they
+	// return, so the event marks the completion of the handler.
+	stub := &stubserver.StubServer{
+		EmptyCallF: func(context.Context, *testpb.Empty) (*testpb.Empty, error) {
+			eventsCh <- "handler"
+			return &testpb.Empty{}, nil
+		},
+		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+			defer func() { eventsCh <- "handler" }()
+			for {
+				if _, err := stream.Recv(); err != nil {
+					if err == io.EOF {
+						return nil
+					}
+					return err
+				}
+			}
+		},
 	}
 
 	httpfilter.Register(fb1)
@@ -301,53 +336,39 @@ func (s) TestServerSideXDS_InterceptRPCMultiFilterChaining(t *testing.T) {
 	f1 := newHTTPFilter(t, "filter-1", typeURL1, "")
 	f2 := newHTTPFilter(t, "filter-2", typeURL2, "")
 
-	client := setupXDSListenerAndClient(t, f1, f2)
+	client := setupXDSListenerAndClientWithStub(t, stub, f1, f2)
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
+
+	readEvents := func(t *testing.T) []string {
+		t.Helper()
+		got := make([]string, 0, len(wantOrder))
+		for range len(wantOrder) {
+			select {
+			case e := <-eventsCh:
+				got = append(got, e)
+			case <-ctx.Done():
+				t.Fatalf("Timeout waiting for intercept events; got %v, want %v", got, wantOrder)
+			}
+		}
+		return got
+	}
 
 	// Verify Unary RPC filter chaining.
 	if err := makeUnaryRPC(ctx, client); err != nil {
 		t.Fatalf("makeUnaryRPC() failed: %v", err)
 	}
-	select {
-	case e := <-eventsCh:
-		if e != filter1 {
-			t.Fatalf("First intercept event = %q, want %q", e, filter1)
-		}
-	case <-ctx.Done():
-		t.Fatalf("Timeout waiting for %q", filter1)
-	}
-
-	select {
-	case e := <-eventsCh:
-		if e != filter2 {
-			t.Fatalf("Second intercept event = %q, want %q", e, filter2)
-		}
-	case <-ctx.Done():
-		t.Fatalf("Timeout waiting for %q", filter2)
+	if diff := cmp.Diff(wantOrder, readEvents(t)); diff != "" {
+		t.Fatalf("Unexpected unary filter execution order (-want +got):\n%s", diff)
 	}
 
 	// Verify Streaming RPC filter chaining.
 	if err := makeStreamingRPC(ctx, client); err != nil {
 		t.Fatalf("makeStreamingRPC() failed: %v", err)
 	}
-	select {
-	case e := <-eventsCh:
-		if e != filter1 {
-			t.Fatalf("First intercept event = %q, want %q", e, filter1)
-		}
-	case <-ctx.Done():
-		t.Fatalf("Timeout waiting for %q", filter1)
-	}
-
-	select {
-	case e := <-eventsCh:
-		if e != filter2 {
-			t.Fatalf("Second intercept event = %q, want %q", e, filter2)
-		}
-	case <-ctx.Done():
-		t.Fatalf("Timeout waiting for %q", filter2)
+	if diff := cmp.Diff(wantOrder, readEvents(t)); diff != "" {
+		t.Fatalf("Unexpected streaming filter execution order (-want +got):\n%s", diff)
 	}
 }
 
@@ -373,8 +394,8 @@ func (s) TestServerSideXDS_InterceptRPCMultiFilterErrorPropagation(t *testing.T)
 
 	const wantErr = "recvMsg failed in filter 2"
 	fb2 := newTrackingHTTPFilterBuilder(typeURL2)
-	fb2.interceptRPCFunc = func(ss grpc.ServerStream) (grpc.ServerStream, error) {
-		return &errorWrappedStream{ServerStream: ss, recvErr: wantErr}, nil
+	fb2.interceptRPCFunc = func(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
+		return handler(&errorWrappedStream{ServerStream: ss, recvErr: wantErr})
 	}
 
 	httpfilter.Register(fb1)

@@ -24,9 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
-	"unsafe"
 
 	"google.golang.org/grpc/balancer"
 	"google.golang.org/grpc/connectivity"
@@ -600,7 +598,7 @@ func (b *rlsBalancer) aggregatedConnectivityState() connectivity.State {
 
 	var readyN, connectingN, idleN int
 	for _, cpw := range b.childPolicies {
-		state := (*balancer.State)(atomic.LoadPointer(&cpw.state))
+		state := cpw.state.Load()
 		switch state.ConnectivityState {
 		case connectivity.Ready:
 			readyN++
@@ -652,7 +650,7 @@ func (b *rlsBalancer) handleChildPolicyStateUpdate(id string, newState balancer.
 		return
 	}
 
-	oldState := (*balancer.State)(atomic.LoadPointer(&cpw.state))
+	oldState := cpw.state.Load()
 	if oldState.ConnectivityState == connectivity.TransientFailure && newState.ConnectivityState == connectivity.Connecting {
 		// Ignore state transitions from TRANSIENT_FAILURE to CONNECTING, and thus
 		// fail pending RPCs instead of queuing them indefinitely when all
@@ -660,7 +658,7 @@ func (b *rlsBalancer) handleChildPolicyStateUpdate(id string, newState balancer.
 		// forth between CONNECTING and TRANSIENT_FAILURE.
 		return
 	}
-	atomic.StorePointer(&cpw.state, unsafe.Pointer(&newState))
+	cpw.state.Store(&newState)
 	b.logger.Infof("Child policy %q has new state %+v", id, newState)
 	b.sendNewPickerLocked()
 }

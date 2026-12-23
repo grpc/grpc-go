@@ -583,8 +583,8 @@ type serverInterceptor struct {
 	level string
 }
 
-func (si *serverInterceptor) InterceptRPC(grpc.ServerStream) (grpc.ServerStream, error) {
-	return nil, errors.New(si.level)
+func (si *serverInterceptor) InterceptRPC(grpc.ServerStream, func(grpc.ServerStream) error) error {
+	return errors.New(si.level)
 }
 
 func (si *serverInterceptor) Close() {}
@@ -726,7 +726,10 @@ func (s) TestHTTPFilterInstantiation(t *testing.T) {
 			var errs []string
 			for _, vh := range urc.vhs {
 				for _, r := range vh.routes {
-					_, err := r.interceptor.InterceptRPC(nil)
+					// A nil stream and a nil handler are safe here only
+					// because serverInterceptor returns its error without
+					// using the stream or invoking handler.
+					err := r.interceptor.InterceptRPC(nil, nil)
 					errs = append(errs, err.Error())
 				}
 			}
