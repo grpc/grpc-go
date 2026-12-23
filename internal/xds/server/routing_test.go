@@ -131,10 +131,10 @@ type blockingInterceptor struct {
 	closeCount atomic.Int32
 }
 
-func (b *blockingInterceptor) InterceptRPC(ss grpc.ServerStream) (grpc.ServerStream, error) {
+func (b *blockingInterceptor) InterceptRPC(ss grpc.ServerStream, handler func(grpc.ServerStream) error) error {
 	close(b.entered)
 	<-b.unblock
-	return ss, nil
+	return handler(ss)
 }
 
 func (b *blockingInterceptor) Close() {
@@ -176,7 +176,9 @@ func (s) TestRouteAndProcess_ConcurrentRDSUpdateDefersClose(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := RouteAndProcess(&testServerStream{ctx: ctx})
+		err := RouteAndProcess(&testServerStream{ctx: ctx}, func(grpc.ServerStream) error {
+			return nil
+		})
 		done <- err
 	}()
 

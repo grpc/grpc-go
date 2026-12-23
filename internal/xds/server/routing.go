@@ -47,7 +47,7 @@ func RouteAndProcess(ss grpc.ServerStream, handler func(grpc.ServerStream) error
 	for {
 		rcRef = cw.urc.Load()
 		if rcRef == nil {
-			return nil, status.Error(codes.Unavailable, "xDS route configuration is closed")
+			return status.Error(codes.Unavailable, "xDS route configuration is closed")
 		}
 		if rcRef.TryIncrement() {
 			break
