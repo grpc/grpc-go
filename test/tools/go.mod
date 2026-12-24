@@ -4,10 +4,10 @@ go 1.26.0
 
 require (
 	github.com/client9/misspell v0.3.4
-	github.com/mgechev/revive v1.18.0
-	golang.org/x/tools v0.54.0
+	github.com/mgechev/revive v1.17.1
+	golang.org/x/tools v0.53.0
 	google.golang.org/protobuf v1.36.12
-	honnef.co/go/tools v0.8.2
+	honnef.co/go/tools v0.7.0
 )
 
 require (
@@ -18,10 +18,12 @@ require (
 	github.com/hashicorp/go-version v1.9.0 // indirect
 	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
-	github.com/revive-lint/dots v1.1.1 // indirect
-	golang.org/x/exp/typeparams v0.0.0-20261221221335-b60be12c2001 // indirect
-	golang.org/x/mod v0.44.0 // indirect
+	github.com/revive-lint/dots v1.1.0 // indirect
+	github.com/spf13/afero v1.15.0 // indirect
+	golang.org/x/exp/typeparams v0.0.0-20261124000051-d6646c509b6d // indirect
+	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.51.0 // indirect
-	golang.org/x/telemetry v0.0.0-20261221175618-fabedb13fb02 // indirect
+	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/telemetry v0.0.0-20261124234621-1402bdb29cb5 // indirect
+	golang.org/x/text v0.44.0 // indirect
 )
