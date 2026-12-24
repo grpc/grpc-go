@@ -74,7 +74,7 @@ func (s) TestADS_BackoffAfterStreamFailure(t *testing.T) {
 	// Create an xDS management server that returns RPC errors.
 	streamErr := errors.New("ADS stream error")
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			// Push the requested resource names on to a channel.
 			if req.GetTypeUrl() == version.V3ListenerURL {
 				t.Logf("Received LDS request for resources: %v", req.GetResourceNames())
@@ -89,7 +89,7 @@ func (s) TestADS_BackoffAfterStreamFailure(t *testing.T) {
 			return streamErr
 		},
 		// Push on a channel whenever the stream is closed.
-		OnStreamClosed: func(int64, *v3corepb.Node) {
+		OnStreamClosed: func(context.Context, int64, *v3corepb.Node) {
 			select {
 			case streamCloseCh <- struct{}{}:
 			case <-ctx.Done():
@@ -177,7 +177,7 @@ func (s) TestADS_RetriesAfterBrokenStream(t *testing.T) {
 		Listener: lis,
 		// Push the received request on to a channel for the test goroutine to
 		// verify that it matches expectations.
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			select {
 			case streamRequestCh <- req:
 			case <-ctx.Done():
@@ -349,7 +349,7 @@ func (s) TestADS_ResourceRequestedBeforeStreamCreation(t *testing.T) {
 		// Return an error everytime a request is sent on the stream. This
 		// should cause the transport to backoff before attempting to recreate
 		// the stream.
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			select {
 			case streamRequestCh <- req:
 			default:

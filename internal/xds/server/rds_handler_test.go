@@ -80,7 +80,7 @@ func xdsSetupForTests(t *testing.T) (*e2e.ManagementServer, string, chan []strin
 	// Setup the management server to push the requested route configuration
 	// resource names on to a channel for the test to inspect.
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			switch req.GetTypeUrl() {
 			case version.V3ListenerURL: // Waits on the listener, and route config below...
 				select {

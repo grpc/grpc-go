@@ -79,7 +79,7 @@ func (s) TestADS_ACK_NACK_Simple(t *testing.T) {
 	streamRequestCh := testutils.NewChannel()
 	streamResponseCh := testutils.NewChannel()
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			streamRequestCh.SendContext(ctx, req)
 			return nil
 		},
@@ -265,7 +265,7 @@ func (s) TestADS_NACK_InvalidFirstResponse(t *testing.T) {
 	streamRequestCh := testutils.NewChannel()
 	streamResponseCh := testutils.NewChannel()
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			streamRequestCh.SendContext(ctx, req)
 			return nil
 		},
@@ -371,14 +371,14 @@ func (s) TestADS_ACK_NACK_ResourceIsNotRequestedAnymore(t *testing.T) {
 	streamResponseCh := testutils.NewChannel()
 	streamCloseCh := testutils.NewChannel()
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			streamRequestCh.SendContext(ctx, req)
 			return nil
 		},
 		OnStreamResponse: func(_ context.Context, _ int64, _ *v3discoverypb.DiscoveryRequest, resp *v3discoverypb.DiscoveryResponse) {
 			streamResponseCh.SendContext(ctx, resp)
 		},
-		OnStreamClosed: func(int64, *v3corepb.Node) {
+		OnStreamClosed: func(context.Context, int64, *v3corepb.Node) {
 			streamCloseCh.SendContext(ctx, struct{}{})
 		},
 	})

@@ -89,7 +89,6 @@ func TestSPIFFEBundleMapFailures(t *testing.T) {
 		testdata.Path("spiffe/spiffebundle_corrupted_cert.json"),
 		testdata.Path("spiffe/spiffebundle_malformed.json"),
 		testdata.Path("spiffe/spiffebundle_wrong_kid.json"),
-		testdata.Path("spiffe/spiffebundle_wrong_kty.json"),
 		testdata.Path("spiffe/spiffebundle_wrong_multi_certs.json"),
 		testdata.Path("spiffe/spiffebundle_wrong_root.json"),
 		testdata.Path("spiffe/spiffebundle_wrong_seq_type.json"),
@@ -108,17 +107,24 @@ func TestSPIFFEBundleMapFailures(t *testing.T) {
 }
 
 func TestSPIFFEBundleMapX509Failures(t *testing.T) {
-	// SPIFFE Bundles only support a use of x509-svid and jwt-svid. If a
-	// use other than this is specified, the parser does not fail, it
-	// just doesn't add an x509 authority or jwt authority to the bundle
-	filePath := testdata.Path("spiffe/spiffebundle_wrong_use.json")
-	bundleBytes := loadFileBytes(t, filePath)
-	bundle, err := BundleMapFromBytes(bundleBytes)
-	if err != nil {
-		t.Fatalf("BundleMapFromBytes(%v) failed with error: %v", filePath, err)
+	// Per the SPIFFE bundle specification, entries with an unknown use or an
+	// unsupported key type (kty) must be ignored rather than failing the
+	// entire bundle parse, so no X.509 authority is added for them.
+	filePaths := []string{
+		testdata.Path("spiffe/spiffebundle_wrong_use.json"),
+		testdata.Path("spiffe/spiffebundle_wrong_kty.json"),
 	}
-	if len(bundle["example.com"].X509Authorities()) != 0 {
-		t.Fatalf("BundleMapFromBytes(%v) did not have empty bundle but should have", filePath)
+	for _, filePath := range filePaths {
+		t.Run(filePath, func(t *testing.T) {
+			bundleBytes := loadFileBytes(t, filePath)
+			bundle, err := BundleMapFromBytes(bundleBytes)
+			if err != nil {
+				t.Fatalf("BundleMapFromBytes(%v) failed with error: %v", filePath, err)
+			}
+			if len(bundle["example.com"].X509Authorities()) != 0 {
+				t.Fatalf("BundleMapFromBytes(%v) did not have empty bundle but should have", filePath)
+			}
+		})
 	}
 }
 

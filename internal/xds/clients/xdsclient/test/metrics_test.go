@@ -241,7 +241,7 @@ func (s) TestServerFailureMetrics_AfterResponseRecv(t *testing.T) {
 			}
 			return nil
 		},
-		OnStreamRequest: func(streamID int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, streamID int64, req *v3discoverypb.DiscoveryRequest) error {
 			// We only want the ACK on the first stream to return an error
 			// (leading to stream closure), without effecting subsequent stream
 			// attempts.
@@ -824,7 +824,7 @@ func newReconnectionTestFixture(t *testing.T) *reconnectionTestFixture {
 // onStreamRequest implements the management server's OnStreamRequest
 // callback. It fires the reqReceived event, if armed via
 // expectNextStreamRequest.
-func (f *reconnectionTestFixture) onStreamRequest(int64, *v3discoverypb.DiscoveryRequest) error {
+func (f *reconnectionTestFixture) onStreamRequest(context.Context, int64, *v3discoverypb.DiscoveryRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.reqReceived != nil {
