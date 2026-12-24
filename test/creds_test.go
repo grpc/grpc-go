@@ -195,22 +195,41 @@ func (m *methodTestCreds) RequireTransportSecurity() bool { return false }
 
 func (s) TestGRPCMethodAccessibleToCredsViaContextRequestInfo(t *testing.T) {
 	const wantMethod = "/grpc.testing.TestService/EmptyCall"
-	te := newTest(t, env{name: "context-request-info", network: "tcp"})
-	te.userAgent = testAppUA
-	te.startServer(&testServer{security: te.e.security})
-	defer te.tearDown()
-
-	cc := te.clientConn(grpc.WithPerRPCCredentials(&methodTestCreds{}))
-	tc := testgrpc.NewTestServiceClient(cc)
-
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
-	defer cancel()
-	if _, err := tc.EmptyCall(ctx, &testpb.Empty{}); status.Convert(err).Message() != wantMethod {
-		t.Fatalf("ss.client.EmptyCall(_, _) = _, %v; want _, _.Message()=%q", err, wantMethod)
+	tests := []struct {
+		name     string
+		dialOpts []grpc.DialOption
+		callOpts []grpc.CallOption
+	}{
+		{
+			name:     "dial_option",
+			dialOpts: []grpc.DialOption{grpc.WithPerRPCCredentials(&methodTestCreds{})},
+		},
+		{
+			name:     "call_option",
+			callOpts: []grpc.CallOption{grpc.PerRPCCredentials(&methodTestCreds{})},
+		},
 	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			te := newTest(t, env{name: "context-request-info", network: "tcp"})
+			te.userAgent = testAppUA
+			te.startServer(&testServer{security: te.e.security})
+			defer te.tearDown()
 
-	if _, err := tc.EmptyCall(ctx, &testpb.Empty{}, grpc.WaitForReady(true)); status.Convert(err).Message() != wantMethod {
-		t.Fatalf("ss.client.EmptyCall(_, _) = _, %v; want _, _.Message()=%q", err, wantMethod)
+			cc := te.clientConn(test.dialOpts...)
+			tc := testgrpc.NewTestServiceClient(cc)
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			if _, err := tc.EmptyCall(ctx, &testpb.Empty{}, test.callOpts...); status.Convert(err).Message() != wantMethod {
+				t.Fatalf("ss.client.EmptyCall(_, _) = _, %v; want _, _.Message()=%q", err, wantMethod)
+			}
+
+			callOpts := append([]grpc.CallOption{grpc.WaitForReady(true)}, test.callOpts...)
+			if _, err := tc.EmptyCall(ctx, &testpb.Empty{}, callOpts...); status.Convert(err).Message() != wantMethod {
+				t.Fatalf("ss.client.EmptyCall(_, _) = _, %v; want _, _.Message()=%q", err, wantMethod)
+			}
+		})
 	}
 }
 
