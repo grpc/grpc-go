@@ -65,6 +65,25 @@ func parseCfg(r *manual.Resolver, s string) *serviceconfig.ParseResult {
 	return scpr
 }
 
+func (s) TestWithMaxCallAttemptsConcurrentReuse(t *testing.T) {
+	opt := WithMaxCallAttempts(1)
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			cc, err := NewClient("passthrough:///test", WithTransportCredentials(insecure.NewCredentials()), opt)
+			if err != nil {
+				t.Errorf("NewClient() failed: %v", err)
+				return
+			}
+			defer cc.Close()
+			if got, want := cc.dopts.maxCallAttempts, 5; got != want {
+				t.Errorf("NewClient() max call attempts = %d, want %d", got, want)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func (s) TestNewClientWithMultipleBackendsNotSendingServerPreface(t *testing.T) {
 	lis1, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
