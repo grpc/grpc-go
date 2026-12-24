@@ -28,6 +28,7 @@ import (
 
 	"github.com/spiffe/go-spiffe/v2/bundle/spiffebundle"
 	"github.com/spiffe/go-spiffe/v2/spiffeid"
+	"google.golang.org/grpc/internal/jsonutil"
 )
 
 type partialParsedSPIFFEBundleMap struct {
@@ -37,13 +38,15 @@ type partialParsedSPIFFEBundleMap struct {
 // BundleMapFromBytes parses bytes into a SPIFFE Bundle Map. See the
 // SPIFFE Bundle Map spec for more detail -
 // https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE_Trust_Domain_and_Bundle.md#4-spiffe-bundle-format
-// If duplicate keys are encountered in the JSON parsing, Go's default unmarshal
-// behavior occurs which causes the last processed entry to be the entry in the
-// parsed map.
+// An error is returned if the JSON contains duplicate keys, such as a trust
+// domain that is listed twice.
 func BundleMapFromBytes(bundleMapBytes []byte) (map[string]*spiffebundle.Bundle, error) {
 	var result partialParsedSPIFFEBundleMap
 	if err := json.Unmarshal(bundleMapBytes, &result); err != nil {
 		return nil, err
+	}
+	if err := jsonutil.CheckDuplicateKeys(bundleMapBytes); err != nil {
+		return nil, fmt.Errorf("spiffe: BundleMapFromBytes() failed to parse SPIFFE Bundle Map: %v", err)
 	}
 	if result.Bundles == nil {
 		return nil, fmt.Errorf("spiffe: BundleMapFromBytes() no bundles parsed from spiffe bundle map bytes")

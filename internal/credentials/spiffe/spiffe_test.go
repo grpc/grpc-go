@@ -21,6 +21,7 @@ package spiffe
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/url"
 	"os"
@@ -104,6 +105,18 @@ func TestSPIFFEBundleMapFailures(t *testing.T) {
 				t.Fatalf("BundleMapFromBytes(%v) did not fail but should have", path)
 			}
 		})
+	}
+}
+
+func TestSPIFFEBundleMapDuplicateTrustDomain(t *testing.T) {
+	const bundle = `{"spiffe_sequence": 1, "spiffe_refresh_hint": 1, "keys": []}`
+	data := fmt.Sprintf(`{"trust_domains": {"example.com": %s, "test.example.com": %s}}`, bundle, bundle)
+	if _, err := BundleMapFromBytes([]byte(data)); err != nil {
+		t.Fatalf("BundleMapFromBytes(%s) failed with error: %v", data, err)
+	}
+	data = fmt.Sprintf(`{"trust_domains": {"example.com": %s, "example.com": %s}}`, bundle, bundle)
+	if _, err := BundleMapFromBytes([]byte(data)); err == nil || !strings.Contains(err.Error(), `duplicate key "example.com"`) {
+		t.Fatalf("BundleMapFromBytes(%s) = %v, want error for a duplicate trust domain", data, err)
 	}
 }
 
