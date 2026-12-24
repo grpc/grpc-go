@@ -163,11 +163,10 @@ func (s) TestDefaultBufferPool_VeryLargeBuffersNotPooled(t *testing.T) {
 	}
 }
 
-// TODO: i/8790 - Embed mem.BufferPoolV2 once it is added, and remove this
-// interface once mem.BufferPool is removed.
+// TODO: i/8790 - Remove this interface once mem.BufferPool is removed.
 type dualBufferPool interface {
 	mem.BufferPool
-	GetUninitialized(length int) *[]byte
+	mem.BufferPoolV2
 }
 
 // Tests that the concrete buffer pools in the mem package return buffers of the
@@ -178,10 +177,11 @@ func (s) TestBufferPool_GetUninitialized(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewBinaryTieredBufferPool() failed: %v", err)
 	}
-	pools := []dualBufferPool{
+	pools := []mem.BufferPoolV2{
 		mem.NopBufferPool{},
 		mem.NewTieredBufferPool(poolSizes...),
 		binaryPool,
+		mem.DefaultBufferPoolV2(),
 	}
 
 	testSizes := append([]int{0, 1}, poolSizes...)
@@ -238,7 +238,6 @@ func (s) TestBufferPool_GetUninitializedDoesNotClear(t *testing.T) {
 			wantCleared: false,
 		},
 	}
-	const dirtyByte = 0xAA
 
 	for _, tc := range poolConfigs {
 		for _, getter := range getters {

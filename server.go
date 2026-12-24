@@ -179,7 +179,7 @@ type serverOptions struct {
 	maxHeaderListSize     *uint32
 	headerTableSize       *uint32
 	numServerWorkers      uint32
-	bufferPool            mem.BufferPool
+	bufferPool            mem.BufferPoolV2
 	waitForHandlers       bool
 	staticWindowSize      bool
 	streamWrapper         func(ServerStream, func(ServerStream) error) error
@@ -194,7 +194,7 @@ func defaultServerOptions() serverOptions {
 		writeBufferSize:       defaultWriteBufSize,
 		sharedWriteBuffer:     true,
 		readBufferSize:        defaultReadBufSize,
-		bufferPool:            mem.DefaultBufferPool(),
+		bufferPool:            mem.DefaultBufferPoolV2(),
 	}
 }
 
@@ -660,7 +660,7 @@ func WaitForHandlers(w bool) ServerOption {
 	})
 }
 
-func bufferPool(bufferPool mem.BufferPool) ServerOption {
+func bufferPool(bufferPool mem.BufferPoolV2) ServerOption {
 	return newFuncServerOption(func(o *serverOptions) {
 		o.bufferPool = bufferPool
 	})

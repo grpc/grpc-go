@@ -24,6 +24,7 @@ import (
 	"fmt"
 
 	"google.golang.org/grpc/encoding"
+	imem "google.golang.org/grpc/internal/mem"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
@@ -70,13 +71,13 @@ func (c *codecV2) Marshal(v any) (data mem.BufferSlice, err error) {
 		}
 		data = append(data, mem.SliceBuffer(buf))
 	} else {
-		pool := mem.DefaultBufferPool()
-		buf := pool.Get(size)
+		pool := mem.DefaultBufferPoolV2()
+		buf := imem.GetZeroed(pool, size)
 		if _, err := marshalOptions.MarshalAppend((*buf)[:0], vv); err != nil {
 			pool.Put(buf)
 			return nil, err
 		}
-		data = append(data, mem.NewBuffer(buf, pool))
+		data = append(data, mem.NewBufferV2(buf, pool))
 	}
 
 	return data, nil
@@ -88,7 +89,7 @@ func (c *codecV2) Unmarshal(data mem.BufferSlice, v any) (err error) {
 		return fmt.Errorf("failed to unmarshal, message is %T, want proto.Message", v)
 	}
 
-	buf := data.MaterializeToBuffer(mem.DefaultBufferPool())
+	buf := data.MaterializeToBufferV2(mem.DefaultBufferPoolV2())
 	defer buf.Free()
 	// TODO: Upgrade proto.Unmarshal to support mem.BufferSlice. Right now, it's not
 	//  really possible without a major overhaul of the proto package, but the

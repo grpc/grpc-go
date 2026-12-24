@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcutil"
+	imem "google.golang.org/grpc/internal/mem"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -70,7 +71,7 @@ const (
 // NewServerHandlerTransport returns a ServerTransport handling gRPC from
 // inside an http.Handler, or writes an HTTP error to w and returns an error.
 // It requires that the http Server supports HTTP/2.
-func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats stats.Handler, bufferPool mem.BufferPool, inTapHandle tap.ServerInHandle) (ServerTransport, error) {
+func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats stats.Handler, bufferPool mem.BufferPoolV2, inTapHandle tap.ServerInHandle) (ServerTransport, error) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		msg := fmt.Sprintf("invalid gRPC request method %q", r.Method)
@@ -195,7 +196,7 @@ type serverHandlerTransport struct {
 	stats  stats.Handler
 	logger *grpclog.PrefixLogger
 
-	bufferPool  mem.BufferPool
+	bufferPool  mem.BufferPoolV2
 	inTapHandle tap.ServerInHandle
 
 	// readQuota limits how many bytes the request body reading goroutine may
@@ -266,12 +267,12 @@ func (q *readQuota) release(n int) {
 // they occupy less than half of buf's capacity.
 func (ht *serverHandlerTransport) dataBuffer(buf *[]byte, n int) mem.Buffer {
 	if 2*n < cap(*buf) {
-		b := mem.Copy((*buf)[:n], ht.bufferPool)
+		b := mem.CopyV2((*buf)[:n], ht.bufferPool)
 		ht.bufferPool.Put(buf)
 		return b
 	}
 	*buf = (*buf)[:n]
-	return mem.NewBuffer(buf, ht.bufferPool)
+	return mem.NewBufferV2(buf, ht.bufferPool)
 }
 
 func (ht *serverHandlerTransport) Close(err error) {
@@ -584,7 +585,7 @@ func (ht *serverHandlerTransport) HandleStreams(ctx context.Context, startStream
 				// being done, so there's no need to push an error.
 				return
 			}
-			buf := ht.bufferPool.Get(size)
+			buf := imem.GetZeroed(ht.bufferPool, size)
 			n, err := req.Body.Read(*buf)
 			// Return the quota for the bytes that were not read.
 			ht.readQuota.release(size - n)

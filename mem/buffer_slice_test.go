@@ -410,10 +410,10 @@ func (s) TestBufferSlice_ReadAll_WriteTo(t *testing.T) {
 	}
 }
 
-func ExampleNewWriter() {
+func ExampleNewWriterV2() {
 	var bs mem.BufferSlice
-	pool := mem.DefaultBufferPool()
-	writer := mem.NewWriter(&bs, pool)
+	pool := mem.DefaultBufferPoolV2()
+	writer := mem.NewWriterV2(&bs, pool)
 
 	for _, data := range [][]byte{
 		[]byte("abcd"),

@@ -20,14 +20,18 @@ package internal
 var (
 	// WithBufferPool is implemented by the grpc package and returns a dial
 	// option to configure a shared buffer pool for a grpc.ClientConn.
-	WithBufferPool any // func (grpc.SharedBufferPool) grpc.DialOption
+	WithBufferPool any // func (mem.BufferPoolV2) grpc.DialOption
 
 	// BufferPool is implemented by the grpc package and returns a server
 	// option to configure a shared buffer pool for a grpc.Server.
-	BufferPool any // func (grpc.SharedBufferPool) grpc.ServerOption
+	BufferPool any // func (mem.BufferPoolV2) grpc.ServerOption
 
 	// SetDefaultBufferPool updates the default buffer pool.
-	SetDefaultBufferPool any // func(mem.BufferPool)
+	SetDefaultBufferPool any // func(mem.BufferPoolV2)
+
+	// BufferPoolV2FromV1 is implemented by the mem package and converts a
+	// deprecated mem.BufferPool to a mem.BufferPoolV2.
+	BufferPoolV2FromV1 any // func(mem.BufferPool) mem.BufferPoolV2
 
 	// AcceptCompressors is implemented by the grpc package and returns
 	// a call option that restricts the grpc-accept-encoding header for a call.

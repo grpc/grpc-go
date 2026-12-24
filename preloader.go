@@ -65,7 +65,7 @@ func (p *PreparedMsg) Encode(s Stream, msg any) error {
 	//  stream implementation with a type cast to its actual type (such as
 	//  addrConnStream) and accessing the buffer pool directly.
 	var compData mem.BufferSlice
-	compData, p.pf, err = compress(p.encodedData, rpcInfo.preloaderInfo.cp, rpcInfo.preloaderInfo.comp, mem.DefaultBufferPool())
+	compData, p.pf, err = compress(p.encodedData, rpcInfo.preloaderInfo.cp, rpcInfo.preloaderInfo.comp, mem.DefaultBufferPoolV2())
 	if err != nil {
 		return err
 	}

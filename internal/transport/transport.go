@@ -65,9 +65,9 @@ var (
 	// accumulating up to 1024 1-byte payloads before triggering compaction.
 	//
 	// Because individual payloads <= 1024 bytes are allocated on the heap
-	// outside mem.BufferPool, waiting for at least 1024 bytes to accumulate
+	// outside mem.BufferPoolV2, waiting for at least 1024 bytes to accumulate
 	// ensures that compaction coalesces those small heap allocations into a
-	// single large buffer from mem.BufferPool, enabling buffer reuse while
+	// single large buffer from mem.BufferPoolV2, enabling buffer reuse while
 	// avoiding frequent copying for small bursts of frames.
 	compactionThreshold = imem.BufferPoolingThreshold * (recvMsgSize + 1)
 )
@@ -103,13 +103,13 @@ type recvBuffer struct {
 	// uncompactedSuffixLen messages.
 	uncompactedBytes int
 	err              error
-	bufPool          mem.BufferPool
+	bufPool          mem.BufferPoolV2
 }
 
 // init allows a recvBuffer to be initialized in-place, which is useful
 // for resetting a buffer or for avoiding a heap allocation when the buffer
 // is embedded in another struct.
-func (b *recvBuffer) init(pool mem.BufferPool) {
+func (b *recvBuffer) init(pool mem.BufferPoolV2) {
 	b.c = make(chan recvMsg, 1)
 	b.bufPool = pool
 }
@@ -173,7 +173,7 @@ func (b *recvBuffer) compactBacklogLocked(r recvMsg) {
 	// copying ~29KB of data.
 
 	start := 0
-	newBuf := b.bufPool.Get(b.uncompactedBytes)
+	newBuf := imem.GetZeroed(b.bufPool, b.uncompactedBytes)
 	startIdx := len(b.backlog) - b.uncompactedSuffixLen
 
 	for i := startIdx; i < len(b.backlog); i++ {
@@ -183,7 +183,7 @@ func (b *recvBuffer) compactBacklogLocked(r recvMsg) {
 		m.buffer.Free()
 	}
 	b.backlog[startIdx] = recvMsg{
-		buffer: mem.NewBuffer(newBuf, b.bufPool),
+		buffer: mem.NewBufferV2(newBuf, b.bufPool),
 	}
 	b.backlog = b.backlog[:startIdx+1]
 	// After compaction, the suffix is replaced with a single message containing
@@ -613,7 +613,7 @@ type ServerConfig struct {
 	ChannelzParent        *channelz.Server
 	MaxHeaderListSize     *uint32
 	HeaderTableSize       *uint32
-	BufferPool            mem.BufferPool
+	BufferPool            mem.BufferPoolV2
 	StaticWindowSize      bool
 }
 
@@ -651,8 +651,8 @@ type ConnectOptions struct {
 	ChannelzParent *channelz.SubChannel
 	// MaxHeaderListSize sets the max (uncompressed) size of header list that is prepared to be received.
 	MaxHeaderListSize *uint32
-	// The mem.BufferPool to use when reading/writing to the wire.
-	BufferPool mem.BufferPool
+	// The mem.BufferPoolV2 to use when reading/writing to the wire.
+	BufferPool mem.BufferPoolV2
 	// StaticWindowSize controls whether dynamic window sizing is enabled.
 	StaticWindowSize bool
 }

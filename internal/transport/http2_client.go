@@ -169,7 +169,7 @@ type http2Client struct {
 
 	onClose OnCloseFunc
 
-	bufferPool mem.BufferPool
+	bufferPool mem.BufferPoolV2
 
 	connectionID uint64
 	logger       *grpclog.PrefixLogger

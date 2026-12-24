@@ -217,7 +217,7 @@ func (s) TestSimpleParsing(t *testing.T) {
 		{append([]byte{0, 1, 0, 0, 0}, bigMsg...), nil, bigMsg, compressionNone},
 	} {
 		buf := &fullReader{test.p}
-		parser := &parser{r: buf, bufferPool: mem.DefaultBufferPool()}
+		parser := &parser{r: buf, bufferPool: mem.DefaultBufferPoolV2()}
 		pt, b, err := parser.recvMsg(math.MaxInt32)
 		if err != test.err || !bytes.Equal(b.Materialize(), test.b) || pt != test.pt {
 			t.Fatalf("parser{%v}.recvMsg(_) = %v, %v, %v\nwant %v, %v, %v", test.p, pt, b, err, test.pt, test.b, test.err)
@@ -229,7 +229,7 @@ func (s) TestMultipleParsing(t *testing.T) {
 	// Set a byte stream consists of 3 messages with their headers.
 	p := []byte{0, 0, 0, 0, 1, 'a', 0, 0, 0, 0, 2, 'b', 'c', 0, 0, 0, 0, 1, 'd'}
 	b := &fullReader{p}
-	parser := &parser{r: b, bufferPool: mem.DefaultBufferPool()}
+	parser := &parser{r: b, bufferPool: mem.DefaultBufferPoolV2()}
 
 	wantRecvs := []struct {
 		pt   payloadFormat
@@ -432,7 +432,7 @@ func mustCompress(t *testing.T, input []byte) mem.BufferSlice {
 		t.Fatalf("mustCompress() failed to close gzip writer: %v", err)
 	}
 	compressedData := buf.Bytes()
-	return mem.BufferSlice{mem.NewBuffer(&compressedData, nil)}
+	return mem.BufferSlice{mem.NewBufferV2(&compressedData, nil)}
 }
 
 // MockDecompressor is a mock implementation of a decompressor used for testing purposes.
@@ -546,7 +546,7 @@ func (s) TestDecompress(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			output, err := decompress(compressor, tc.input, tc.dc, tc.maxReceiveMessageSize, mem.DefaultBufferPool())
+			output, err := decompress(compressor, tc.input, tc.dc, tc.maxReceiveMessageSize, mem.DefaultBufferPoolV2())
 			if !cmp.Equal(err, tc.wantErr, cmpopts.EquateErrors()) {
 				t.Fatalf("decompress() err = %v, wantErr = %v", err, tc.wantErr)
 			}
@@ -584,12 +584,12 @@ func (s) TestDecompress_NoReadAfterEOF(t *testing.T) {
 
 	ch := make(chan struct{}, 10)
 	mc := &mockCompressor{ch: ch}
-	in := mem.BufferSlice{mem.NewBuffer(&[]byte{1, 2, 3}, nil)}
+	in := mem.BufferSlice{mem.NewBufferV2(&[]byte{1, 2, 3}, nil)}
 	wg := sync.WaitGroup{}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		out, err := decompress(mc, in, nil, 1, mem.DefaultBufferPool())
+		out, err := decompress(mc, in, nil, 1, mem.DefaultBufferPoolV2())
 		if err != nil {
 			t.Errorf("Unexpected error from decompress: %v", err)
 			return
@@ -659,7 +659,7 @@ func (s) TestDecompress_ClosesReader(t *testing.T) {
 			ch := make(chan struct{})
 			compressor := &fakeCloseCompressor{ch: ch}
 			in := mustCompress(t, []byte("some data"))
-			out, err := decompress(compressor, in, nil, tc.maxReceiveMessageSize, mem.DefaultBufferPool())
+			out, err := decompress(compressor, in, nil, tc.maxReceiveMessageSize, mem.DefaultBufferPoolV2())
 			if status.Code(err) != tc.wantCode {
 				t.Fatalf("decompress() failed with error code %v, want %v", status.Code(err), tc.wantCode)
 			}

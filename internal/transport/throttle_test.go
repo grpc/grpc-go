@@ -189,7 +189,7 @@ func bdpPingUnwritten(b *bdpEstimator) bool {
 func newClientTransportOverConn(ctx context.Context, t *testing.T, conn net.Conn, throttleTimeout time.Duration, onClose OnCloseFunc) (*http2Client, func()) {
 	t.Helper()
 	copts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 		Dialer:     func(context.Context, string) (net.Conn, error) { return conn, nil },
 	}
 	// clientThrottleTimeout is only read when creating the transport.
@@ -229,7 +229,7 @@ func newServerTransportOverConn(ctx context.Context, t *testing.T, sConn, cConn 
 	go func() {
 		st, err := NewServerTransport(sConn, &ServerConfig{
 			MaxStreams: math.MaxUint32,
-			BufferPool: mem.DefaultBufferPool(),
+			BufferPool: mem.DefaultBufferPoolV2(),
 			// Disable write buffering, so that the server's writer
 			// blocks on the first frame it writes once the client
 			// stops reading.
