@@ -29,6 +29,7 @@ import (
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/tls/certprovider"
+	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/testutils"
 	"google.golang.org/grpc/internal/testutils/xds/e2e"
 	"google.golang.org/grpc/internal/xds/bootstrap"
@@ -702,9 +703,10 @@ func (s) TestHTTPFilterInstantiation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			fc := filterChain{
 				httpFilters:              test.filters,
-				usableRouteConfiguration: &atomic.Pointer[usableRouteConfiguration]{},
+				usableRouteConfiguration: &atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]{},
 			}
-			fc.usableRouteConfiguration.Store(&usableRouteConfiguration{})
+			emptyURC := &usableRouteConfiguration{}
+			fc.usableRouteConfiguration.Store(grpcsync.NewRefCounted(emptyURC, emptyURC.stop))
 
 			filters := make(map[serverFilterKey]*refCountedServerFilter)
 			provider := func(filter xdsresource.HTTPFilter) (httpfilter.ServerFilter, error) {
@@ -715,7 +717,7 @@ func (s) TestHTTPFilterInstantiation(t *testing.T) {
 				return getOrCreateServerFilterWithMap(filters, builder, newServerFilterKey(&filter)), nil
 			}
 			fc.updateUsableRouteConfiguration(&test.routeConfig, nil, provider, "node-id")
-			urc := fc.usableRouteConfiguration.Load()
+			urc := fc.usableRouteConfiguration.Load().Value()
 			if urc.err != nil {
 				t.Fatalf("Error constructing usable route configuration: %v", urc.err)
 			}

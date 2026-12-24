@@ -27,6 +27,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/xds/httpfilter"
 	"google.golang.org/grpc/internal/xds/xdsclient/xdsresource"
 	"google.golang.org/grpc/status"
@@ -113,15 +114,15 @@ func (fcm *filterChainManager) filterChainFromConfig(config *xdsresource.Network
 		routeConfigName:          config.HTTPConnMgr.RouteConfigName,
 		inlineRouteConfig:        config.HTTPConnMgr.InlineRouteConfig,
 		httpFilters:              config.HTTPConnMgr.HTTPFilters,
-		usableRouteConfiguration: &atomic.Pointer[usableRouteConfiguration]{}, // Active state
+		usableRouteConfiguration: &atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]{}, // Active state
 	}
-	fc.usableRouteConfiguration.Store(&usableRouteConfiguration{})
+	emptyURC := &usableRouteConfiguration{}
+	fc.usableRouteConfiguration.Store(grpcsync.NewRefCounted(emptyURC, emptyURC.stop))
 	return fc
 }
 
 func (fcm *filterChainManager) stop() {
 	for _, fc := range fcm.filterChains {
-		fc.usableRouteConfiguration.Load().stop()
 		fc.stop()
 	}
 }
@@ -168,14 +169,11 @@ type filterChain struct {
 	routeConfigName   string
 	inlineRouteConfig *xdsresource.RouteConfigUpdate
 
-	// Server filters with reference counts. Is updated when a usable route
-	// configuration is set, and when the filter chain is stopped. Both these
-	// operations always happen with the listener wrapper's lock held.
-	serverFilters []httpfilter.ServerFilter
-
 	// The usable route configuration, is passed to the connWrapper, and is used
 	// to route incoming RPCs. Therefore, this needs to be accessed atomically.
-	usableRouteConfiguration *atomic.Pointer[usableRouteConfiguration]
+	// It is reference counted so that an RDS update does not close interceptors
+	// while an in-flight RouteAndProcess call is using them.
+	usableRouteConfiguration *atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]
 }
 
 // usableRouteConfiguration contains a matchable route configuration, with
@@ -184,19 +182,24 @@ type usableRouteConfiguration struct {
 	// vhosts holds the virtual hosts from the route configuration update, and
 	// is used to match the authority of incoming RPCs. vhs holds the same
 	// virtual hosts, in the same order, with instantiated HTTP filters.
-	vhosts []*xdsresource.VirtualHost
-	vhs    []virtualHostWithInterceptors
-	err    error
-	nodeID string // For logging purposes. Populated by the listener wrapper.
+	vhosts        []*xdsresource.VirtualHost
+	vhs           []virtualHostWithInterceptors
+	serverFilters []httpfilter.ServerFilter
+	err           error
+	nodeID        string // For logging purposes. Populated by the listener wrapper.
 }
 
 func (rc *usableRouteConfiguration) stop() {
+	// Stop interceptors before releasing the server filters they might depend on.
 	for _, vh := range rc.vhs {
 		for _, r := range vh.routes {
 			if r.interceptor != nil {
 				r.interceptor.Close()
 			}
 		}
+	}
+	for _, sf := range rc.serverFilters {
+		sf.Close()
 	}
 }
 
@@ -395,8 +398,8 @@ func filterBySourcePorts(spe *sourcePrefixEntry, srcPort int) *filterChain {
 }
 
 func (fc *filterChain) stop() {
-	for _, sf := range fc.serverFilters {
-		sf.Close()
+	if urc := fc.usableRouteConfiguration.Swap(nil); urc != nil {
+		urc.Decrement()
 	}
 }
 
@@ -414,7 +417,7 @@ type serverFilterProvider func(filter xdsresource.HTTPFilter) (httpfilter.Server
 func (fc *filterChain) updateUsableRouteConfiguration(config *xdsresource.RouteConfigUpdate, updateErr error, provider serverFilterProvider, nodeID string) {
 	if updateErr != nil {
 		urc := &usableRouteConfiguration{err: updateErr, nodeID: nodeID}
-		fc.applyConfiguration(urc, nil)
+		fc.applyConfiguration(urc)
 		return
 	}
 
@@ -438,31 +441,22 @@ func (fc *filterChain) updateUsableRouteConfiguration(config *xdsresource.RouteC
 			// Non nil if (lds + rds) fails, shouldn't happen since validated by
 			// xDS Client, treat as L7 error but shouldn't happen.
 			urc := &usableRouteConfiguration{err: fmt.Errorf("virtual host construction: %v", err), nodeID: nodeID}
-			fc.applyConfiguration(urc, nil)
+			fc.applyConfiguration(urc)
 			return
 		}
 		vhs = append(vhs, vhwi)
 		serverFilters = append(serverFilters, sfs...)
 	}
 
-	urc := &usableRouteConfiguration{vhosts: config.VirtualHosts, vhs: vhs, nodeID: nodeID}
-	fc.applyConfiguration(urc, serverFilters)
+	urc := &usableRouteConfiguration{vhosts: config.VirtualHosts, vhs: vhs, serverFilters: serverFilters, nodeID: nodeID}
+	fc.applyConfiguration(urc)
 }
 
-func (fc *filterChain) applyConfiguration(urc *usableRouteConfiguration, serverFilters []httpfilter.ServerFilter) {
+func (fc *filterChain) applyConfiguration(urc *usableRouteConfiguration) {
+	rc := grpcsync.NewRefCounted(urc, urc.stop)
 	// Swap in the new configuration first so new RPCs use it immediately.
-	oldURC := fc.usableRouteConfiguration.Swap(urc)
-	oldFilters := fc.serverFilters
-	fc.serverFilters = serverFilters
-
-	// Stop the old interceptors before releasing the filters they might depend on.
-	if oldURC != nil {
-		oldURC.stop()
-	}
-
-	// Release references to old server filters.
-	for _, sf := range oldFilters {
-		sf.Close()
+	if oldRC := fc.usableRouteConfiguration.Swap(rc); oldRC != nil {
+		oldRC.Decrement()
 	}
 }
 
@@ -577,20 +571,24 @@ func (il *interceptorList) Close() {
 
 // refCountedServerFilter wraps a ServerFilter along with a reference count.
 // This is used to manage server filters that are shared across filter chains
-// within a filter chain manager.
+// within a filter chain manager. The wrapped ServerFilter is closed when the
+// last reference is released, after which the wrapper must not be reused.
 type refCountedServerFilter struct {
 	httpfilter.ServerFilter
-	refCnt atomic.Int32
+	rc *grpcsync.RefCounted[httpfilter.ServerFilter]
 }
 
-func (rsf *refCountedServerFilter) incRef() {
-	rsf.refCnt.Add(1)
-}
-
-func (rsf *refCountedServerFilter) Close() {
-	if rsf.refCnt.Add(-1) == 0 {
-		rsf.ServerFilter.Close()
+// newRefCountedServerFilter wraps sf with a reference count of one.
+func newRefCountedServerFilter(sf httpfilter.ServerFilter) *refCountedServerFilter {
+	return &refCountedServerFilter{
+		ServerFilter: sf,
+		rc:           grpcsync.NewRefCounted(sf, sf.Close),
 	}
+}
+
+// Close releases a reference to the wrapped ServerFilter.
+func (rsf *refCountedServerFilter) Close() {
+	rsf.rc.Decrement()
 }
 
 // newServerFilterKey generates a key for the given filter using the filter name
