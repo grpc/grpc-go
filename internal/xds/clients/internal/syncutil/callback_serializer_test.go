@@ -20,6 +20,7 @@ package syncutil
 
 import (
 	"context"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -202,5 +203,46 @@ func (s) TestCallbackSerializer_Schedule_Close(t *testing.T) {
 	case <-time.After(defaultTestTimeout):
 		t.Fatal("Successfully scheduled callback after serializer is closed")
 	case <-done:
+	}
+}
+
+// TestCallbackSerializer_CanceledContext checks admission before asynchronous
+// buffer closure, rather than waiting for Done before attempting to schedule.
+func (s) TestCallbackSerializer_CanceledContext(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	for _, order := range []string{"before_constructor", "before_schedule"} {
+		for _, method := range []string{"TrySchedule", "ScheduleOr"} {
+			t.Run(order+"/"+method, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if order == "before_constructor" {
+					cancel()
+				}
+				cs := NewCallbackSerializer(ctx)
+				cancel()
+				ran := false
+				callback := func(context.Context) { ran = true }
+				switch method {
+				case "TrySchedule":
+					cs.TrySchedule(callback)
+				case "ScheduleOr":
+					rejected := false
+					cs.ScheduleOr(callback, func() { rejected = true })
+					if !rejected {
+						t.Error("ScheduleOr did not reject inline after context cancellation")
+					}
+
+				}
+				select {
+				case <-cs.Done():
+				case <-time.After(defaultTestTimeout):
+					t.Fatal("Timeout waiting for serializer shutdown")
+				}
+				if ran {
+					t.Error("Callback executed after context was canceled before scheduling")
+				}
+			})
+		}
 	}
 }

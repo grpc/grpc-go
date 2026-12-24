@@ -36,6 +36,10 @@ type CallbackSerializer struct {
 	// its resources.
 	done chan struct{}
 
+	// Buffer closure is asynchronous, so admission must also observe context
+	// cancellation directly rather than wait for the worker to close the buffer.
+	ctxDone <-chan struct{}
+
 	callbacks *buffer.Unbounded[func(context.Context)]
 }
 
@@ -47,6 +51,7 @@ type CallbackSerializer struct {
 func NewCallbackSerializer(ctx context.Context) *CallbackSerializer {
 	cs := &CallbackSerializer{
 		done:      make(chan struct{}),
+		ctxDone:   ctx.Done(),
 		callbacks: buffer.NewUnbounded[func(context.Context)](),
 	}
 	go cs.run(ctx)
@@ -61,7 +66,7 @@ func NewCallbackSerializer(ctx context.Context) *CallbackSerializer {
 // Callbacks are expected to honor the context when performing any blocking
 // operations, and should return early when the context is canceled.
 func (cs *CallbackSerializer) TrySchedule(f func(ctx context.Context)) {
-	cs.callbacks.Put(f)
+	cs.ScheduleOr(f, func() {})
 }
 
 // ScheduleOr schedules the provided callback function f to be executed in the
@@ -72,6 +77,12 @@ func (cs *CallbackSerializer) TrySchedule(f func(ctx context.Context)) {
 // Callbacks are expected to honor the context when performing any blocking
 // operations, and should return early when the context is canceled.
 func (cs *CallbackSerializer) ScheduleOr(f func(ctx context.Context), onFailure func()) {
+	select {
+	case <-cs.ctxDone:
+		onFailure()
+		return
+	default:
+	}
 	if cs.callbacks.Put(f) != nil {
 		onFailure()
 	}
