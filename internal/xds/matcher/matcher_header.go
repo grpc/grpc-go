@@ -35,38 +35,50 @@ type HeaderMatcher interface {
 	String() string
 }
 
-// valueFromMD retrieves metadata from context. If there are
+// HeaderMatcherOptions holds the fields of the xDS HeaderMatcher proto that
+// modify the result of a match, independent of the type of the matcher.
+type HeaderMatcherOptions struct {
+	// Invert inverts the result of the match. It honors the invert_match field.
+	Invert bool
+	// TreatMissingAsEmpty matches a missing header as if it were present with an
+	// empty value. It honors the treat_missing_header_as_empty field.
+	TreatMissingAsEmpty bool
+}
+
+// valueFromMD returns the value of the header with the given key. If there are
 // multiple values, the values are concatenated with "," (comma and no space).
+// The returned bool is false if the header is missing, unless
+// treatMissingAsEmpty is set.
 //
 // All header matchers only match against the comma-concatenated string.
-func valueFromMD(md metadata.MD, key string) (string, bool) {
+func valueFromMD(md metadata.MD, key string, treatMissingAsEmpty bool) (string, bool) {
 	vs, ok := md[key]
 	if !ok {
-		return "", false
+		return "", treatMissingAsEmpty
 	}
 	return strings.Join(vs, ","), true
 }
 
 // HeaderExactMatcher matches on an exact match of the value of the header.
 type HeaderExactMatcher struct {
-	key    string
-	exact  string
-	invert bool
+	key   string
+	exact string
+	opts  HeaderMatcherOptions
 }
 
 // NewHeaderExactMatcher returns a new HeaderExactMatcher.
-func NewHeaderExactMatcher(key, exact string, invert bool) *HeaderExactMatcher {
-	return &HeaderExactMatcher{key: strings.ToLower(key), exact: exact, invert: invert}
+func NewHeaderExactMatcher(key, exact string, opts HeaderMatcherOptions) *HeaderExactMatcher {
+	return &HeaderExactMatcher{key: strings.ToLower(key), exact: exact, opts: opts}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // HeaderExactMatcher.
 func (hem *HeaderExactMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hem.key)
+	v, ok := valueFromMD(md, hem.key, hem.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
-	return (v == hem.exact) != hem.invert
+	return (v == hem.exact) != hem.opts.Invert
 }
 
 func (hem *HeaderExactMatcher) String() string {
@@ -76,24 +88,24 @@ func (hem *HeaderExactMatcher) String() string {
 // HeaderRegexMatcher matches on whether the entire request header value matches
 // the regex.
 type HeaderRegexMatcher struct {
-	key    string
-	re     *regexp.Regexp
-	invert bool
+	key  string
+	re   *regexp.Regexp
+	opts HeaderMatcherOptions
 }
 
 // NewHeaderRegexMatcher returns a new HeaderRegexMatcher.
-func NewHeaderRegexMatcher(key string, re *regexp.Regexp, invert bool) *HeaderRegexMatcher {
-	return &HeaderRegexMatcher{key: strings.ToLower(key), re: re, invert: invert}
+func NewHeaderRegexMatcher(key string, re *regexp.Regexp, opts HeaderMatcherOptions) *HeaderRegexMatcher {
+	return &HeaderRegexMatcher{key: strings.ToLower(key), re: re, opts: opts}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // HeaderRegexMatcher.
 func (hrm *HeaderRegexMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hrm.key)
+	v, ok := valueFromMD(md, hrm.key, hrm.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
-	return hrm.re.MatchString(v) != hrm.invert
+	return hrm.re.MatchString(v) != hrm.opts.Invert
 }
 
 func (hrm *HeaderRegexMatcher) String() string {
@@ -105,25 +117,25 @@ func (hrm *HeaderRegexMatcher) String() string {
 type HeaderRangeMatcher struct {
 	key        string
 	start, end int64 // represents [start, end).
-	invert     bool
+	opts       HeaderMatcherOptions
 }
 
 // NewHeaderRangeMatcher returns a new HeaderRangeMatcher.
-func NewHeaderRangeMatcher(key string, start, end int64, invert bool) *HeaderRangeMatcher {
-	return &HeaderRangeMatcher{key: strings.ToLower(key), start: start, end: end, invert: invert}
+func NewHeaderRangeMatcher(key string, start, end int64, opts HeaderMatcherOptions) *HeaderRangeMatcher {
+	return &HeaderRangeMatcher{key: strings.ToLower(key), start: start, end: end, opts: opts}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // HeaderRangeMatcher.
 func (hrm *HeaderRangeMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hrm.key)
+	v, ok := valueFromMD(md, hrm.key, hrm.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
 	if i, err := strconv.ParseInt(v, 10, 64); err == nil && i >= hrm.start && i < hrm.end {
-		return !hrm.invert
+		return !hrm.opts.Invert
 	}
-	return hrm.invert
+	return hrm.opts.Invert
 }
 
 func (hrm *HeaderRangeMatcher) String() string {
@@ -133,16 +145,17 @@ func (hrm *HeaderRangeMatcher) String() string {
 // HeaderPresentMatcher will match based on whether the header is present in the
 // whole request.
 type HeaderPresentMatcher struct {
-	key     string
-	present bool
+	key                 string
+	present             bool
+	treatMissingAsEmpty bool
 }
 
 // NewHeaderPresentMatcher returns a new HeaderPresentMatcher.
-func NewHeaderPresentMatcher(key string, present bool, invert bool) *HeaderPresentMatcher {
-	if invert {
+func NewHeaderPresentMatcher(key string, present bool, opts HeaderMatcherOptions) *HeaderPresentMatcher {
+	if opts.Invert {
 		present = !present
 	}
-	return &HeaderPresentMatcher{key: strings.ToLower(key), present: present}
+	return &HeaderPresentMatcher{key: strings.ToLower(key), present: present, treatMissingAsEmpty: opts.TreatMissingAsEmpty}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
@@ -150,7 +163,7 @@ func NewHeaderPresentMatcher(key string, present bool, invert bool) *HeaderPrese
 func (hpm *HeaderPresentMatcher) Match(md metadata.MD) bool {
 	// A header with an empty value is still present, matching Envoy's
 	// present_match semantics.
-	present := len(md[hpm.key]) > 0
+	present := len(md[hpm.key]) > 0 || hpm.treatMissingAsEmpty
 	return present == hpm.present
 }
 
@@ -163,22 +176,22 @@ func (hpm *HeaderPresentMatcher) String() string {
 type HeaderPrefixMatcher struct {
 	key    string
 	prefix string
-	invert bool
+	opts   HeaderMatcherOptions
 }
 
 // NewHeaderPrefixMatcher returns a new HeaderPrefixMatcher.
-func NewHeaderPrefixMatcher(key string, prefix string, invert bool) *HeaderPrefixMatcher {
-	return &HeaderPrefixMatcher{key: strings.ToLower(key), prefix: prefix, invert: invert}
+func NewHeaderPrefixMatcher(key string, prefix string, opts HeaderMatcherOptions) *HeaderPrefixMatcher {
+	return &HeaderPrefixMatcher{key: strings.ToLower(key), prefix: prefix, opts: opts}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // HeaderPrefixMatcher.
 func (hpm *HeaderPrefixMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hpm.key)
+	v, ok := valueFromMD(md, hpm.key, hpm.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
-	return strings.HasPrefix(v, hpm.prefix) != hpm.invert
+	return strings.HasPrefix(v, hpm.prefix) != hpm.opts.Invert
 }
 
 func (hpm *HeaderPrefixMatcher) String() string {
@@ -190,22 +203,22 @@ func (hpm *HeaderPrefixMatcher) String() string {
 type HeaderSuffixMatcher struct {
 	key    string
 	suffix string
-	invert bool
+	opts   HeaderMatcherOptions
 }
 
 // NewHeaderSuffixMatcher returns a new HeaderSuffixMatcher.
-func NewHeaderSuffixMatcher(key string, suffix string, invert bool) *HeaderSuffixMatcher {
-	return &HeaderSuffixMatcher{key: strings.ToLower(key), suffix: suffix, invert: invert}
+func NewHeaderSuffixMatcher(key string, suffix string, opts HeaderMatcherOptions) *HeaderSuffixMatcher {
+	return &HeaderSuffixMatcher{key: strings.ToLower(key), suffix: suffix, opts: opts}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // HeaderSuffixMatcher.
 func (hsm *HeaderSuffixMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hsm.key)
+	v, ok := valueFromMD(md, hsm.key, hsm.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
-	return strings.HasSuffix(v, hsm.suffix) != hsm.invert
+	return strings.HasSuffix(v, hsm.suffix) != hsm.opts.Invert
 }
 
 func (hsm *HeaderSuffixMatcher) String() string {
@@ -217,25 +230,25 @@ func (hsm *HeaderSuffixMatcher) String() string {
 type HeaderContainsMatcher struct {
 	key      string
 	contains string
-	invert   bool
+	opts     HeaderMatcherOptions
 }
 
 // NewHeaderContainsMatcher returns a new HeaderContainsMatcher. key is the HTTP
 // Header key to match on, and contains is the value that the header should
 // contain for a successful match. An empty contains string does not
 // work, use HeaderPresentMatcher in that case.
-func NewHeaderContainsMatcher(key string, contains string, invert bool) *HeaderContainsMatcher {
-	return &HeaderContainsMatcher{key: strings.ToLower(key), contains: contains, invert: invert}
+func NewHeaderContainsMatcher(key string, contains string, opts HeaderMatcherOptions) *HeaderContainsMatcher {
+	return &HeaderContainsMatcher{key: strings.ToLower(key), contains: contains, opts: opts}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // HeaderContainsMatcher.
 func (hcm *HeaderContainsMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hcm.key)
+	v, ok := valueFromMD(md, hcm.key, hcm.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
-	return strings.Contains(v, hcm.contains) != hcm.invert
+	return strings.Contains(v, hcm.contains) != hcm.opts.Invert
 }
 
 func (hcm *HeaderContainsMatcher) String() string {
@@ -247,26 +260,26 @@ func (hcm *HeaderContainsMatcher) String() string {
 type HeaderStringMatcher struct {
 	key           string
 	stringMatcher StringMatcher
-	invert        bool
+	opts          HeaderMatcherOptions
 }
 
 // NewHeaderStringMatcher returns a new HeaderStringMatcher.
-func NewHeaderStringMatcher(key string, sm StringMatcher, invert bool) *HeaderStringMatcher {
+func NewHeaderStringMatcher(key string, sm StringMatcher, opts HeaderMatcherOptions) *HeaderStringMatcher {
 	return &HeaderStringMatcher{
 		key:           strings.ToLower(key),
 		stringMatcher: sm,
-		invert:        invert,
+		opts:          opts,
 	}
 }
 
 // Match returns whether the passed in HTTP Headers match according to the
 // specified StringMatcher.
 func (hsm *HeaderStringMatcher) Match(md metadata.MD) bool {
-	v, ok := valueFromMD(md, hsm.key)
+	v, ok := valueFromMD(md, hsm.key, hsm.opts.TreatMissingAsEmpty)
 	if !ok {
 		return false
 	}
-	return hsm.stringMatcher.Match(v) != hsm.invert
+	return hsm.stringMatcher.Match(v) != hsm.opts.Invert
 }
 
 func (hsm *HeaderStringMatcher) String() string {
