@@ -24,7 +24,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -484,5 +488,267 @@ func (s) TestHandshakeMaxFrameSizeNegotiation(t *testing.T) {
 	frameLen := int(binary.LittleEndian.Uint32(out.Bytes()[:4]))
 	if got, want := 4+frameLen, 64*1024; got != want {
 		t.Errorf("Wire frame size = %v, want %v", got, want)
+	}
+}
+
+type funcTestConn struct {
+	net.Conn
+	readFn func([]byte) (int, error)
+}
+
+func (c *funcTestConn) Read(b []byte) (int, error) {
+	return c.readFn(b)
+}
+
+func (c *funcTestConn) Write(b []byte) (int, error) {
+	return len(b), nil
+}
+
+func (c *funcTestConn) Close() error {
+	return nil
+}
+
+type recordingRPCStream struct {
+	testRPCStream
+	mu           sync.Mutex
+	sendCalls    atomic.Int32
+	firstInBytes []byte
+}
+
+func (r *recordingRPCStream) Send(req *altspb.HandshakerReq) error {
+	if r.sendCalls.Add(1) == 1 {
+		if ss := req.GetServerStart(); ss != nil {
+			r.mu.Lock()
+			r.firstInBytes = append([]byte(nil), ss.GetInBytes()...)
+			r.mu.Unlock()
+		}
+	}
+	return r.testRPCStream.Send(req)
+}
+
+func (s) TestServerHandshakeSilentConnDoesNotAcquirePermit(t *testing.T) {
+	ResetConcurrentHandshakeSemaphoreForTesting(1)
+	defer ResetConcurrentHandshakeSemaphoreForTesting(int64(envconfig.ALTSMaxConcurrentHandshakes))
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	silentStarted := make(chan struct{})
+	releaseSilent := make(chan struct{})
+	var startOnce sync.Once
+	silentStream := &recordingRPCStream{testRPCStream: testRPCStream{t: t, isClient: false}}
+	silentHS := &altsHandshaker{
+		stream: silentStream,
+		conn: &funcTestConn{readFn: func([]byte) (int, error) {
+			startOnce.Do(func() { close(silentStarted) })
+			<-releaseSilent
+			return 0, io.EOF
+		}},
+		serverOpts: DefaultServerHandshakerOptions(),
+		side:       core.ServerSide,
+	}
+
+	silentErr := make(chan error, 1)
+	go func() {
+		_, _, err := silentHS.ServerHandshake(ctx)
+		silentErr <- err
+	}()
+
+	<-silentStarted
+
+	// Another server handshake must still be able to acquire the sole permit
+	// and complete while the silent connection is waiting for its first byte.
+	f1 := testutil.MakeFrame("ClientInit")
+	f2 := testutil.MakeFrame("ClientFinished")
+	in := bytes.NewBuffer(append(append([]byte(nil), f1...), f2...))
+	activeHS := &altsHandshaker{
+		stream:     &testRPCStream{t: t, isClient: false},
+		conn:       testutil.NewTestConn(in, new(bytes.Buffer)),
+		serverOpts: DefaultServerHandshakerOptions(),
+		side:       core.ServerSide,
+	}
+	if _, authInfo, err := activeHS.ServerHandshake(ctx); err != nil || authInfo == nil {
+		t.Fatalf("active ServerHandshake() = _, %v, %v, want non-nil authInfo and nil error", authInfo, err)
+	}
+
+	// Disconnect the silent connection while the sole permit is held.
+	if !serverHandshakes.TryAcquire(1) {
+		t.Fatal("expected server handshake permit to be available")
+	}
+	defer serverHandshakes.Release(1)
+	close(releaseSilent)
+
+	if err := <-silentErr; err != io.EOF {
+		t.Errorf("silent ServerHandshake() error = %v, want %v", err, io.EOF)
+	}
+	if got := silentStream.sendCalls.Load(); got != 0 {
+		t.Errorf("silent handshaker stream Send() called %d times, want 0", got)
+	}
+}
+
+func (s) TestServerHandshakeEmptyReadDoesNotAcquirePermit(t *testing.T) {
+	ResetConcurrentHandshakeSemaphoreForTesting(1)
+	defer ResetConcurrentHandshakeSemaphoreForTesting(int64(envconfig.ALTSMaxConcurrentHandshakes))
+
+	if !serverHandshakes.TryAcquire(1) {
+		t.Fatal("failed to acquire sole server handshake permit")
+	}
+	defer serverHandshakes.Release(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	stream := &recordingRPCStream{testRPCStream: testRPCStream{t: t, isClient: false}}
+	reads := 0
+	hs := &altsHandshaker{
+		stream: stream,
+		conn: &funcTestConn{readFn: func([]byte) (int, error) {
+			reads++
+			return 0, nil
+		}},
+		serverOpts: DefaultServerHandshakerOptions(),
+		side:       core.ServerSide,
+	}
+	if _, _, err := hs.ServerHandshake(ctx); err != core.PeerNotRespondingError {
+		t.Errorf("ServerHandshake() error = %v, want %v", err, core.PeerNotRespondingError)
+	}
+	if reads != 1 {
+		t.Errorf("Read() called %d times, want 1", reads)
+	}
+	if got := stream.sendCalls.Load(); got != 0 {
+		t.Errorf("stream Send() called %d times, want 0", got)
+	}
+}
+
+func (s) TestServerHandshakeQueuesOnFirstByteAndPreservesBytes(t *testing.T) {
+	ResetConcurrentHandshakeSemaphoreForTesting(1)
+	defer ResetConcurrentHandshakeSemaphoreForTesting(int64(envconfig.ALTSMaxConcurrentHandshakes))
+
+	if !serverHandshakes.TryAcquire(1) {
+		t.Fatal("failed to acquire sole server handshake permit")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	f1 := testutil.MakeFrame("ClientInit")
+	f2 := testutil.MakeFrame("ClientFinished")
+	in := bytes.NewBuffer(append(append([]byte(nil), f1...), f2...))
+	firstReadDone := make(chan struct{})
+	var firstOnce sync.Once
+	stream := &recordingRPCStream{testRPCStream: testRPCStream{t: t, isClient: false}}
+	hs := &altsHandshaker{
+		stream: stream,
+		conn: &funcTestConn{readFn: func(b []byte) (int, error) {
+			n, err := in.Read(b)
+			if n > 0 {
+				firstOnce.Do(func() { close(firstReadDone) })
+			}
+			return n, err
+		}},
+		serverOpts: DefaultServerHandshakerOptions(),
+		side:       core.ServerSide,
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		_, authInfo, err := hs.ServerHandshake(ctx)
+		if err == nil && authInfo == nil {
+			errc <- errors.New("expected non-nil ALTS authInfo")
+			return
+		}
+		errc <- err
+	}()
+
+	<-firstReadDone
+
+	select {
+	case err := <-errc:
+		t.Fatalf("ServerHandshake() returned early while permit was held: %v", err)
+	default:
+	}
+	if got := stream.sendCalls.Load(); got != 0 {
+		t.Errorf("stream Send() called %d times while waiting for permit, want 0", got)
+	}
+
+	serverHandshakes.Release(1)
+	if err := <-errc; err != nil {
+		t.Fatalf("ServerHandshake() error = %v, want nil", err)
+	}
+
+	wantInBytes := append(append([]byte(nil), f1...), f2...)
+	stream.mu.Lock()
+	gotInBytes := stream.firstInBytes
+	stream.mu.Unlock()
+	if !bytes.Equal(gotInBytes, wantInBytes) {
+		t.Errorf("first ServerStart InBytes = %x, want %x", gotInBytes, wantInBytes)
+	}
+	if !serverHandshakes.TryAcquire(1) {
+		t.Fatal("expected server handshake permit to be released after completion")
+	}
+	serverHandshakes.Release(1)
+}
+
+func (s) TestServerHandshakeTimeoutActiveFromStart(t *testing.T) {
+	ResetConcurrentHandshakeSemaphoreForTesting(1)
+	defer ResetConcurrentHandshakeSemaphoreForTesting(int64(envconfig.ALTSMaxConcurrentHandshakes))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	stream := &recordingRPCStream{testRPCStream: testRPCStream{t: t, isClient: false}}
+	hs := &altsHandshaker{
+		stream: stream,
+		conn: &funcTestConn{readFn: func(b []byte) (int, error) {
+			<-ctx.Done()
+			b[0] = 0x01
+			return 1, nil
+		}},
+		serverOpts: DefaultServerHandshakerOptions(),
+		side:       core.ServerSide,
+	}
+
+	if _, _, err := hs.ServerHandshake(ctx); err != context.DeadlineExceeded {
+		t.Errorf("ServerHandshake() error = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if got := stream.sendCalls.Load(); got != 0 {
+		t.Errorf("stream Send() called %d times, want 0", got)
+	}
+	if !serverHandshakes.TryAcquire(1) {
+		t.Fatal("expected server handshake permit to remain available")
+	}
+	serverHandshakes.Release(1)
+}
+
+func (s) TestClientHandshakeAcquiresPermitImmediately(t *testing.T) {
+	ResetConcurrentHandshakeSemaphoreForTesting(1)
+	defer ResetConcurrentHandshakeSemaphoreForTesting(int64(envconfig.ALTSMaxConcurrentHandshakes))
+
+	if !clientHandshakes.TryAcquire(1) {
+		t.Fatal("failed to acquire sole client handshake permit")
+	}
+	defer clientHandshakes.Release(1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	stream := &recordingRPCStream{testRPCStream: testRPCStream{t: t, isClient: true}}
+	chs := &altsHandshaker{
+		stream: stream,
+		conn: &funcTestConn{readFn: func([]byte) (int, error) {
+			return 0, errors.New("unexpected Read before permit acquisition")
+		}},
+		clientOpts: &ClientHandshakerOptions{
+			TargetServiceAccounts: testTargetServiceAccounts,
+			ClientIdentity:        testClientIdentity,
+		},
+		side: core.ClientSide,
+	}
+
+	if _, _, err := chs.ClientHandshake(ctx); err != context.DeadlineExceeded {
+		t.Errorf("ClientHandshake() error = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if got := stream.sendCalls.Load(); got != 0 {
+		t.Errorf("stream Send() called %d times, want 0", got)
 	}
 }
