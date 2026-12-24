@@ -4595,28 +4595,14 @@ func (s) TestStreamingMetrics(t *testing.T) {
 				t.Fatalf("FullDuplexCall() failed: %v", err)
 			}
 
-			// Verify client_headers_duration (recorded during NewStream).
-			md, err := tmr.ReadFloat64Histo(ctx)
-			if err != nil {
-				t.Fatalf("Failed to read client_headers_duration: %v", err)
-			}
-			verifyMetric(t, md, "grpc.client_ext_proc.client_headers_duration", grpcTarget, wantDurationSeconds)
-
 			// Send one message and receive reply.
 			reqMsg := &testpb.StreamingOutputCallRequest{Payload: &testpb.Payload{Body: []byte("hello")}}
 			if err := stream.Send(reqMsg); err != nil {
 				t.Fatalf("stream.Send() failed: %v", err)
 			}
-			if _, err = stream.Recv(); err != nil {
+			if _, err := stream.Recv(); err != nil {
 				t.Fatalf("stream.Recv() failed: %v", err)
 			}
-
-			// Verify server_headers_duration (recorded during first Recv).
-			md, err = tmr.ReadFloat64Histo(ctx)
-			if err != nil {
-				t.Fatalf("Failed to read server_headers_duration: %v", err)
-			}
-			verifyMetric(t, md, "grpc.client_ext_proc.server_headers_duration", grpcTarget, wantDurationSeconds)
 
 			// Close send.
 			if err := stream.CloseSend(); err != nil {
@@ -4628,10 +4614,11 @@ func (s) TestStreamingMetrics(t *testing.T) {
 				t.Fatalf("stream.Recv() returned error: %v, want EOF", err)
 			}
 
-			// In normal mode, the trailers metric can replace the unread
-			// half-close metric in the recorder's histogram channel. Look up
-			// both metrics by name once the RPC has completed.
+			// Look up metrics by name after the RPC completes because the
+			// recorder's histogram channel can drop unread samples.
 			for _, name := range []string{
+				"grpc.client_ext_proc.client_headers_duration",
+				"grpc.client_ext_proc.server_headers_duration",
 				"grpc.client_ext_proc.client_half_close_duration",
 				"grpc.client_ext_proc.server_trailers_duration",
 			} {
