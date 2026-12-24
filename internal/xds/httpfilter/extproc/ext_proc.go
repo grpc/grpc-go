@@ -2155,7 +2155,8 @@ func (cs *clientStream) handleImmediateResponse(imm *v3procservicepb.ImmediateRe
 		return
 	}
 
-	statusCode := codes.Internal
+	// Per gRFC A93, an unset grpc_status means UNKNOWN.
+	statusCode := codes.Unknown
 	if imm.GetGrpcStatus() != nil {
 		statusCode = codes.Code(imm.GetGrpcStatus().GetStatus())
 		if statusCode > codes.Code(16) {
@@ -2168,9 +2169,17 @@ func (cs *clientStream) handleImmediateResponse(imm *v3procservicepb.ImmediateRe
 		if mutation := imm.GetHeaders(); mutation != nil {
 			cs.applyMutations(mutation, cs.responseTrailers)
 		}
+		if err == nil {
+			// RecvMsg reports an OK status as io.EOF.
+			err = io.EOF
+		}
 		cs.trailerErr.Store(err)
 		cs.fireResponseTrailerReady()
 	} else {
+		if err == nil {
+			// The RPC cannot succeed before the server trailers are received.
+			err = status.Errorf(codes.Internal, "extproc: external processor sent an immediate response with an OK status before the response trailers: %s", imm.GetDetails())
+		}
 		cs.cancelStream(err)
 	}
 }
