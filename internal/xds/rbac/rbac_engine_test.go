@@ -2506,7 +2506,7 @@ func createXDSTypedStruct(t *testing.T, in map[string]any, name string) *anypb.A
 
 // Tests that the authenticated matcher matches if any URI SAN, any DNS SAN or
 // the subject of the client certificate matches, as specified in gRFC A41.
-func TestAuthenticatedMatcherIdentitySources(t *testing.T) {
+func (s) TestAuthenticatedMatcherIdentitySources(t *testing.T) {
 	tests := []struct {
 		name            string
 		uris            []string
