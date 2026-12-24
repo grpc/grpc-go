@@ -559,23 +559,22 @@ func (t *http2Client) outgoingGoAwayHandler(g *goAway) (bool, error) {
 }
 
 func (t *http2Client) createHeaderFields(ctx context.Context, callHdr *CallHdr) ([]hpack.HeaderField, error) {
-	aud := t.createAudience(callHdr)
-	// Only attach RequestInfo to the context if per-RPC credentials need it.
-	ctxWithRequestInfo := ctx
+	var authData, callAuthData map[string]string
+	// RequestInfo is only visible to per-RPC credentials, so skip allocating a
+	// context for it when none are configured.
 	if len(t.perRPCCreds) > 0 || callHdr.Creds != nil {
-		ri := credentials.RequestInfo{
+		aud := t.createAudience(callHdr)
+		ctxWithRequestInfo := credentials.NewContextWithRequestInfo(ctx, credentials.RequestInfo{
 			Method:   callHdr.Method,
 			AuthInfo: t.authInfo,
+		})
+		var err error
+		if authData, err = t.getTrAuthData(ctxWithRequestInfo, aud); err != nil {
+			return nil, err
 		}
-		ctxWithRequestInfo = credentials.NewContextWithRequestInfo(ctx, ri)
-	}
-	authData, err := t.getTrAuthData(ctxWithRequestInfo, aud)
-	if err != nil {
-		return nil, err
-	}
-	callAuthData, err := t.getCallAuthData(ctxWithRequestInfo, aud, callHdr)
-	if err != nil {
-		return nil, err
+		if callAuthData, err = t.getCallAuthData(ctxWithRequestInfo, aud, callHdr); err != nil {
+			return nil, err
+		}
 	}
 	// Make the slice of certain predictable size to reduce allocations made by append.
 	hfLen := 7 // :method, :scheme, :path, :authority, content-type, user-agent, te
