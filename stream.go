@@ -154,8 +154,9 @@ type ClientStream interface {
 // RecvMsg parities based on the nature of stream.
 type clientStreamWrapper struct {
 	ClientStream
-	desc            *StreamDesc
-	closeSendCalled atomic.Bool
+	desc             *StreamDesc
+	closeSendCalled  atomic.Bool
+	receivedFirstMsg bool // set after the first message is received
 }
 
 // CloseSend closes the send direction of the stream. The implementation ensures
@@ -204,15 +205,22 @@ func (w *clientStreamWrapper) SendMsg(m any) error {
 
 // RecvMsg receives message m from the stream. For non-server-streaming RPCs
 // (unary and client-streaming), it calls the underlying RecvMsg a second time
-// after receiving the first message to get the trailers.
+// after receiving the first message to get the trailers, and it fails if the
+// stream ends successfully without a message.
 func (w *clientStreamWrapper) RecvMsg(m any) error {
 	err := w.ClientStream.RecvMsg(m)
+	if w.desc.ServerStreams {
+		return err
+	}
+	if err == io.EOF && !w.receivedFirstMsg {
+		// The underlying stream checks this too, but an interceptor can end the
+		// stream with an OK status after the server failed the RPC.
+		return status.Error(codes.Internal, "cardinality violation: received no response message from non-server-streaming RPC")
+	}
 	if err != nil {
 		return err
 	}
-	if w.desc.ServerStreams {
-		return nil
-	}
+	w.receivedFirstMsg = true
 	// Call RecvMsg again for non-server streaming RPCs to get the trailers and
 	// ensure RPC has completed successfully.
 	err = w.ClientStream.RecvMsg(m)

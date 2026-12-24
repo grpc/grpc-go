@@ -2520,6 +2520,98 @@ func (s) TestImmediateResponseTrailersOK(t *testing.T) {
 	}
 }
 
+// TestImmediateResponseTrailersOKWithoutMessage tests the scenario where the
+// backend fails an RPC without sending a response message, and an immediate
+// response with an OK status is received during the trailers event phase.
+// Verifies that an RPC that is not server-streaming fails with INTERNAL, because
+// it cannot succeed without a response message.
+func (s) TestImmediateResponseTrailersOKWithoutMessage(t *testing.T) {
+	lisAddr, _ := startTestExtProcessor(t, func(stream v3procservicegrpc.ExternalProcessor_ProcessServer) error {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if req.GetResponseTrailers() == nil {
+			return fmt.Errorf("proc server got %v, want response trailers", req)
+		}
+		return stream.Send(&v3procservicepb.ProcessingResponse{
+			Response: &v3procservicepb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &v3procservicepb.ImmediateResponse{
+					GrpcStatus: &v3procservicepb.GrpcStatus{Status: uint32(codes.OK)},
+				},
+			},
+		})
+	})
+
+	// Send the headers first, because the trailers of a trailers-only response
+	// are processed as headers.
+	stub := stubserver.StartTestService(t, &stubserver.StubServer{
+		UnaryCallF: func(ctx context.Context, _ *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			if err := grpc.SendHeader(ctx, metadata.Pairs("key", "value")); err != nil {
+				return nil, err
+			}
+			return nil, status.Error(codes.Aborted, "backend error")
+		},
+		StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+			if err := stream.SendHeader(metadata.Pairs("key", "value")); err != nil {
+				return err
+			}
+			return status.Error(codes.Aborted, "backend error")
+		},
+	})
+	defer stub.Stop()
+
+	cc, err := setupTestClient(t, lisAddr, &v3procfilterpb.ExternalProcessor{
+		ProcessingMode: &v3procfilterpb.ProcessingMode{
+			RequestHeaderMode:   v3procfilterpb.ProcessingMode_SKIP,
+			ResponseHeaderMode:  v3procfilterpb.ProcessingMode_SKIP,
+			ResponseTrailerMode: v3procfilterpb.ProcessingMode_SEND,
+		},
+	}, stub.Address)
+	if err != nil {
+		t.Fatalf("Failed to dial: %v", err)
+	}
+	defer cc.Close()
+	client := testgrpc.NewTestServiceClient(cc)
+
+	tests := []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "Unary",
+			call: func(ctx context.Context) error {
+				_, err := client.UnaryCall(ctx, &testpb.SimpleRequest{})
+				return err
+			},
+		},
+		{
+			name: "ClientStreaming",
+			call: func(ctx context.Context) error {
+				stream, err := client.StreamingInputCall(ctx)
+				if err != nil {
+					return err
+				}
+				_, err = stream.CloseAndRecv()
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			err := tc.call(ctx)
+			if got, want := status.Code(err), codes.Internal; got != want {
+				t.Fatalf("RPC failed with error %v, want code %v", err, want)
+			}
+			if want := "received no response message"; !strings.Contains(err.Error(), want) {
+				t.Fatalf("RPC failed with error %v, want an error that contains %q", err, want)
+			}
+		})
+	}
+}
+
 // TestImmediateResponseBody tests the scenario where an immediate response
 // is received mid-stream during message body processing. Verifies that the
 // filter correctly terminates the RPC with the specified status and error
