@@ -223,7 +223,7 @@ func setupManagementServerForTest(t *testing.T, nodeID string) (*e2e.ManagementS
 	// configuration resource names on to separate channels for the test to
 	// inspect.
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			switch req.GetTypeUrl() {
 			case version.V3ListenerURL:
 				select {

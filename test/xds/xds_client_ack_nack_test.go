@@ -88,7 +88,7 @@ func (s) TestClientResourceVersionAfterStreamRestart(t *testing.T) {
 	ackVersionsMap := make(map[int64]map[string]string)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
 		Listener: lis,
-		OnStreamRequest: func(id int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, id int64, req *v3discoverypb.DiscoveryRequest) error {
 			// Return early under the following circumstances:
 			// - Received all the requests we wanted to see. This is to avoid
 			//   any stray requests leading to test flakes.
@@ -121,7 +121,7 @@ func (s) TestClientResourceVersionAfterStreamRestart(t *testing.T) {
 			}
 			return nil
 		},
-		OnStreamClosed: func(int64, *v3corepb.Node) {
+		OnStreamClosed: func(context.Context, int64, *v3corepb.Node) {
 			streamRestarted.Fire()
 		},
 	})

@@ -63,7 +63,7 @@ func (s) TestServer_RouteConfiguration_ResourceNotFound(t *testing.T) {
 
 	routeConfigNamesCh := make(chan []string, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.TypeUrl == version.V3RouteConfigURL {
 				select {
 				case routeConfigNamesCh <- req.GetResourceNames():

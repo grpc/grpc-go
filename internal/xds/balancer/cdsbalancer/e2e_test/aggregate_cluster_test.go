@@ -122,7 +122,7 @@ func (s) TestAggregateCluster_WithTwoEDSClusters(t *testing.T) {
 	// the test until both EDS requests have been received.
 	gotBothEDSRequests := grpcsync.NewEvent()
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() != version.V3EndpointsURL {
 				return nil
 			}
@@ -498,7 +498,7 @@ func (s) TestAggregateCluster_WithEDSAndDNS(t *testing.T) {
 	// resource onto a channel.
 	edsResourceCh := make(chan string, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() != version.V3EndpointsURL {
 				return nil
 			}
