@@ -19,7 +19,6 @@
 package ringhash
 
 import (
-	"context"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -111,7 +110,7 @@ func BenchmarkRingPicker(b *testing.B) {
 					Picker:            &fakeChildPicker{connectivityState: st, subConn: testSubConns[0], tfError: errPicker},
 				}}
 			}
-			info := balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(context.Background(), 0)}
+			info := balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(b.Context(), 0)}
 			if name == "missing-header" {
 				p.requestHashHeader = "key"
 				p.randUint64 = rand.Uint64

@@ -331,7 +331,7 @@ func (s) TestPickerWraparound(t *testing.T) {
 	r.keys[0] = r.keys[2]
 	h := r.items[2].hash
 	p := &picker{ring: r, endpointStates: states, randUint64: func() uint64 { return h }}
-	info := balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(context.Background(), h)}
+	info := balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(t.Context(), h)}
 	for _, header := range []string{"", "missing"} {
 		p.requestHashHeader = header
 		got, err := p.Pick(info)
@@ -359,7 +359,7 @@ func (s) TestPickerStartingFailure(t *testing.T) {
 	}}
 	for _, header := range []string{"", "missing"} {
 		p := &picker{ring: r, endpointStates: states, requestHashHeader: header, randUint64: func() uint64 { return h }}
-		if _, err := p.Pick(balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(context.Background(), h)}); err != want {
+		if _, err := p.Pick(balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(t.Context(), h)}); err != want {
 			t.Errorf("header %q: Pick() error = %v, want %v", header, err, want)
 		}
 	}
