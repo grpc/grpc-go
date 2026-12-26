@@ -19,7 +19,9 @@
 package ringhash
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -28,44 +30,24 @@ import (
 	"google.golang.org/grpc/resolver"
 )
 
+// A ring is immutable once published and can be shared by multiple pickers.
 type ring struct {
-	items []*ringEntry
+	items []ringEntry
+	keys  []string
 }
 
 type endpointInfo struct {
-	hashKey        string
-	scaledWeight   float64
-	originalWeight uint32
+	hashKey      string
+	scaledWeight float64
 }
 
 type ringEntry struct {
-	idx     int
-	hash    uint64
-	hashKey string
-	weight  uint32
+	hash     uint64
+	endpoint int // Index into ring.keys.
 }
 
-// newRing creates a ring from the endpoints stored in the EndpointMap. The ring
-// size is limited by the passed in max/min.
-//
-// ring entries will be created for each endpoint, and endpoints with high
-// weight (specified by the endpoint) may have multiple entries.
-//
-// For example, for endpoints with weights {a:3, b:3, c:4}, a generated ring of
-// size 10 could be:
-// - {idx:0 hash:3689675255460411075  b}
-// - {idx:1 hash:4262906501694543955  c}
-// - {idx:2 hash:5712155492001633497  c}
-// - {idx:3 hash:8050519350657643659  b}
-// - {idx:4 hash:8723022065838381142  b}
-// - {idx:5 hash:11532782514799973195 a}
-// - {idx:6 hash:13157034721563383607 c}
-// - {idx:7 hash:14468677667651225770 c}
-// - {idx:8 hash:17336016884672388720 a}
-// - {idx:9 hash:18151002094784932496 a}
-//
-// To pick from a ring, a binary search will be done for the given target hash,
-// and first item with hash >= given hash will be returned.
+// newRing assigns entries to endpoints in proportion to their weights and
+// sorts them by hash for binary search.
 //
 // Must be called with a non-empty endpoints map.
 func newRing(endpoints *resolver.EndpointMap[*endpointState], minRingSize, maxRingSize uint64, logger *grpclog.PrefixLogger) *ring {
@@ -87,48 +69,41 @@ func newRing(endpoints *resolver.EndpointMap[*endpointState], minRingSize, maxRi
 	// Note that size is limited by the input max/min.
 	scale := math.Min(math.Ceil(minWeight*float64(minRingSize))/minWeight, float64(maxRingSize))
 	ringSize := math.Ceil(scale)
-	items := make([]*ringEntry, 0, int(ringSize))
+	items := make([]ringEntry, 0, int(ringSize))
+	keys := make([]string, 0, min(len(normalizedWeights), int(ringSize)))
 	if logger.V(2) {
 		logger.Infof("newRing: creating new ring of size %v", ringSize)
 	}
 
-	// For each entry, scale*weight nodes are generated in the ring.
-	//
-	// Not all of these are whole numbers. E.g. for weights {a:3,b:3,c:4}, if
-	// ring size is 7, scale is 6.66. The numbers of nodes will be
-	// {a,a,b,b,c,c,c}.
-	//
-	// A hash is generated for each item, and later the results will be sorted
-	// based on the hash.
+	// Accumulate fractional targets across endpoints so rounding an
+	// individual weight does not discard its remainder.
 	var currentHashes, targetHashes float64
 	for _, epInfo := range normalizedWeights {
 		targetHashes += scale * epInfo.scaledWeight
-		// This index ensures that ring entries corresponding to the same
-		// endpoint hash to different values. And since this index is
-		// per-endpoint, these entries hash to the same value across address
-		// updates.
-		idx := 0
-		for currentHashes < targetHashes {
+		// A capped ring may omit some endpoints.
+		if currentHashes >= targetHashes {
+			continue
+		}
+		endpoint := len(keys)
+		keys = append(keys, epInfo.hashKey)
+		// Restart the counter for each endpoint to keep its hashes stable
+		// when other endpoints change.
+		for idx := 0; currentHashes < targetHashes; idx++ {
 			h := xxhash.Sum64String(epInfo.hashKey + "_" + strconv.Itoa(idx))
-			items = append(items, &ringEntry{hash: h, hashKey: epInfo.hashKey, weight: epInfo.originalWeight})
-			idx++
+			items = append(items, ringEntry{hash: h, endpoint: endpoint})
 			currentHashes++
 		}
 	}
 
 	// Sort items based on hash, to prepare for binary search.
-	sort.Slice(items, func(i, j int) bool { return items[i].hash < items[j].hash })
-	for i, ii := range items {
-		ii.idx = i
-	}
-	return &ring{items: items}
+	slices.SortFunc(items, func(a, b ringEntry) int { return cmp.Compare(a.hash, b.hash) })
+	return &ring{items: items, keys: keys}
 }
 
 // normalizeWeights calculates the normalized weights for each endpoint in the
 // given endpoints map. It returns a slice of endpointInfo structs, where each
-// struct contains the hash key of an endpoint along with its normalized and
-// original weights. The function also returns the minimum normalized weight
-// among all endpoints.
+// struct contains the hash key of an endpoint along with its normalized weight.
+// The function also returns the minimum normalized weight among all endpoints.
 //
 // The normalized weight of each endpoint is calculated by dividing its weight
 // attribute by the sum of all endpoint weights. If the weight attribute is not
@@ -158,9 +133,8 @@ func normalizeWeights(endpoints *resolver.EndpointMap[*endpointState]) ([]endpoi
 		// non-zero. So, we need not worry about divide by zero error here.
 		nw := float64(epState.weight) / float64(weightSum)
 		ret = append(ret, endpointInfo{
-			hashKey:        epState.hashKey,
-			scaledWeight:   nw,
-			originalWeight: epState.weight,
+			hashKey:      epState.hashKey,
+			scaledWeight: nw,
 		})
 		min = math.Min(min, nw)
 	}
@@ -176,19 +150,15 @@ func normalizeWeights(endpoints *resolver.EndpointMap[*endpointState]) ([]endpoi
 	return ret, min
 }
 
-// pick does a binary search. It returns the item with smallest index i that
-// r.items[i].hash >= h.
-func (r *ring) pick(h uint64) *ringEntry {
+// pick returns the first index whose hash is at least h, wrapping to zero.
+func (r *ring) pick(h uint64) int {
 	i := sort.Search(len(r.items), func(i int) bool { return r.items[i].hash >= h })
 	if i == len(r.items) {
-		// If not found, and h is greater than the largest hash, return the
-		// first item.
-		i = 0
+		return 0
 	}
-	return r.items[i]
+	return i
 }
 
-// next returns the next entry.
-func (r *ring) next(e *ringEntry) *ringEntry {
-	return r.items[(e.idx+1)%len(r.items)]
+func (r *ring) hashKey(index int) string {
+	return r.keys[r.items[index].endpoint]
 }

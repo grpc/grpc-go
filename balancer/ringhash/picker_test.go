@@ -67,15 +67,16 @@ func (p *fakeChildPicker) Pick(balancer.PickInfo) (balancer.PickResult, error) {
 }
 
 func testRingAndEndpointStates(states []connectivity.State) (*ring, map[string]endpointState) {
-	var items []*ringEntry
+	var items []ringEntry
+	var keys []string
 	epStates := map[string]endpointState{}
 	for i, st := range states {
 		testSC := testSubConns[i]
-		items = append(items, &ringEntry{
-			idx:     i,
-			hash:    math.MaxUint64 / uint64(len(states)) * uint64(i),
-			hashKey: testSC.String(),
+		items = append(items, ringEntry{
+			hash:     math.MaxUint64 / uint64(len(states)) * uint64(i),
+			endpoint: i,
 		})
+		keys = append(keys, testSC.String())
 		epState := endpointState{
 			state: balancer.State{
 				ConnectivityState: st,
@@ -89,7 +90,7 @@ func testRingAndEndpointStates(states []connectivity.State) (*ring, map[string]e
 		}
 		epStates[testSC.String()] = epState
 	}
-	return &ring{items: items}, epStates
+	return &ring{items: items, keys: keys}, epStates
 }
 
 func (s) TestPickerPickFirstTwo(t *testing.T) {
@@ -322,5 +323,44 @@ func (s) TestPickerRandomHash(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func (s) TestPickerWraparound(t *testing.T) {
+	r, states := testRingAndEndpointStates([]connectivity.State{connectivity.TransientFailure, connectivity.Ready, connectivity.TransientFailure})
+	r.keys[0] = r.keys[2]
+	h := r.items[2].hash
+	p := &picker{ring: r, endpointStates: states, randUint64: func() uint64 { return h }}
+	info := balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(context.Background(), h)}
+	for _, header := range []string{"", "missing"} {
+		p.requestHashHeader = header
+		got, err := p.Pick(info)
+		if err != nil || got.SubConn != testSubConns[1] {
+			t.Errorf("header %q: Pick() = (%v, %v), want second SubConn", header, got, err)
+		}
+	}
+	// A random pick should wake the idle child only once across both entries.
+	p.requestHashHeader = "missing"
+	calls := 0
+	key := r.hashKey(2)
+	states[key] = endpointState{state: balancer.State{ConnectivityState: connectivity.Idle}, exitIdle: func() { calls++ }}
+	if got, err := p.Pick(info); err != nil || got.SubConn != testSubConns[1] || calls != 1 {
+		t.Errorf("Pick() = (%v, %v), idle calls = %d, want second SubConn and one call", got, err, calls)
+	}
+}
+
+func (s) TestPickerStartingFailure(t *testing.T) {
+	r, states := testRingAndEndpointStates([]connectivity.State{connectivity.TransientFailure, connectivity.TransientFailure})
+	h := r.items[1].hash
+	want := errors.New("second endpoint failed")
+	states[r.hashKey(1)] = endpointState{state: balancer.State{
+		ConnectivityState: connectivity.TransientFailure,
+		Picker:            base.NewErrPicker(want),
+	}}
+	for _, header := range []string{"", "missing"} {
+		p := &picker{ring: r, endpointStates: states, requestHashHeader: header, randUint64: func() uint64 { return h }}
+		if _, err := p.Pick(balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(context.Background(), h)}); err != want {
+			t.Errorf("header %q: Pick() error = %v, want %v", header, err, want)
+		}
 	}
 }
