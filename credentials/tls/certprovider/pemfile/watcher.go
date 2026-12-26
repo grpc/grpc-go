@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/credentials/tls/certprovider"
@@ -74,6 +75,11 @@ type Options struct {
 }
 
 func (o Options) canonical() []byte {
+	// Preserve the existing encoding for paths without colons. Quote all paths
+	// otherwise, so a colon in a filename cannot move across field boundaries.
+	if strings.ContainsAny(o.CertFile+o.KeyFile+o.RootFile+o.SPIFFEBundleMapFile, ":") {
+		return []byte(fmt.Sprintf("%q:%q:%q:%q:%d", o.CertFile, o.KeyFile, o.RootFile, o.SPIFFEBundleMapFile, o.RefreshDuration))
+	}
 	return []byte(fmt.Sprintf("%s:%s:%s:%s:%s", o.CertFile, o.KeyFile, o.RootFile, o.SPIFFEBundleMapFile, o.RefreshDuration))
 }
 
