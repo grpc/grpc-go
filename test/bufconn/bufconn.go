@@ -104,6 +104,47 @@ func (l *Listener) DialContext(ctx context.Context) (net.Conn, error) {
 	}
 }
 
+// deadline tracks the timeout state and timer for one direction of a pipe.
+// All fields and methods must be accessed while holding the pipe's mutex.
+type deadline struct {
+	timedout bool
+	timer    *time.Timer
+	gen      uint64
+}
+
+func (d *deadline) set(mu *sync.Mutex, cond *sync.Cond, t time.Time) {
+	d.stop()
+	d.timedout = false
+	if t.IsZero() {
+		return
+	}
+	dur := time.Until(t)
+	if dur <= 0 {
+		d.timedout = true
+		cond.Broadcast()
+		return
+	}
+	gen := d.gen
+	d.timer = time.AfterFunc(dur, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if d.gen != gen {
+			return
+		}
+		d.timer = nil
+		d.timedout = true
+		cond.Broadcast()
+	})
+}
+
+func (d *deadline) stop() {
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+	d.gen++
+}
+
 type pipe struct {
 	mu sync.Mutex
 
@@ -122,12 +163,8 @@ type pipe struct {
 	wwait sync.Cond
 	rwait sync.Cond
 
-	// Indicate that a write/read timeout has occurred
-	wtimedout bool
-	rtimedout bool
-
-	wtimer *time.Timer
-	rtimer *time.Timer
+	wdeadline deadline
+	rdeadline deadline
 
 	closed      bool
 	writeClosed bool
@@ -137,9 +174,6 @@ func newPipe(sz int) *pipe {
 	p := &pipe{buf: make([]byte, 0, sz)}
 	p.wwait.L = &p.mu
 	p.rwait.L = &p.mu
-
-	p.wtimer = time.AfterFunc(0, func() {})
-	p.rtimer = time.AfterFunc(0, func() {})
 	return p
 }
 
@@ -165,7 +199,7 @@ func (p *pipe) Read(b []byte) (n int, err error) {
 		if p.writeClosed {
 			return 0, io.EOF
 		}
-		if p.rtimedout {
+		if p.rdeadline.timedout {
 			return 0, errTimeout
 		}
 
@@ -203,7 +237,7 @@ func (p *pipe) Write(b []byte) (n int, err error) {
 			if !p.full() {
 				break
 			}
-			if p.wtimedout {
+			if p.wdeadline.timedout {
 				return 0, errTimeout
 			}
 
@@ -238,6 +272,8 @@ func (p *pipe) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.closed = true
+	p.rdeadline.stop()
+	p.wdeadline.stop()
 	// Signal all blocked readers and writers to return an error.
 	p.rwait.Broadcast()
 	p.wwait.Broadcast()
@@ -248,6 +284,8 @@ func (p *pipe) closeWrite() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.writeClosed = true
+	p.rdeadline.stop()
+	p.wdeadline.stop()
 	// Signal all blocked readers and writers to return an error.
 	p.rwait.Broadcast()
 	p.wwait.Broadcast()
@@ -278,16 +316,10 @@ func (c *conn) SetReadDeadline(t time.Time) error {
 	p := c.Reader.(*pipe)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.rtimer.Stop()
-	p.rtimedout = false
-	if !t.IsZero() {
-		p.rtimer = time.AfterFunc(time.Until(t), func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.rtimedout = true
-			p.rwait.Broadcast()
-		})
+	if p.closed || p.writeClosed {
+		return nil
 	}
+	p.rdeadline.set(&p.mu, &p.rwait, t)
 	return nil
 }
 
@@ -295,16 +327,10 @@ func (c *conn) SetWriteDeadline(t time.Time) error {
 	p := c.Writer.(*pipe)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.wtimer.Stop()
-	p.wtimedout = false
-	if !t.IsZero() {
-		p.wtimer = time.AfterFunc(time.Until(t), func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.wtimedout = true
-			p.wwait.Broadcast()
-		})
+	if p.closed || p.writeClosed {
+		return nil
 	}
+	p.wdeadline.set(&p.mu, &p.wwait, t)
 	return nil
 }
 
