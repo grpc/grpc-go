@@ -1531,3 +1531,41 @@ func (s) TestSubConnShutdownRemovesFromEndpointMap(t *testing.T) {
 		<-time.After(time.Millisecond)
 	}
 }
+
+func (s) TestFormatAddresses(t *testing.T) {
+	tests := []struct {
+		name  string
+		addrs []resolver.Address
+		want  string
+	}{
+		{
+			name: "no addresses",
+			want: "",
+		},
+		{
+			name:  "single address",
+			addrs: []resolver.Address{{Addr: "address1"}},
+			want:  "address1",
+		},
+		{
+			name: "multiple addresses with server name",
+			addrs: []resolver.Address{
+				{Addr: "address1"},
+				{Addr: "address2", ServerName: "server.example.com"},
+			},
+			want: "address1, address2 (serverName=server.example.com)",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			scw := &subConnWrapper{addresses: test.addrs}
+			if got := scw.String(); got != test.want {
+				t.Errorf("subConnWrapper.String() = %q, want %q", got, test.want)
+			}
+			epInfo := &endpointInfo{sws: []*subConnWrapper{scw, scw}}
+			if got, want := epInfo.String(), "["+test.want+", "+test.want+"]"; got != want {
+				t.Errorf("endpointInfo.String() = %q, want %q", got, want)
+			}
+		})
+	}
+}

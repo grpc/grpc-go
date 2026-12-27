@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/internal/channelz"
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcsync"
+	"google.golang.org/grpc/internal/pretty"
 	iserviceconfig "google.golang.org/grpc/internal/serviceconfig"
 	"google.golang.org/grpc/resolver"
 	"google.golang.org/grpc/serviceconfig"
@@ -255,10 +256,16 @@ func (b *outlierDetectionBalancer) onIntervalConfig() {
 			epInfo.callCounter.clear()
 		}
 		interval = time.Duration(b.cfg.Interval)
+		if b.logger.V(2) {
+			b.logger.Infof("Starting ejection timer with interval %v", interval)
+		}
 	} else {
 		interval = time.Duration(b.cfg.Interval) - now().Sub(b.timerStartTime)
 		if interval < 0 {
 			interval = 0
+		}
+		if b.logger.V(2) {
+			b.logger.Infof("Interval changed; replacing ejection timer to fire in %v", interval)
 		}
 	}
 	b.intervalTimer = afterFunc(interval, b.intervalTimerAlgorithm)
@@ -274,10 +281,13 @@ func (b *outlierDetectionBalancer) onNoopConfig() {
 	// do the following:"
 	// "Unset the timer start timestamp."
 	b.timerStartTime = time.Time{}
+	if b.logger.V(2) {
+		b.logger.Infof("Counting disabled; unejecting all endpoints and resetting ejection time multipliers")
+	}
 	for _, epInfo := range b.endpoints.All() {
 		// "Uneject all currently ejected endpoints."
 		if !epInfo.latestEjectionTimestamp.IsZero() {
-			b.unejectEndpoint(epInfo)
+			b.unejectEndpoint(epInfo, "outlier detection disabled")
 		}
 		// "Reset each endpoint's ejection time multiplier to 0."
 		epInfo.ejectionTimeMultiplier = 0
@@ -289,6 +299,9 @@ func (b *outlierDetectionBalancer) UpdateClientConnState(s balancer.ClientConnSt
 	if !ok {
 		b.logger.Errorf("received config with unexpected type %T: %v", s.BalancerConfig, s.BalancerConfig)
 		return balancer.ErrBadResolverState
+	}
+	if b.logger.V(2) {
+		b.logger.Infof("Received config: %s", pretty.ToJSON(lbCfg))
 	}
 
 	// Reject whole config if child policy doesn't exist, don't persist it for
@@ -323,11 +336,17 @@ func (b *outlierDetectionBalancer) UpdateClientConnState(s balancer.ClientConnSt
 		newEndpoints.Set(ep, true)
 		if _, ok := b.endpoints.Get(ep); !ok {
 			b.endpoints.Set(ep, newEndpointInfo())
+			if b.logger.V(2) {
+				b.logger.Infof("Adding map entry for endpoint [%s]", formatAddresses(ep.Addresses))
+			}
 		}
 	}
 
 	for ep := range b.endpoints.All() {
 		if _, ok := newEndpoints.Get(ep); !ok {
+			if b.logger.V(2) {
+				b.logger.Infof("Removing map entry for endpoint [%s]", formatAddresses(ep.Addresses))
+			}
 			b.endpoints.Delete(ep)
 		}
 	}
@@ -347,6 +366,9 @@ func (b *outlierDetectionBalancer) UpdateClientConnState(s balancer.ClientConnSt
 
 	if b.intervalTimer != nil {
 		b.intervalTimer.Stop()
+		if b.noopConfig() && b.logger.V(2) {
+			b.logger.Infof("Counting disabled; cancelling ejection timer")
+		}
 	}
 
 	if b.noopConfig() {
@@ -390,6 +412,9 @@ func (b *outlierDetectionBalancer) UpdateSubConnState(sc balancer.SubConn, state
 }
 
 func (b *outlierDetectionBalancer) Close() {
+	if b.logger.V(2) {
+		b.logger.Infof("Shutdown")
+	}
 	b.closed.Fire()
 	<-b.done.Done()
 	b.child.closeLB()
@@ -559,6 +584,9 @@ func (b *outlierDetectionBalancer) handleEjectedUpdate(u *ejectionUpdate) {
 // handleChildStateUpdate forwards the picker update wrapped in a wrapped picker
 // with the noop picker bit present.
 func (b *outlierDetectionBalancer) handleChildStateUpdate(u balancer.State) {
+	if b.logger.V(2) {
+		b.logger.Infof("Child state update: state=%v, picker=%p", u.ConnectivityState, u.Picker)
+	}
 	b.childState = u
 	b.mu.Lock()
 	if b.inhibitPickerUpdates {
@@ -656,6 +684,9 @@ func (b *outlierDetectionBalancer) intervalTimerAlgorithm() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.timerStartTime = time.Now()
+	if b.logger.V(2) {
+		b.logger.Infof("Ejection timer running: numEndpoints=%d, numEndpointsEjected=%d", b.endpoints.Len(), b.numEndpointsEjected)
+	}
 
 	for _, epInfo := range b.endpoints.All() {
 		epInfo.callCounter.swap()
@@ -672,6 +703,9 @@ func (b *outlierDetectionBalancer) intervalTimerAlgorithm() {
 	for _, epInfo := range b.endpoints.All() {
 		if epInfo.latestEjectionTimestamp.IsZero() && epInfo.ejectionTimeMultiplier > 0 {
 			epInfo.ejectionTimeMultiplier--
+			if b.logger.V(2) {
+				b.logger.Infof("Decrementing ejection time multiplier for endpoint %s to %d", epInfo, epInfo.ejectionTimeMultiplier)
+			}
 			continue
 		}
 		if epInfo.latestEjectionTimestamp.IsZero() {
@@ -682,8 +716,11 @@ func (b *outlierDetectionBalancer) intervalTimerAlgorithm() {
 		et := time.Duration(b.cfg.BaseEjectionTime) * time.Duration(epInfo.ejectionTimeMultiplier)
 		met := max(time.Duration(b.cfg.BaseEjectionTime), time.Duration(b.cfg.MaxEjectionTime))
 		uet := epInfo.latestEjectionTimestamp.Add(min(et, met))
+		if b.logger.V(2) {
+			b.logger.Infof("Checking ejection expiration for endpoint %s: ejectedAt=%v, ejectionTime=%v, maxEjectionTime=%v, unejectTime=%v", epInfo, epInfo.latestEjectionTimestamp, et, met, uet)
+		}
 		if now().After(uet) {
-			b.unejectEndpoint(epInfo)
+			b.unejectEndpoint(epInfo, "ejection period elapsed")
 		}
 	}
 
@@ -707,6 +744,9 @@ func (b *outlierDetectionBalancer) endpointsWithAtLeastRequestVolume(requestVolu
 		if rv >= requestVolume {
 			endpoints = append(endpoints, epInfo)
 		}
+	}
+	if b.logger.V(2) {
+		b.logger.Infof("Found %d endpoints with at least request volume %d", len(endpoints), requestVolume)
 	}
 	return endpoints
 }
@@ -732,7 +772,11 @@ func (b *outlierDetectionBalancer) meanAndStdDev(endpoints []*endpointInfo) (flo
 		sumOfSquares += devFromMean * devFromMean
 	}
 	variance := sumOfSquares / float64(len(endpoints))
-	return mean, math.Sqrt(variance)
+	stddev := math.Sqrt(variance)
+	if b.logger.V(2) {
+		b.logger.Infof("Success rate statistics: mean=%.3f, stddev=%.3f, numEndpoints=%d", mean, stddev, len(endpoints))
+	}
+	return mean, stddev
 }
 
 // successRateAlgorithm ejects any endpoints where the success rate falls below
@@ -743,28 +787,26 @@ func (b *outlierDetectionBalancer) meanAndStdDev(endpoints []*endpointInfo) (flo
 func (b *outlierDetectionBalancer) successRateAlgorithm() {
 	endpointsToConsider := b.endpointsWithAtLeastRequestVolume(b.cfg.SuccessRateEjection.RequestVolume)
 	if len(endpointsToConsider) < int(b.cfg.SuccessRateEjection.MinimumHosts) {
+		if b.logger.V(2) {
+			b.logger.Infof("Skipping success rate algorithm: %d endpoints with sufficient request volume, want at least %d", len(endpointsToConsider), b.cfg.SuccessRateEjection.MinimumHosts)
+		}
 		return
 	}
 	mean, stddev := b.meanAndStdDev(endpointsToConsider)
 	ejectionCfg := b.cfg.SuccessRateEjection
+	requiredSuccessRate := mean - stddev*(float64(ejectionCfg.StdevFactor)/1000)
+	if b.logger.V(2) {
+		b.logger.Infof("Running success rate algorithm: ejectionThreshold=%.3f, stdevFactor=%d, enforcementPercentage=%d", requiredSuccessRate, ejectionCfg.StdevFactor, ejectionCfg.EnforcementPercentage)
+	}
 	for _, epInfo := range endpointsToConsider {
 		bucket := epInfo.callCounter.inactiveBucket
 		successRate := float64(bucket.numSuccesses) / float64(bucket.numSuccesses+bucket.numFailures)
-		requiredSuccessRate := mean - stddev*(float64(ejectionCfg.StdevFactor)/1000)
+		if b.logger.V(2) {
+			b.logger.Infof("Checking success rate candidate %s: successRate=%.3f, requiredSuccessRate=%.3f", epInfo, successRate, requiredSuccessRate)
+		}
 		if successRate < requiredSuccessRate {
 			channelz.Infof(logger, b.channelzParent, "SuccessRate algorithm detected outlier: %s. Parameters: successRate=%f, mean=%f, stddev=%f, requiredSuccessRate=%f", epInfo, successRate, mean, stddev, requiredSuccessRate)
-			// Check if max ejection percentage would prevent ejection.
-			if float64(b.numEndpointsEjected)/float64(b.endpoints.Len())*100 >= float64(b.cfg.MaxEjectionPercent) {
-				// Record unenforced ejection due to max ejection percentage.
-				ejectionsUnenforcedMetric.Record(b.metricsRecorder, 1, b.target, "success_rate", "max_ejection_overflow")
-				continue
-			}
-			if uint32(rand.Int32N(100)) < ejectionCfg.EnforcementPercentage {
-				b.ejectEndpoint(epInfo, "success_rate")
-			} else {
-				// Record unenforced ejection due to enforcement percentage.
-				ejectionsUnenforcedMetric.Record(b.metricsRecorder, 1, b.target, "success_rate", "enforcement_percentage")
-			}
+			b.ejectIfAllowed(epInfo, "success_rate", ejectionCfg.EnforcementPercentage)
 		}
 	}
 }
@@ -777,29 +819,57 @@ func (b *outlierDetectionBalancer) successRateAlgorithm() {
 func (b *outlierDetectionBalancer) failurePercentageAlgorithm() {
 	endpointsToConsider := b.endpointsWithAtLeastRequestVolume(b.cfg.FailurePercentageEjection.RequestVolume)
 	if len(endpointsToConsider) < int(b.cfg.FailurePercentageEjection.MinimumHosts) {
+		if b.logger.V(2) {
+			b.logger.Infof("Skipping failure percentage algorithm: %d endpoints with sufficient request volume, want at least %d", len(endpointsToConsider), b.cfg.FailurePercentageEjection.MinimumHosts)
+		}
 		return
 	}
 
 	ejectionCfg := b.cfg.FailurePercentageEjection
+	if b.logger.V(2) {
+		b.logger.Infof("Running failure percentage algorithm: threshold=%d%%, enforcementPercentage=%d%%", ejectionCfg.Threshold, ejectionCfg.EnforcementPercentage)
+	}
 	for _, epInfo := range endpointsToConsider {
 		bucket := epInfo.callCounter.inactiveBucket
 		failurePercentage := (float64(bucket.numFailures) / float64(bucket.numSuccesses+bucket.numFailures)) * 100
-		if failurePercentage > float64(b.cfg.FailurePercentageEjection.Threshold) {
+		if b.logger.V(2) {
+			b.logger.Infof("Checking failure percentage candidate %s: failurePercentage=%.3f%%, threshold=%d%%", epInfo, failurePercentage, ejectionCfg.Threshold)
+		}
+		if failurePercentage > float64(ejectionCfg.Threshold) {
 			channelz.Infof(logger, b.channelzParent, "FailurePercentage algorithm detected outlier: %s, failurePercentage=%f", epInfo, failurePercentage)
-			// Check if max ejection percentage would prevent ejection.
-			if float64(b.numEndpointsEjected)/float64(b.endpoints.Len())*100 >= float64(b.cfg.MaxEjectionPercent) {
-				// Record unenforced ejection due to max ejection percentage.
-				ejectionsUnenforcedMetric.Record(b.metricsRecorder, 1, b.target, "failure_percentage", "max_ejection_overflow")
-				continue
-			}
-			if uint32(rand.Int32N(100)) < ejectionCfg.EnforcementPercentage {
-				b.ejectEndpoint(epInfo, "failure_percentage")
-			} else {
-				// Record unenforced ejection due to enforcement percentage.
-				ejectionsUnenforcedMetric.Record(b.metricsRecorder, 1, b.target, "failure_percentage", "enforcement_percentage")
-			}
+			b.ejectIfAllowed(epInfo, "failure_percentage", ejectionCfg.EnforcementPercentage)
 		}
 	}
+}
+
+// ejectIfAllowed ejects epInfo if the maximum ejection percentage and enforcement
+// percentage checks pass, and records an unenforced ejection metric otherwise.
+//
+// Caller must hold b.mu.
+func (b *outlierDetectionBalancer) ejectIfAllowed(epInfo *endpointInfo, detectionMethod string, enforcementPercentage uint32) {
+	currentPercent := float64(b.numEndpointsEjected) / float64(b.endpoints.Len()) * 100
+	// Check if max ejection percentage would prevent ejection.
+	if currentPercent >= float64(b.cfg.MaxEjectionPercent) {
+		if b.logger.V(2) {
+			b.logger.Infof("Ejection of %s unenforced: max ejection percentage reached (current=%.3f%%, max=%d%%)", epInfo, currentPercent, b.cfg.MaxEjectionPercent)
+		}
+		// Record unenforced ejection due to max ejection percentage.
+		ejectionsUnenforcedMetric.Record(b.metricsRecorder, 1, b.target, detectionMethod, "max_ejection_overflow")
+		return
+	}
+	randomKey := uint32(rand.Int32N(100))
+	if b.logger.V(2) {
+		b.logger.Infof("Checking enforcement for %s: randomKey=%d, enforcementPercentage=%d, ejectedHostCount=%d, currentPercent=%.3f%%", epInfo, randomKey, enforcementPercentage, b.numEndpointsEjected, currentPercent)
+	}
+	if randomKey < enforcementPercentage {
+		b.ejectEndpoint(epInfo, detectionMethod)
+		return
+	}
+	if b.logger.V(2) {
+		b.logger.Infof("Ejection of %s unenforced: enforcement percentage check failed", epInfo)
+	}
+	// Record unenforced ejection due to enforcement percentage.
+	ejectionsUnenforcedMetric.Record(b.metricsRecorder, 1, b.target, detectionMethod, "enforcement_percentage")
 }
 
 // Caller must hold b.mu.
@@ -807,9 +877,12 @@ func (b *outlierDetectionBalancer) ejectEndpoint(epInfo *endpointInfo, detection
 	b.numEndpointsEjected++
 	epInfo.latestEjectionTimestamp = b.timerStartTime
 	epInfo.ejectionTimeMultiplier++
+	if b.logger.V(2) {
+		b.logger.Infof("Ejecting endpoint %s: detectionMethod=%q, ejectionTimeMultiplier=%d, ejectedAt=%v", epInfo, detectionMethod, epInfo.ejectionTimeMultiplier, epInfo.latestEjectionTimestamp)
+	}
 	for _, sbw := range epInfo.sws {
 		sbw.eject()
-		channelz.Infof(logger, b.channelzParent, "Subchannel ejected: %s", sbw)
+		channelz.Infof(logger, b.channelzParent, "Subchannel ejected: %s (detection method: %s)", sbw, detectionMethod)
 	}
 
 	// Record the enforced ejection metric.
@@ -817,12 +890,15 @@ func (b *outlierDetectionBalancer) ejectEndpoint(epInfo *endpointInfo, detection
 }
 
 // Caller must hold b.mu.
-func (b *outlierDetectionBalancer) unejectEndpoint(epInfo *endpointInfo) {
+func (b *outlierDetectionBalancer) unejectEndpoint(epInfo *endpointInfo, reason string) {
+	if b.logger.V(2) {
+		b.logger.Infof("Unejecting endpoint %s: reason=%q, ejectedAt=%v", epInfo, reason, epInfo.latestEjectionTimestamp)
+	}
 	b.numEndpointsEjected--
 	epInfo.latestEjectionTimestamp = time.Time{}
 	for _, sbw := range epInfo.sws {
 		sbw.uneject()
-		channelz.Infof(logger, b.channelzParent, "Subchannel unejected: %s", sbw)
+		channelz.Infof(logger, b.channelzParent, "Subchannel unejected: %s (%s)", sbw, reason)
 	}
 }
 
@@ -913,7 +989,10 @@ type endpointInfo struct {
 func (a *endpointInfo) String() string {
 	var res strings.Builder
 	res.WriteString("[")
-	for _, sw := range a.sws {
+	for i, sw := range a.sws {
+		if i > 0 {
+			res.WriteString(", ")
+		}
 		res.WriteString(sw.String())
 	}
 	res.WriteString("]")
