@@ -52,33 +52,36 @@ func TestHeaderMatcherConstructorsLowercaseKeys(t *testing.T) {
 // Tests that a missing header never matches a value matcher, even if the match is
 // inverted, unless it is treated as empty.
 func TestHeaderMatcherMissingHeader(t *testing.T) {
-	tests := []struct {
-		name       string
-		newMatcher func(HeaderMatcherOptions) HeaderMatcher
+	md := metadata.Pairs("other", "value")
+	re := regexp.MustCompile("^value$")
+	sm := NewExactStringMatcher("value", false)
+
+	for _, tc := range []struct {
+		name string
+		opts HeaderMatcherOptions
 	}{
-		{name: "exact", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher { return NewHeaderExactMatcher("th", "value", o) }},
-		{name: "regex", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher {
-			return NewHeaderRegexMatcher("th", regexp.MustCompile("^value$"), o)
-		}},
-		{name: "range", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher { return NewHeaderRangeMatcher("th", 0, 10, o) }},
-		{name: "prefix", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher { return NewHeaderPrefixMatcher("th", "val", o) }},
-		{name: "suffix", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher { return NewHeaderSuffixMatcher("th", "lue", o) }},
-		{name: "contains", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher { return NewHeaderContainsMatcher("th", "alu", o) }},
-		{name: "string", newMatcher: func(o HeaderMatcherOptions) HeaderMatcher {
-			return NewHeaderStringMatcher("th", NewExactStringMatcher("value", false), o)
-		}},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			for _, opts := range []HeaderMatcherOptions{
-				{},
-				{Invert: true},
-				{TreatMissingAsEmpty: true},
-				{Invert: true, TreatMissingAsEmpty: true},
-			} {
-				want := opts.Invert && opts.TreatMissingAsEmpty
-				if got := test.newMatcher(opts).Match(metadata.Pairs("other", "value")); got != want {
-					t.Errorf("Match() with a missing header and options %+v = %v, want %v", opts, got, want)
+		{name: "default"},
+		{name: "invert", opts: HeaderMatcherOptions{Invert: true}},
+		{name: "treat_missing_as_empty", opts: HeaderMatcherOptions{TreatMissingAsEmpty: true}},
+		{name: "invert_and_treat_missing_as_empty", opts: HeaderMatcherOptions{Invert: true, TreatMissingAsEmpty: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.opts.Invert && tc.opts.TreatMissingAsEmpty
+			matchers := []struct {
+				name    string
+				matcher HeaderMatcher
+			}{
+				{name: "exact", matcher: NewHeaderExactMatcher("th", "value", tc.opts)},
+				{name: "regex", matcher: NewHeaderRegexMatcher("th", re, tc.opts)},
+				{name: "range", matcher: NewHeaderRangeMatcher("th", 0, 10, tc.opts)},
+				{name: "prefix", matcher: NewHeaderPrefixMatcher("th", "val", tc.opts)},
+				{name: "suffix", matcher: NewHeaderSuffixMatcher("th", "lue", tc.opts)},
+				{name: "contains", matcher: NewHeaderContainsMatcher("th", "alu", tc.opts)},
+				{name: "string", matcher: NewHeaderStringMatcher("th", sm, tc.opts)},
+			}
+			for _, m := range matchers {
+				if got := m.matcher.Match(md); got != want {
+					t.Errorf("%s.Match(%v) with options %+v = %v, want %v", m.name, md, tc.opts, got, want)
 				}
 			}
 		})
