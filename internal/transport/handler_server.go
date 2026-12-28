@@ -34,6 +34,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -329,11 +330,25 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 
 	headersWritten := s.updateHeaderSent()
 	err := ht.do(func() {
-		if !headersWritten {
-			ht.writePendingHeaders(s)
-		}
+		s.hdrMu.Lock()
+		trailersOnly := !headersWritten && len(s.header) == 0
+		s.hdrMu.Unlock()
 
-		ht.writeStatusTrailers(st)
+		// http2 ResponseWriter mechanism to send undeclared Trailers after the
+		// headers have possibly been written.
+		trailerPrefix := http.TrailerPrefix
+		if trailersOnly {
+			trailerPrefix = ""
+			ht.writeTrailersOnly(st)
+		} else {
+			if !headersWritten {
+				ht.writePendingHeaders(s)
+			}
+			// Flush in case no header or body has been sent yet, forcing a
+			// separation of headers and trailers.
+			ht.rw.(http.Flusher).Flush()
+			ht.setStatusHeaders(st)
+		}
 
 		s.hdrMu.Lock()
 		defer s.hdrMu.Unlock()
@@ -348,10 +363,13 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 				if isReservedHeader(k) {
 					continue
 				}
+				// net/http drops these from trailers, but acts on some of them
+				// (e.g. content-length) in headers.
+				if trailersOnly && !httpguts.ValidTrailerHeader(http.CanonicalHeaderKey(k)) {
+					continue
+				}
 				for _, v := range vv {
-					// http2 ResponseWriter mechanism to send undeclared Trailers after
-					// the headers have possibly been written.
-					h.Add(http.TrailerPrefix+k, encodeMetadataHeader(k, v))
+					h.Add(trailerPrefix+k, encodeMetadataHeader(k, v))
 				}
 			}
 		}
@@ -370,12 +388,21 @@ func (ht *serverHandlerTransport) writeStatus(s *ServerStream, st *status.Status
 	return err
 }
 
-// writeStatusTrailers flushes headers (if not already flushed) and writes gRPC
-// status trailers to ht.rw.
-func (ht *serverHandlerTransport) writeStatusTrailers(st *status.Status) {
-	// Flush in case no header or body has been sent yet, forcing a separation
-	// of headers and trailers (e.g., end2end tests's TestNoService).
-	ht.rw.(http.Flusher).Flush()
+// writeTrailersOnly sets the headers of a Trailers-Only response, for when
+// nothing has been sent yet and there is no header metadata to send. It must not
+// flush: net/http sets END_STREAM on the header block only if the handler returns
+// without flushing. Clients can only retry an RPC if they get such a response.
+func (ht *serverHandlerTransport) writeTrailersOnly(st *status.Status) {
+	h := ht.rw.Header()
+	h["Date"] = nil           // as in writeCommonHeaders
+	h["Content-Length"] = nil // stop net/http from adding "content-length: 0"
+	h.Set("Content-Type", ht.contentType)
+	ht.setStatusHeaders(st)
+}
+
+// setStatusHeaders sets the gRPC status in ht.rw's header map. It is sent as
+// trailers if the headers have been flushed.
+func (ht *serverHandlerTransport) setStatusHeaders(st *status.Status) {
 	h := ht.rw.Header()
 	h.Set("Grpc-Status", fmt.Sprintf("%d", st.Code()))
 	if m := st.Message(); m != "" {
@@ -499,8 +526,7 @@ func (ht *serverHandlerTransport) updateWindow(_ *ServerStream, n uint32) {
 // writeEarlyAbortStatus writes a gRPC error status directly to ht.rw before
 // runStream is started.
 func (ht *serverHandlerTransport) writeEarlyAbortStatus(st *status.Status) {
-	ht.writeCommonHeaders("")
-	ht.writeStatusTrailers(st)
+	ht.writeTrailersOnly(st)
 	ht.Close(errors.New("finished writing early abort status"))
 }
 
