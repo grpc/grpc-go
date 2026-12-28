@@ -3872,11 +3872,11 @@ func (s) TestUnaryRPC_ServerCallSendMsgTwice(t *testing.T) {
 						t.Errorf("stream.RecvMsg() = %v, want <nil>", err)
 					}
 
-					if err = stream.SendMsg(&testpb.Empty{}); err != nil {
+					if err := stream.SendMsg(&testpb.Empty{}); err != nil {
 						t.Errorf("stream.SendMsg() = %v, want <nil>", err)
 					}
 
-					if err = stream.SendMsg(&testpb.Empty{}); err != nil {
+					if err := stream.SendMsg(&testpb.Empty{}); err != nil {
 						t.Errorf("stream.SendMsg() = %v, want <nil>", err)
 					}
 					return nil
@@ -3888,7 +3888,7 @@ func (s) TestUnaryRPC_ServerCallSendMsgTwice(t *testing.T) {
 	}
 	s.RegisterService(&serviceDesc, &testServer{})
 	go s.Serve(lis)
-	defer s.Stop()
+	defer s.GracefulStop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -3899,7 +3899,7 @@ func (s) TestUnaryRPC_ServerCallSendMsgTwice(t *testing.T) {
 	defer cc.Close()
 
 	client := testgrpc.NewTestServiceClient(cc)
-	if _, err = client.UnaryCall(ctx, &testpb.SimpleRequest{}); status.Code(err) != codes.Internal {
+	if _, err := client.UnaryCall(ctx, &testpb.SimpleRequest{}); status.Code(err) != codes.Internal {
 		t.Errorf("stream.RecvMsg() = %v, want error %v", status.Code(err), codes.Internal)
 	}
 }
