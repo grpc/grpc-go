@@ -392,6 +392,24 @@ func (s) TestSecurityConfigFromCommonTLSContextUsingNewFields_ErrorCases(t *test
 			wantErr: "unsupported custom_validator_config field in CommonTlsContext message",
 		},
 		{
+			name: "unsupported-field-match_typed_subject_alt_names-in-validation-context",
+			common: &v3tlspb.CommonTlsContext{
+				ValidationContextType: &v3tlspb.CommonTlsContext_ValidationContext{
+					ValidationContext: &v3tlspb.CertificateValidationContext{
+						CaCertificateProviderInstance: &v3tlspb.CertificateProviderPluginInstance{
+							InstanceName:    "rootPluginInstance",
+							CertificateName: "rootCertName",
+						},
+						MatchTypedSubjectAltNames: []*v3tlspb.SubjectAltNameMatcher{{
+							SanType: v3tlspb.SubjectAltNameMatcher_DNS,
+							Matcher: &v3matcherpb.StringMatcher{MatchPattern: &v3matcherpb.StringMatcher_Exact{Exact: "san"}},
+						}},
+					},
+				},
+			},
+			wantErr: "unsupported match_typed_subject_alt_names field",
+		},
+		{
 			name: "invalid-match_subject_alt_names-field-in-validation-context",
 			common: &v3tlspb.CommonTlsContext{
 				ValidationContextType: &v3tlspb.CommonTlsContext_ValidationContext{
@@ -490,6 +508,84 @@ func (s) TestSecurityConfigFromCommonTLSContextUsingNewFields_ErrorCases(t *test
 			}
 			if !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("securityConfigFromCommonTLSContextUsingNewFields() returned err: %v, wantErr: %v", err, test.wantErr)
+			}
+		})
+	}
+}
+
+// Tests that fields of the CertificateValidationContext that gRPC doesn't
+// support are rejected when the root certificate provider is specified with the
+// deprecated fields.
+func (s) TestSecurityConfigFromCommonTLSContext_DeprecatedFields_UnsupportedValidationContextFields(t *testing.T) {
+	matchers := []*v3matcherpb.StringMatcher{{MatchPattern: &v3matcherpb.StringMatcher_Exact{Exact: "san"}}}
+	typedMatchers := []*v3tlspb.SubjectAltNameMatcher{{SanType: v3tlspb.SubjectAltNameMatcher_DNS, Matcher: matchers[0]}}
+	tests := []struct {
+		name          string
+		validationCtx *v3tlspb.CertificateValidationContext
+		wantErr       string
+	}{
+		{
+			name:          "verify_certificate_spki",
+			validationCtx: &v3tlspb.CertificateValidationContext{VerifyCertificateSpki: []string{"spki"}},
+			wantErr:       "unsupported verify_certificate_spki field",
+		},
+		{
+			name:          "verify_certificate_hash",
+			validationCtx: &v3tlspb.CertificateValidationContext{VerifyCertificateHash: []string{"hash"}},
+			wantErr:       "unsupported verify_certificate_hash field",
+		},
+		{
+			name:          "require_signed_certificate_timestamp",
+			validationCtx: &v3tlspb.CertificateValidationContext{RequireSignedCertificateTimestamp: wrapperspb.Bool(true)},
+			wantErr:       "unsupported require_signed_certificate_timestamp field",
+		},
+		{
+			name:          "crl",
+			validationCtx: &v3tlspb.CertificateValidationContext{Crl: &v3corepb.DataSource{}},
+			wantErr:       "unsupported crl field",
+		},
+		{
+			name:          "custom_validator_config",
+			validationCtx: &v3tlspb.CertificateValidationContext{CustomValidatorConfig: &v3corepb.TypedExtensionConfig{}},
+			wantErr:       "unsupported custom_validator_config field",
+		},
+		{
+			name:          "match_typed_subject_alt_names",
+			validationCtx: &v3tlspb.CertificateValidationContext{MatchTypedSubjectAltNames: typedMatchers},
+			wantErr:       "unsupported match_typed_subject_alt_names field",
+		},
+		{
+			name: "match_typed_subject_alt_names_with_match_subject_alt_names",
+			validationCtx: &v3tlspb.CertificateValidationContext{
+				MatchTypedSubjectAltNames: typedMatchers,
+				MatchSubjectAltNames:      matchers,
+			},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			sc, err := securityConfigFromCommonTLSContext(&v3tlspb.CommonTlsContext{
+				ValidationContextType: &v3tlspb.CommonTlsContext_CombinedValidationContext{
+					CombinedValidationContext: &v3tlspb.CommonTlsContext_CombinedCertificateValidationContext{
+						DefaultValidationContext: test.validationCtx,
+						ValidationContextCertificateProviderInstance: &v3tlspb.CommonTlsContext_CertificateProviderInstance{
+							InstanceName: "rootPluginInstance",
+						},
+					},
+				},
+			}, false)
+			if test.wantErr == "" {
+				if err != nil {
+					t.Fatalf("securityConfigFromCommonTLSContext() failed: %v", err)
+				}
+				if got := len(sc.SubjectAltNameMatchers); got != 1 {
+					t.Fatalf("securityConfigFromCommonTLSContext() returned %d SAN matchers, want 1", got)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+				t.Fatalf("securityConfigFromCommonTLSContext() returned err: %v, want an error containing %q", err, test.wantErr)
 			}
 		})
 	}
