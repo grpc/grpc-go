@@ -128,7 +128,9 @@ func (s) TestRLSTargetPickMetric(t *testing.T) {
 				DataPoints: []metricdata.DataPoint[int64]{
 					{
 						Attributes: attribute.NewSet(attribute.String("grpc.target", grpcTarget), attribute.String("grpc.lb.rls.server_target", rlsServer.Address), attribute.String("grpc.lb.rls.instance_uuid", "52fdfc07-2182-454f-963f-5f0f9a621d72")),
-						Value:      35,
+						// Entry size is the length of the RLS request keys plus
+						// the header data, both of which are empty here.
+						Value: 0,
 					},
 				},
 			},

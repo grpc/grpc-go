@@ -30,9 +30,13 @@ import (
 
 // cacheKey represents the key used to uniquely identify an entry in the data
 // cache and in the pending requests map.
+//
+// The RPC's path is intentionally not part of the key. The RLS server only sees
+// the key map in the RLS request, so two RPCs that produce the same key map
+// result in identical RLS requests and must share the same cache entry. If the
+// path is relevant for routing, the key builder can include it in the key map
+// via the `extra_keys` field.
 type cacheKey struct {
-	// path is the full path of the incoming RPC request.
-	path string
 	// keys is a stringified version of the RLS request key map built using the
 	// RLS keyBuilder. Since maps are not a type which is comparable in Go, it
 	// cannot be part of the key for another map (entries in the data cache and
@@ -158,9 +162,9 @@ func (l *lru) getLeastRecentlyUsed() cacheKey {
 // dataCache contains a cache of RLS data used by the LB policy to make routing
 // decisions.
 //
-// The dataCache will be keyed by the request's path and keys, represented by
-// the `cacheKey` type. It will maintain the cache keys in an `lru` and the
-// cache data, represented by the `cacheEntry` type, in a native map.
+// The dataCache will be keyed by the RLS request keys, represented by the
+// `cacheKey` type. It will maintain the cache keys in an `lru` and the cache
+// data, represented by the `cacheEntry` type, in a native map.
 //
 // It is not safe for concurrent access.
 type dataCache struct {

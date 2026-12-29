@@ -29,11 +29,11 @@ import (
 
 var (
 	cacheKeys = []cacheKey{
-		{path: "0", keys: "a"},
-		{path: "1", keys: "b"},
-		{path: "2", keys: "c"},
-		{path: "3", keys: "d"},
-		{path: "4", keys: "e"},
+		{keys: "a"},
+		{keys: "b"},
+		{keys: "c"},
+		{keys: "d"},
+		{keys: "e"},
 	}
 
 	longDuration  = 10 * time.Minute
