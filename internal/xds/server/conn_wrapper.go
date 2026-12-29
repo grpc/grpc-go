@@ -47,6 +47,11 @@ type connWrapper struct {
 	// The specific filter chain picked for handling this connection.
 	filterChain *filterChain
 
+	// The filter chain manager under which this connection was accepted.
+	// Decremented when the connection closes so that the manager's interceptors
+	// remain alive while this connection can still dispatch RPCs to them.
+	fcm *grpcsync.RefCounted[*filterChainManager]
+
 	// A reference to the listenerWrapper on which this connection was accepted.
 	parent *listenerWrapper
 
@@ -66,7 +71,7 @@ type connWrapper struct {
 
 	// The virtual hosts with matchable routes and instantiated HTTP Filters per
 	// route, or an error.
-	urc *atomic.Pointer[usableRouteConfiguration]
+	urc *atomic.Pointer[grpcsync.RefCounted[*usableRouteConfiguration]]
 }
 
 // SetDeadline makes a copy of the passed in deadline and forwards the call to
@@ -173,6 +178,9 @@ func (c *connWrapper) Close() error {
 
 	if hi != nil {
 		hi.Decrement()
+	}
+	if c.fcm != nil {
+		c.fcm.Decrement()
 	}
 
 	c.parent.removeConn(c)

@@ -129,31 +129,33 @@ type listenerWrapper struct {
 	closed            *grpcsync.Event
 
 	// mu guards access to the below fields.
-	mu                       sync.Mutex
-	mode                     connectivity.ServingMode                    // Current serving mode.
-	activeFilterChainManager *filterChainManager                         // Filter chain manager currently serving.
-	httpFilters              map[serverFilterKey]*refCountedServerFilter // HTTP filter instances keyed by {filter_name + type_urls}.
-	conns                    map[*connWrapper]bool                       // conns accepted with configuration from activeFilterChainManager.
+	mu                        sync.Mutex
+	mode                      connectivity.ServingMode                    // Current serving mode.
+	activeFilterChainManager  *grpcsync.RefCounted[*filterChainManager]   // Filter chain manager currently serving.
+	pendingFilterChainManager *filterChainManager                         // Will become active when all route configurations are ready.
+	httpFilters               map[serverFilterKey]*refCountedServerFilter // HTTP filter instances keyed by {filter_name + type_urls}.
+	conns                     map[*connWrapper]bool                       // conns accepted with configuration from activeFilterChainManager.
 
-	// These fields are read/written to in the context of xDS updates, which are
-	// guaranteed to be emitted synchronously from the xDS Client. Thus, they do
+	// This field is read/written to in the context of xDS updates, which are
+	// guaranteed to be emitted synchronously from the xDS Client. Thus, it does
 	// not need further synchronization.
-	pendingFilterChainManager *filterChainManager // Will become active when all route configurations are ready.
-	rdsHandler                *rdsHandler         // Handles RDS watches and updates for this listener.
+	rdsHandler *rdsHandler // Handles RDS watches and updates for this listener.
 }
 
 // maybeUpdateFilterChains swaps in the pending filter chain manager to the
 // active one if the pending filter chain manager is present. If a swap occurs,
-// it also drains (gracefully stops) any connections that were accepted on the
-// old active filter chain manager, and puts this listener in state SERVING.
+// it releases its reference to the old active filter chain manager (which will
+// stop once all connections accepted under it have closed), drains those
+// connections, and puts this listener in state SERVING.
 // Must be called within an xDS Client Callback.
 func (l *listenerWrapper) maybeUpdateFilterChains() {
+	l.mu.Lock()
 	if l.pendingFilterChainManager == nil {
 		// Nothing to update, return early.
+		l.mu.Unlock()
 		return
 	}
 
-	l.mu.Lock()
 	// "Updates to a Listener cause all older connections on that Listener to be
 	// gracefully shut down with a grace period of 10 minutes for long-lived
 	// RPC's, such that clients will reconnect and have the updated
@@ -163,33 +165,34 @@ func (l *listenerWrapper) maybeUpdateFilterChains() {
 
 	// Swap in the new filter chain manager before draining connections.
 	prevActive := l.activeFilterChainManager
-	l.activeFilterChainManager = l.pendingFilterChainManager
+	newActive := l.pendingFilterChainManager
+	l.activeFilterChainManager = grpcsync.NewRefCounted(newActive, newActive.stop)
 	l.pendingFilterChainManager = nil
 	l.instantiateFilterChainRoutingConfigurationsLocked()
-	if prevActive != nil {
-		prevActive.stop()
-	}
 
 	// Build a set of all keys currently in use.
 	activeKeys := make(map[serverFilterKey]struct{})
-	for _, fc := range l.activeFilterChainManager.filterChains {
+	for _, fc := range newActive.filterChains {
 		for _, f := range fc.httpFilters {
 			activeKeys[newServerFilterKey(&f)] = struct{}{}
 		}
 	}
 
 	// Iterate through the existing filters and delete those not in the active
-	// set.
-	for key, filter := range l.httpFilters {
+	// set. Filters still referenced by previous filter chain managers will be
+	// closed once their remaining connections close and their reference counts
+	// drop to zero.
+	for key := range l.httpFilters {
 		if _, active := activeKeys[key]; !active {
-			if filter.refCnt.Load() != 0 {
-				l.logger.Errorf("HTTP filter with key %s is not used by any active filter chain but has non-zero reference count: %d. This indicates a bug in the filter reference counting logic.", key, filter.refCnt.Load())
-			}
 			delete(l.httpFilters, key)
 		}
 	}
 	l.switchModeLocked(connectivity.ServingModeServing, nil)
 	l.mu.Unlock()
+
+	if prevActive != nil {
+		prevActive.Decrement()
+	}
 
 	go func() {
 		for conn := range connsToClose {
@@ -205,7 +208,7 @@ func (l *listenerWrapper) handleRDSUpdate(routeName string, rcu rdsWatcherUpdate
 	// Update any filter chains that point to this route configuration.
 	l.mu.Lock()
 	if l.activeFilterChainManager != nil {
-		for _, fc := range l.activeFilterChainManager.filterChains {
+		for _, fc := range l.activeFilterChainManager.Value().filterChains {
 			if fc.routeConfigName != routeName {
 				continue
 			}
@@ -229,7 +232,7 @@ func (l *listenerWrapper) handleRDSUpdate(routeName string, rcu rdsWatcherUpdate
 //
 // Must be called with l.mu held.
 func (l *listenerWrapper) instantiateFilterChainRoutingConfigurationsLocked() {
-	for _, fc := range l.activeFilterChainManager.filterChains {
+	for _, fc := range l.activeFilterChainManager.Value().filterChains {
 		if fc.inlineRouteConfig != nil {
 			fc.updateUsableRouteConfiguration(fc.inlineRouteConfig, nil, l.getOrCreateServerFilterLocked, l.xdsNodeID)
 			continue
@@ -286,13 +289,17 @@ func (l *listenerWrapper) Accept() (net.Conn, error) {
 		}
 
 		l.mu.Lock()
-		if l.mode == connectivity.ServingModeNotServing {
+		if l.mode == connectivity.ServingModeNotServing || l.activeFilterChainManager == nil {
 			// Close connections as soon as we accept them when we are in
 			// "not-serving" mode. Since we accept a net.Listener from the user
 			// in Serve(), we cannot close the listener when we move to
 			// "not-serving". Closing the connection immediately upon accepting
 			// is one of the other ways to implement the "not-serving" mode as
 			// outlined in gRFC A36.
+			//
+			// Connections are also closed when there is no active filter
+			// chain manager, since there is no configuration to serve them
+			// with.
 			l.mu.Unlock()
 			conn.Close()
 			continue
@@ -300,7 +307,8 @@ func (l *listenerWrapper) Accept() (net.Conn, error) {
 
 		destIP, _ := netip.AddrFromSlice(destAddr.IP)
 		srcIP, _ := netip.AddrFromSlice(srcAddr.IP)
-		fc, err := l.activeFilterChainManager.lookup(lookupParams{
+		fcm := l.activeFilterChainManager
+		fc, err := fcm.Value().lookup(lookupParams{
 			isUnspecifiedListener: l.isUnspecifiedAddr,
 			dstAddr:               destIP.Unmap(),
 			srcAddr:               srcIP.Unmap(),
@@ -323,7 +331,8 @@ func (l *listenerWrapper) Accept() (net.Conn, error) {
 			conn.Close()
 			continue
 		}
-		cw := &connWrapper{Conn: conn, filterChain: fc, parent: l, urc: fc.usableRouteConfiguration}
+		fcm.Increment()
+		cw := &connWrapper{Conn: conn, filterChain: fc, fcm: fcm, parent: l, urc: fc.usableRouteConfiguration}
 		l.conns[cw] = true
 		l.mu.Unlock()
 		return cw, nil
@@ -347,13 +356,17 @@ func (l *listenerWrapper) Close() error {
 	}
 	l.rdsHandler.close()
 	l.mu.Lock()
-	if l.activeFilterChainManager != nil {
-		l.activeFilterChainManager.stop()
-	}
-	if l.pendingFilterChainManager != nil {
-		l.pendingFilterChainManager.stop()
-	}
+	prevActive := l.activeFilterChainManager
+	l.activeFilterChainManager = nil
+	prevPending := l.pendingFilterChainManager
+	l.pendingFilterChainManager = nil
 	l.mu.Unlock()
+	if prevActive != nil {
+		prevActive.Decrement()
+	}
+	if prevPending != nil {
+		prevPending.stop()
+	}
 	return nil
 }
 
@@ -407,16 +420,15 @@ func (l *listenerWrapper) getOrCreateServerFilterLocked(filter xdsresource.HTTPF
 // This functionality is put in a separate function to allow for testing with a
 // custom map.
 func getOrCreateServerFilterWithMap(httpFilters map[serverFilterKey]*refCountedServerFilter, builder httpfilter.ServerFilterBuilder, key serverFilterKey) httpfilter.ServerFilter {
-	serverFilter, ok := httpFilters[key]
-	if ok {
-		serverFilter.incRef()
+	// An entry whose reference count has dropped to zero has already been
+	// closed and cannot be reused. In that case, a new filter is built and
+	// replaces it in the map.
+	if serverFilter, ok := httpFilters[key]; ok && serverFilter.rc.TryIncrement() {
 		return serverFilter
 	}
 
-	sf := builder.BuildServerFilter()
-	serverFilter = &refCountedServerFilter{ServerFilter: sf}
+	serverFilter := newRefCountedServerFilter(builder.BuildServerFilter())
 	httpFilters[key] = serverFilter
-	serverFilter.incRef()
 	return serverFilter
 }
 
@@ -476,7 +488,9 @@ func (lw *ldsWatcher) ResourceChanged(update *xdsresource.ListenerUpdate, onDone
 	}
 
 	fcm := newFilterChainManager(&ilc.FilterChains, &ilc.DefaultFilterChain)
+	l.mu.Lock()
 	l.pendingFilterChainManager = fcm
+	l.mu.Unlock()
 	l.rdsHandler.updateRouteNamesToWatch(fcm.routeConfigNames)
 
 	if l.rdsHandler.determineRouteConfigurationReady() {
@@ -496,17 +510,19 @@ func (lw *ldsWatcher) ResourceError(err error, onDone func()) {
 
 	l := lw.parent
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.switchModeLocked(connectivity.ServingModeNotServing, err)
-	if l.activeFilterChainManager != nil {
-		l.activeFilterChainManager.stop()
-		l.activeFilterChainManager = nil
-	}
-	if l.pendingFilterChainManager != nil {
-		l.pendingFilterChainManager.stop()
-		l.pendingFilterChainManager = nil
-	}
+	prevActive := l.activeFilterChainManager
+	l.activeFilterChainManager = nil
+	prevPending := l.pendingFilterChainManager
+	l.pendingFilterChainManager = nil
 	l.rdsHandler.updateRouteNamesToWatch(make(map[string]bool))
+	l.mu.Unlock()
+	if prevActive != nil {
+		prevActive.Decrement()
+	}
+	if prevPending != nil {
+		prevPending.stop()
+	}
 }
 
 func (lw *ldsWatcher) AmbientError(err error, onDone func()) {

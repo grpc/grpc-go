@@ -23,9 +23,11 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/transport"
 	"google.golang.org/grpc/internal/xds/xdsclient/xdsresource"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // RouteAndProcess routes the incoming RPC to a configured route in the route
@@ -39,7 +41,20 @@ func RouteAndProcess(ss grpc.ServerStream, handler func(grpc.ServerStream) error
 		return errors.New("missing virtual hosts in incoming context")
 	}
 
-	rc := cw.urc.Load()
+	// Acquire a reference to the usable route configuration so that an RDS
+	// update cannot close its interceptors while this RPC is using them.
+	var rcRef *grpcsync.RefCounted[*usableRouteConfiguration]
+	for {
+		rcRef = cw.urc.Load()
+		if rcRef == nil {
+			return status.Error(codes.Unavailable, "xDS route configuration is closed")
+		}
+		if rcRef.TryIncrement() {
+			break
+		}
+	}
+	defer rcRef.Decrement()
+	rc := rcRef.Value()
 	// Error out at routing l7 level with a status code UNAVAILABLE, represents
 	// an nack before usable route configuration or resource not found for RDS
 	// or error combining LDS + RDS (Shouldn't happen).
