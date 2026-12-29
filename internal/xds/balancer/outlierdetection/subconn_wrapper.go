@@ -19,6 +19,7 @@ package outlierdetection
 
 import (
 	"fmt"
+	"strings"
 	"sync"
 
 	"google.golang.org/grpc/balancer"
@@ -89,7 +90,20 @@ func (scw *subConnWrapper) uneject() {
 }
 
 func (scw *subConnWrapper) String() string {
-	return fmt.Sprintf("%+v", scw.addresses)
+	return formatAddresses(scw.addresses)
+}
+
+// formatAddresses returns a comma-separated list of human-readable addresses.
+func formatAddresses(addrs []resolver.Address) string {
+	s := make([]string, 0, len(addrs))
+	for _, addr := range addrs {
+		if addr.ServerName != "" {
+			s = append(s, fmt.Sprintf("%s (serverName=%s)", addr.Addr, addr.ServerName))
+			continue
+		}
+		s = append(s, addr.Addr)
+	}
+	return strings.Join(s, ", ")
 }
 
 func (scw *subConnWrapper) RegisterHealthListener(listener func(balancer.SubConnState)) {
