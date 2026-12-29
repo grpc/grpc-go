@@ -59,18 +59,18 @@ func (s) TestADS_ResourcesAreRequestedAfterStreamRestart(t *testing.T) {
 	streamClosed := testutils.NewChannel()
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
 		Listener: lis,
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			t.Logf("Received request for resources: %v of type %s", req.GetResourceNames(), req.GetTypeUrl())
 			streamRequestCh.SendContext(ctx, req)
 			return nil
 		},
-		OnStreamResponse: func(_ context.Context, _ int64, _ *v3discoverypb.DiscoveryRequest, resp *v3discoverypb.DiscoveryResponse) {
+		OnStreamResponse: func(ctx context.Context, _ int64, _ *v3discoverypb.DiscoveryRequest, resp *v3discoverypb.DiscoveryResponse) {
 			streamResponseCh.SendContext(ctx, resp)
 		},
-		OnStreamClosed: func(int64, *v3corepb.Node) {
+		OnStreamClosed: func(context.Context, int64, *v3corepb.Node) {
 			streamClosed.SendContext(ctx, nil)
 		},
-		OnStreamOpen: func(context.Context, int64, string) error {
+		OnStreamOpen: func(ctx context.Context, _ int64, _ string) error {
 			streamOpened.SendContext(ctx, nil)
 			return nil
 		},

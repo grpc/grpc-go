@@ -1768,7 +1768,7 @@ func (s) TestSubscribeToClusterAfterClose(t *testing.T) {
 	cdsRequested := testutils.NewChannel()
 	nodeID := uuid.New().String()
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if slices.Contains(req.GetResourceNames(), newClusterName) {
 				cdsRequested.Replace(req.GetResourceNames())
 			}

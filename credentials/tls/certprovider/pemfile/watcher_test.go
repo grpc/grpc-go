@@ -511,7 +511,7 @@ func (s) TestProvider_UpdateFailureSPIFFE(t *testing.T) {
 		},
 		{
 			name:    "invalid bundle",
-			badFile: "spiffe/spiffebundle_wrong_kty.json",
+			badFile: "spiffe/spiffebundle_wrong_multi_certs.json",
 		},
 		{
 			name:    "cert in the x5c field is invalid",

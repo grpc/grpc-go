@@ -234,7 +234,7 @@ func setupDNS(t *testing.T) (chan resolver.Target, *manual.Resolver) {
 //   - the nodeID expected by the management server
 //   - the grpc channel to the test backend service
 //   - the xDS client used the grpc channel
-func setupWithManagementServer(t *testing.T, lis net.Listener, onStreamRequest func(int64, *v3discoverypb.DiscoveryRequest) error) (*e2e.ManagementServer, string, *grpc.ClientConn) {
+func setupWithManagementServer(t *testing.T, lis net.Listener, onStreamRequest func(context.Context, int64, *v3discoverypb.DiscoveryRequest) error) (*e2e.ManagementServer, string, *grpc.ClientConn) {
 	t.Helper()
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
 		Listener:        lis,
@@ -819,7 +819,7 @@ func (s) TestClusterUpdate_Failure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	cdsResourceCanceledCh := make(chan struct{}, 1)
-	onStreamReq := func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+	onStreamReq := func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 		if req.GetTypeUrl() == version.V3ClusterURL {
 			if len(req.GetResourceNames()) == 0 {
 				select {
@@ -1018,7 +1018,7 @@ func (s) TestResourceNotFoundResolverError(t *testing.T) {
 	defer cancel()
 	_, _, _, childPolicyCloseEvent := registerWrappedPriorityPolicy(ctx, t)
 	cdsResourceCanceledCh := make(chan struct{}, 1)
-	onStreamReq := func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+	onStreamReq := func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 		if req.GetTypeUrl() == version.V3ClusterURL {
 			if len(req.GetResourceNames()) == 0 {
 				select {
@@ -1090,7 +1090,7 @@ func (s) TestClusterUpdate_ResourceNotFound(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 	cdsResourceCanceledCh := make(chan struct{}, 1)
-	onStreamReq := func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+	onStreamReq := func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 		if req.GetTypeUrl() == version.V3ClusterURL {
 			if len(req.GetResourceNames()) == 0 {
 				select {

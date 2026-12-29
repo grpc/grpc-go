@@ -592,7 +592,7 @@ func (s) TestChannel_ADS_ResourceUnsubscribe(t *testing.T) {
 	// about the specific LDS resource names being requested.
 	ldsResourcesCh := make(chan []string, 1)
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			t.Logf("Received request for resources: %v of type %s", req.GetResourceNames(), req.GetTypeUrl())
 
 			if req.TypeUrl != xdsresource.V3ListenerURL {

@@ -843,7 +843,7 @@ func (s) TestWatchers(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 	cdsResourceRequestedCh := make(chan []string, 1)
-	onStreamReq := func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+	onStreamReq := func(ctx context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 		if req.GetTypeUrl() == version.V3ClusterURL {
 			if len(req.GetResourceNames()) > 0 {
 				select {

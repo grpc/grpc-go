@@ -487,7 +487,7 @@ func (s) TestEDS_ResourceRemoved(t *testing.T) {
 	edsResourceRequestedCh := make(chan struct{}, 1)
 	edsResourceCanceledCh := make(chan struct{}, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() == version.V3EndpointsURL {
 				switch len(req.GetResourceNames()) {
 				case 0:
@@ -568,7 +568,7 @@ func (s) TestEDS_ResourceRemoved(t *testing.T) {
 func (s) TestEDS_ClusterResourceDoesNotContainEDSServiceName(t *testing.T) {
 	edsResourceCh := make(chan string, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() != version.V3EndpointsURL {
 				return nil
 			}
@@ -646,7 +646,7 @@ func (s) TestEDS_ClusterResourceUpdates(t *testing.T) {
 	edsServiceNameRequested := grpcsync.NewEvent()
 	clusterNameRequested := grpcsync.NewEvent()
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() != version.V3EndpointsURL {
 				return nil
 			}

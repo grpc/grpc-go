@@ -106,7 +106,7 @@ type ManagementServerOptions struct {
 
 	// OnStreamClosed is called immediately prior to closing an xDS stream. The
 	// callback is invoked with the stream ID of the stream being closed.
-	OnStreamClosed func(int64, *v3corepb.Node)
+	OnStreamClosed func(context.Context, int64, *v3corepb.Node)
 
 	// OnStreamRequest is called when a request is received on the stream. The
 	// callback is invoked with the stream ID of the stream on which the request
@@ -114,7 +114,7 @@ type ManagementServerOptions struct {
 	//
 	// Returning an error from this callback will end processing and close the
 	// stream. OnStreamClosed will still be called.
-	OnStreamRequest func(int64, *v3discoverypb.DiscoveryRequest) error
+	OnStreamRequest func(context.Context, int64, *v3discoverypb.DiscoveryRequest) error
 
 	// OnStreamResponse is called immediately prior to sending a response on the
 	// stream. The callback is invoked with the stream ID of the stream on which

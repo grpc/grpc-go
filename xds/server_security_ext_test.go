@@ -139,7 +139,7 @@ func (s) TestServer_Security_NoCertificateProvidersInBootstrap_Failure(t *testin
 	// receives a NACK for an LDS response.
 	nackCh := make(chan struct{}, 1)
 	mgmtServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() != "type.googleapis.com/envoy.config.listener.v3.Listener" {
 				return nil
 			}
@@ -259,7 +259,7 @@ func (s) TestServer_Security_WithValidAndInvalidSecurityConfiguration(t *testing
 	// receives a NACK for an LDS response.
 	nackCh := make(chan struct{}, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() != "type.googleapis.com/envoy.config.listener.v3.Listener" {
 				return nil
 			}

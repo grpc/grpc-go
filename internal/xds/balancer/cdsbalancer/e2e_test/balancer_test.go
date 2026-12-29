@@ -107,7 +107,7 @@ func (s) TestErrorFromParentLB_ConnectionError(t *testing.T) {
 	streamClosedCh := make(chan struct{}, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
 		Listener: lis,
-		OnStreamClosed: func(int64, *v3corepb.Node) {
+		OnStreamClosed: func(context.Context, int64, *v3corepb.Node) {
 			select {
 			case streamClosedCh <- struct{}{}:
 			default:
@@ -176,7 +176,7 @@ func (s) TestErrorFromParentLB_ResourceNotFound(t *testing.T) {
 	edsResourceRequestedCh := make(chan struct{}, 1)
 	edsResourceCanceledCh := make(chan struct{}, 1)
 	managementServer := e2e.StartManagementServer(t, e2e.ManagementServerOptions{
-		OnStreamRequest: func(_ int64, req *v3discoverypb.DiscoveryRequest) error {
+		OnStreamRequest: func(_ context.Context, _ int64, req *v3discoverypb.DiscoveryRequest) error {
 			if req.GetTypeUrl() == version.V3EndpointsURL {
 				switch len(req.GetResourceNames()) {
 				case 0:
