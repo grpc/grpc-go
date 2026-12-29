@@ -302,3 +302,27 @@ type Timer interface {
 type EnforceMetricsRecorderEmbedding interface {
 	enforceMetricsRecorderEmbedding()
 }
+
+// EnforceStatsHandlerV2Embedding is used to enforce proper embedding of V2
+// stats handler (experimental/stats/callstats.Handler) implementations.
+type EnforceStatsHandlerV2Embedding interface {
+	enforceStatsHandlerV2Embedding()
+}
+
+// EnforceClientCallTracerEmbedding is used to enforce proper embedding of
+// callstats.ClientCallTracer implementations.
+type EnforceClientCallTracerEmbedding interface {
+	enforceClientCallTracerEmbedding()
+}
+
+// EnforceClientAttemptTracerEmbedding is used to enforce proper embedding of
+// callstats.ClientAttemptTracer implementations.
+type EnforceClientAttemptTracerEmbedding interface {
+	enforceClientAttemptTracerEmbedding()
+}
+
+// EnforceServerCallTracerEmbedding is used to enforce proper embedding of
+// callstats.ServerCallTracer implementations.
+type EnforceServerCallTracerEmbedding interface {
+	enforceServerCallTracerEmbedding()
+}
