@@ -29,6 +29,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"reflect"
 	"strings"
 )
 
@@ -142,7 +143,23 @@ func str(x any) (s string) {
 	} else if v, ok := x.(string); ok {
 		return v
 	}
-	return fmt.Sprintf("<%p>", x)
+	// Formatting the contents of pointers, maps, etc. with %v can race with
+	// concurrent writers, so only print their address. Types that %p does not
+	// support are printed by value when that is trivially safe, otherwise by
+	// type name.
+	switch reflect.ValueOf(x).Kind() {
+	case reflect.Invalid:
+		return "<nil>"
+	case reflect.Pointer, reflect.Map, reflect.Chan, reflect.Func, reflect.Slice, reflect.UnsafePointer:
+		return fmt.Sprintf("<%p>", x)
+	case reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
+		reflect.String:
+		return fmt.Sprintf("<%v>", x)
+	}
+	return fmt.Sprintf("<%T>", x)
 }
 
 // MarshalJSON helps implement the json.Marshaler interface, thereby rendering
