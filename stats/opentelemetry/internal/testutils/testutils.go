@@ -44,8 +44,8 @@ var (
 )
 
 // waitForServerCompletedRPCs waits until the unary and streaming stats.End
-// calls are finished processing. It does this by waiting for the expected
-// metric triggered by stats.End to appear through the passed in metrics reader.
+// calls are finished processing. For histograms, it waits until the expected
+// number of data points each have at least one observation.
 //
 // Returns a new gotMetrics map containing the metric data being polled for, or
 // an error if failed to wait for metric.
@@ -65,17 +65,28 @@ func waitForServerCompletedRPCs(ctx context.Context, reader metric.Reader, wantM
 		}
 		switch data := val.Data.(type) {
 		case metricdata.Histogram[int64]:
-			if len(wantMetric.Data.(metricdata.Histogram[int64]).DataPoints) > len(data.DataPoints) {
+			if numRecordedDataPoints(data) < len(wantMetric.Data.(metricdata.Histogram[int64]).DataPoints) {
 				continue
 			}
 		case metricdata.Histogram[float64]:
-			if len(wantMetric.Data.(metricdata.Histogram[float64]).DataPoints) > len(data.DataPoints) {
+			if numRecordedDataPoints(data) < len(wantMetric.Data.(metricdata.Histogram[float64]).DataPoints) {
 				continue
 			}
 		}
 		return gotMetrics, nil
 	}
 	return nil, fmt.Errorf("error waiting for metric %v: %v", wantMetric, ctx.Err())
+}
+
+// A collection can see a new attribute set before its first observation is recorded.
+func numRecordedDataPoints[N int64 | float64](h metricdata.Histogram[N]) int {
+	var recorded int
+	for _, p := range h.DataPoints {
+		if p.Count > 0 {
+			recorded++
+		}
+	}
+	return recorded
 }
 
 // checkDataPointWithinFiveSeconds checks if the metric passed in contains a
