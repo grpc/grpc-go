@@ -198,7 +198,7 @@ func (p *conn) Read(b []byte) (n int, err error) {
 	return n, err
 }
 
-func (p *conn) ReadOnReady(bufSize int, pool readyreader.BufferPool) (*[]byte, int, error) {
+func (p *conn) ReadOnReady(bufSize int, pool mem.BufferPoolV2) (*[]byte, int, error) {
 	if len(p.buf) == 0 {
 		var framedMsg []byte
 		var protected []byte

@@ -100,3 +100,77 @@ func (s) TestSimpleBufferPool_Clears(t *testing.T) {
 		})
 	}
 }
+
+// uninitializedOnlyPool is a buffer pool that implements only
+// GetUninitialized. It returns buffers that are filled with marker up to their
+// capacity, which is larger than the requested length. It records the number
+// of calls to GetUninitialized.
+type uninitializedOnlyPool struct {
+	uninitializedGets int
+}
+
+func (p *uninitializedOnlyPool) GetUninitialized(length int) *[]byte {
+	p.uninitializedGets++
+	b := make([]byte, 2*length)
+	for i := range b {
+		b[i] = marker
+	}
+	b = b[:length]
+	return &b
+}
+
+func (p *uninitializedOnlyPool) Put(*[]byte) {}
+
+// getPool is a buffer pool that also implements Get, which returns cleared
+// buffers. It records the number of calls to Get.
+type getPool struct {
+	uninitializedOnlyPool
+	gets int
+}
+
+func (p *getPool) Get(length int) *[]byte {
+	p.gets++
+	b := make([]byte, length)
+	return &b
+}
+
+// TestGetZeroed_PoolWithGet verifies that GetZeroed fetches the buffer using
+// Get when the pool has such a method, so that the pool decides whether the
+// buffer needs to be cleared.
+func (s) TestGetZeroed_PoolWithGet(t *testing.T) {
+	const bufferSize = 16
+	pool := &getPool{}
+	buf := mem.GetZeroed(pool, bufferSize)
+	if got := len(*buf); got != bufferSize {
+		t.Errorf("GetZeroed(%d) returned buffer of length %d", bufferSize, got)
+	}
+	for i, b := range (*buf)[:cap(*buf)] {
+		if b != 0 {
+			t.Errorf("GetZeroed(%d) returned buffer with byte %#x at index %d, want 0", bufferSize, b, i)
+			break
+		}
+	}
+	if pool.gets != 1 || pool.uninitializedGets != 0 {
+		t.Errorf("Pool received %d calls to Get and %d calls to GetUninitialized, want 1 and 0", pool.gets, pool.uninitializedGets)
+	}
+}
+
+// TestGetZeroed_PoolWithoutGet verifies that GetZeroed clears the buffer up to
+// its capacity when the pool implements only GetUninitialized.
+func (s) TestGetZeroed_PoolWithoutGet(t *testing.T) {
+	const bufferSize = 16
+	pool := &uninitializedOnlyPool{}
+	buf := mem.GetZeroed(pool, bufferSize)
+	if got := len(*buf); got != bufferSize {
+		t.Errorf("GetZeroed(%d) returned buffer of length %d", bufferSize, got)
+	}
+	for i, b := range (*buf)[:cap(*buf)] {
+		if b != 0 {
+			t.Errorf("GetZeroed(%d) returned buffer with byte %#x at index %d, want 0", bufferSize, b, i)
+			break
+		}
+	}
+	if pool.uninitializedGets != 1 {
+		t.Errorf("Pool received %d calls to GetUninitialized, want 1", pool.uninitializedGets)
+	}
+}

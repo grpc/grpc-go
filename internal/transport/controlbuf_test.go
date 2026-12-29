@@ -618,7 +618,7 @@ type putTrackingBufferPool struct {
 	putBufs []*[]byte
 }
 
-func (p *putTrackingBufferPool) Get(length int) *[]byte {
+func (p *putTrackingBufferPool) GetUninitialized(length int) *[]byte {
 	b := make([]byte, length)
 	return &b
 }
@@ -641,16 +641,16 @@ func (s) TestLoopyWriter_ShutdownWithConsumerList(t *testing.T) {
 	cb := newControlBuffer(done, clientSide)
 
 	var wire bytes.Buffer
-	fr := newFramer(&wire, defaultWriteBufSize, defaultReadBufSize, false, defaultClientMaxHeaderListSize, mem.DefaultBufferPool())
-	loopy := newLoopyWriter(clientSide, fr, cb, nil, nil, nil, nil, mem.DefaultBufferPool())
+	fr := newFramer(&wire, defaultWriteBufSize, defaultReadBufSize, false, defaultClientMaxHeaderListSize, mem.DefaultBufferPoolV2())
+	loopy := newLoopyWriter(clientSide, fr, cb, nil, nil, nil, nil, mem.DefaultBufferPoolV2())
 
 	pool := &putTrackingBufferPool{}
-	// Allocate buffers larger than mem's pooling threshold so mem.NewBuffer
+	// Allocate buffers larger than mem's pooling threshold so mem.NewBufferV2
 	// tracks them in pool instead of returning an unpooled SliceBuffer.
 	bufSize := imem.BufferPoolingThreshold + 1
-	unprocessedBuf := pool.Get(bufSize)
-	processingBuf := pool.Get(bufSize)
-	processingData := mem.BufferSlice{mem.NewBuffer(processingBuf, pool)}
+	unprocessedBuf := pool.GetUninitialized(bufSize)
+	processingBuf := pool.GetUninitialized(bufSize)
+	processingData := mem.BufferSlice{mem.NewBufferV2(processingBuf, pool)}
 	defer processingData.Free()
 
 	inFirstItem := make(chan struct{})
@@ -687,7 +687,7 @@ func (s) TestLoopyWriter_ShutdownWithConsumerList(t *testing.T) {
 	}
 	if err := cb.put(&dataFrame{
 		streamID: 1,
-		data:     mem.BufferSlice{mem.NewBuffer(unprocessedBuf, pool)},
+		data:     mem.BufferSlice{mem.NewBufferV2(unprocessedBuf, pool)},
 	}); err != nil {
 		t.Fatalf("cb.put(unprocessed dataFrame) failed: %v", err)
 	}

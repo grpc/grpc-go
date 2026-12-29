@@ -575,9 +575,9 @@ func setUpServerOnlyWithTimeout(t *testing.T, port int, sc *ServerConfig, ht hTy
 
 func setUp(t *testing.T, port int, ht hType) (*server, *http2Client, func()) {
 	copts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
-	return setUpWithOptions(t, port, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, ht, copts)
+	return setUpWithOptions(t, port, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, ht, copts)
 }
 
 func setUpWithOptions(t *testing.T, port int, sc *ServerConfig, ht hType, copts ConnectOptions) (*server, *http2Client, func()) {
@@ -680,10 +680,10 @@ func setUpControllablePingServer(t *testing.T, copts ConnectOptions, connCh chan
 // sends status error to concurrent stream reader.
 func (s) TestInflightStreamClosing(t *testing.T) {
 	serverConfig := &ServerConfig{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
 	copts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
 	server, client, cancel := setUpWithOptions(t, 0, serverConfig, suspended, copts)
 	defer cancel()
@@ -955,7 +955,7 @@ func (s) TestLargeMessage(t *testing.T) {
 func (s) TestLargeMessageWithDelayRead(t *testing.T) {
 	// Disable dynamic flow control.
 	sc := &ServerConfig{
-		BufferPool:            mem.DefaultBufferPool(),
+		BufferPool:            mem.DefaultBufferPoolV2(),
 		InitialWindowSize:     defaultWindowSize,
 		InitialConnWindowSize: defaultWindowSize,
 		StaticWindowSize:      true,
@@ -964,7 +964,7 @@ func (s) TestLargeMessageWithDelayRead(t *testing.T) {
 		InitialWindowSize:     defaultWindowSize,
 		InitialConnWindowSize: defaultWindowSize,
 		StaticWindowSize:      true,
-		BufferPool:            mem.DefaultBufferPool(),
+		BufferPool:            mem.DefaultBufferPoolV2(),
 	}
 	server, ct, cancel := setUpWithOptions(t, 0, sc, delayRead, co)
 	defer cancel()
@@ -1132,10 +1132,10 @@ func (s) TestNewStreamOnDrainingTransport(t *testing.T) {
 func (s) TestNewStreamWaitingForQuotaOnGracefulClose(t *testing.T) {
 	const maxStreams = 2
 	server, ct, cancel := setUpWithOptions(t, 0, &ServerConfig{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 		MaxStreams: maxStreams,
 	}, pingpong, ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	})
 	defer cancel()
 	defer server.stop()
@@ -1260,11 +1260,11 @@ func (s) TestLargeMessageSuspension(t *testing.T) {
 
 func (s) TestMaxStreams(t *testing.T) {
 	serverConfig := &ServerConfig{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 		MaxStreams: 1,
 	}
 	copts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
 	server, ct, cancel := setUpWithOptions(t, 0, serverConfig, suspended, copts)
 	defer cancel()
@@ -1403,9 +1403,9 @@ func (s) TestClientConnDecoupledFromApplicationRead(t *testing.T) {
 	connectOptions := ConnectOptions{
 		InitialWindowSize:     defaultWindowSize,
 		InitialConnWindowSize: defaultWindowSize,
-		BufferPool:            mem.DefaultBufferPool(),
+		BufferPool:            mem.DefaultBufferPoolV2(),
 	}
-	serverConfig := &ServerConfig{BufferPool: mem.DefaultBufferPool()}
+	serverConfig := &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}
 	server, client, cancel := setUpWithOptions(t, 0, serverConfig, notifyCall, connectOptions)
 	defer cancel()
 	defer server.stop()
@@ -1492,12 +1492,12 @@ func (s) TestClientConnDecoupledFromApplicationRead(t *testing.T) {
 
 func (s) TestServerConnDecoupledFromApplicationRead(t *testing.T) {
 	serverConfig := &ServerConfig{
-		BufferPool:            mem.DefaultBufferPool(),
+		BufferPool:            mem.DefaultBufferPoolV2(),
 		InitialWindowSize:     defaultWindowSize,
 		InitialConnWindowSize: defaultWindowSize,
 	}
 	copts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
 	server, client, cancel := setUpWithOptions(t, 0, serverConfig, suspended, copts)
 	defer cancel()
@@ -1566,7 +1566,7 @@ func (s) TestServerConnDecoupledFromApplicationRead(t *testing.T) {
 }
 
 func (s) TestServerWithMisbehavedClient(t *testing.T) {
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, suspended)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, suspended)
 	defer server.stop()
 	// Create a client that can override server stream quota.
 	mconn, err := net.Dial("tcp", server.lis.Addr().String())
@@ -1700,7 +1700,7 @@ func (s) TestClientHonorsConnectContext(t *testing.T) {
 	parent := channelzSubChannel(t)
 	copts := ConnectOptions{
 		ChannelzParent: parent,
-		BufferPool:     mem.DefaultBufferPool(),
+		BufferPool:     mem.DefaultBufferPoolV2(),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -1797,7 +1797,7 @@ func (s) TestClientWithMisbehavedServer(t *testing.T) {
 	parent := channelzSubChannel(t)
 	copts := ConnectOptions{
 		ChannelzParent: parent,
-		BufferPool:     mem.DefaultBufferPool(),
+		BufferPool:     mem.DefaultBufferPoolV2(),
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
@@ -2062,13 +2062,13 @@ func testFlowControlAccountCheck(t *testing.T, msgSize int, wc windowSizeConfig,
 		InitialWindowSize:     wc.serverStream,
 		InitialConnWindowSize: wc.serverConn,
 		StaticWindowSize:      true,
-		BufferPool:            mem.DefaultBufferPool(),
+		BufferPool:            mem.DefaultBufferPoolV2(),
 	}
 	co := ConnectOptions{
 		InitialWindowSize:     wc.clientStream,
 		InitialConnWindowSize: wc.clientConn,
 		StaticWindowSize:      true,
-		BufferPool:            mem.DefaultBufferPool(),
+		BufferPool:            mem.DefaultBufferPoolV2(),
 	}
 	server, client, cancel := setUpWithOptionsAndTimeout(t, 0, sc, pingpong, co, timeout)
 	defer cancel()
@@ -2233,7 +2233,7 @@ func (s) TestReadGivesSameErrorAfterAnyErrorOccurs(t *testing.T) {
 		ctx:           ctx,
 		readRequester: &fakeReadRequester{},
 	}
-	s.buf.init(mem.DefaultBufferPool())
+	s.buf.init(mem.DefaultBufferPoolV2())
 	s.trReader = transportReader{
 		reader: recvBufferReader{
 			ctx:     s.ctx,
@@ -2323,7 +2323,7 @@ func (s) TestHeadersCausingStreamError(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, suspended)
+			server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, suspended)
 			defer server.stop()
 			// Create a client directly to not tie what you can send to API of
 			// http2_client.go (i.e. control headers being sent).
@@ -2539,7 +2539,7 @@ func (s) TestHeadersHTTPStatusGRPCStatus(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, suspended)
+			server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, suspended)
 			defer server.stop()
 			// Create a client directly to not tie what you can send to API of
 			// http2_client.go (i.e. control headers being sent).
@@ -2906,7 +2906,7 @@ func (ac *attrTransportCreds) Clone() credentials.TransportCredentials {
 // NewHTTP2Client and verifies that these attributes are received by the
 // transport credential handshaker.
 func (s) TestClientHandshakeInfo(t *testing.T) {
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, pingpong)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, pingpong)
 	defer server.stop()
 
 	const (
@@ -2924,7 +2924,7 @@ func (s) TestClientHandshakeInfo(t *testing.T) {
 	copts := ConnectOptions{
 		TransportCredentials: creds,
 		ChannelzParent:       channelzSubChannel(t),
-		BufferPool:           mem.DefaultBufferPool(),
+		BufferPool:           mem.DefaultBufferPoolV2(),
 	}
 	tr, err := NewHTTP2Client(ctx, ctx, addr, copts, func(GoAwayInfo) {})
 	if err != nil {
@@ -2942,7 +2942,7 @@ func (s) TestClientHandshakeInfo(t *testing.T) {
 // NewHTTP2Client and verifies that these attributes are received by a custom
 // dialer.
 func (s) TestClientHandshakeInfoDialer(t *testing.T) {
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, pingpong)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, pingpong)
 	defer server.stop()
 
 	const (
@@ -2966,7 +2966,7 @@ func (s) TestClientHandshakeInfoDialer(t *testing.T) {
 	copts := ConnectOptions{
 		Dialer:         dialer,
 		ChannelzParent: channelzSubChannel(t),
-		BufferPool:     mem.DefaultBufferPool(),
+		BufferPool:     mem.DefaultBufferPoolV2(),
 	}
 	tr, err := NewHTTP2Client(ctx, ctx, addr, copts, func(GoAwayInfo) {})
 	if err != nil {
@@ -3332,7 +3332,7 @@ func (s) TestClientSendsAGoAwayFrame(t *testing.T) {
 	}()
 
 	cOpts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
 	ct, err := NewHTTP2Client(ctx, ctx, resolver.Address{Addr: lis.Addr().String()}, cOpts, func(GoAwayInfo) {})
 	if err != nil {
@@ -3383,14 +3383,14 @@ func (s) TestClientCloseReturnsAfterReaderCompletes(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
 
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, normal)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, normal)
 	defer server.stop()
 	addr := resolver.Address{Addr: "localhost:" + server.port}
 
 	isReaderHanging := &atomic.Bool{}
 	readHangConn := make(chan struct{})
 	copts := ConnectOptions{
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 		Dialer: func(_ context.Context, addr string) (net.Conn, error) {
 			conn, err := net.Dial("tcp", addr)
 			if err != nil {
@@ -3474,7 +3474,7 @@ func (s) TestClientCloseReturnsEarlyWhenGoAwayWriteHangs(t *testing.T) {
 	// Create the server set up.
 	connectCtx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, normal)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, normal)
 	defer server.stop()
 	addr := resolver.Address{Addr: "localhost:" + server.port}
 	isGreetingDone := &atomic.Bool{}
@@ -3489,7 +3489,7 @@ func (s) TestClientCloseReturnsEarlyWhenGoAwayWriteHangs(t *testing.T) {
 	}
 	copts := ConnectOptions{
 		Dialer:     dialer,
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
 	copts.ChannelzParent = channelzSubChannel(t)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
@@ -3548,9 +3548,9 @@ func (s) TestCloseSetsConnectionDeadlines(t *testing.T) {
 	}
 	co := ConnectOptions{
 		Dialer:     dialer,
-		BufferPool: mem.DefaultBufferPool(),
+		BufferPool: mem.DefaultBufferPoolV2(),
 	}
-	server, client, cancel := setUpWithOptions(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, normal, co)
+	server, client, cancel := setUpWithOptions(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, normal, co)
 	defer cancel()
 	defer server.stop()
 	dConn := client.conn.(*deadlineTestConn)
@@ -3576,7 +3576,7 @@ func (s) TestReadMessageHeaderMultipleBuffers(t *testing.T) {
 	s := Stream{
 		readRequester: &fakeReadRequester{},
 	}
-	s.buf.init(mem.DefaultBufferPool())
+	s.buf.init(mem.DefaultBufferPoolV2())
 	recvBuffer := &s.buf
 	s.trReader = transportReader{
 		reader: recvBufferReader{
@@ -3607,7 +3607,7 @@ func (s) TestReadMessageHeaderPartialHeaderEOF(t *testing.T) {
 	stream := Stream{
 		readRequester: &fakeReadRequester{},
 	}
-	stream.buf.init(mem.DefaultBufferPool())
+	stream.buf.init(mem.DefaultBufferPoolV2())
 	recvBuffer := &stream.buf
 	stream.trReader = transportReader{
 		reader: recvBufferReader{
@@ -3631,7 +3631,7 @@ func (s) TestReadMessageHeaderEOF(t *testing.T) {
 	stream := Stream{
 		readRequester: &fakeReadRequester{},
 	}
-	stream.buf.init(mem.DefaultBufferPool())
+	stream.buf.init(mem.DefaultBufferPoolV2())
 	recvBuffer := &stream.buf
 	stream.trReader = transportReader{
 		reader: recvBufferReader{
@@ -3656,7 +3656,7 @@ func (s) TestReadPartialMessageEOF(t *testing.T) {
 	stream := Stream{
 		readRequester: &fakeReadRequester{},
 	}
-	stream.buf.init(mem.DefaultBufferPool())
+	stream.buf.init(mem.DefaultBufferPoolV2())
 	recvBuffer := &stream.buf
 	stream.trReader = transportReader{
 		reader: recvBufferReader{
@@ -3681,7 +3681,7 @@ func (s) TestReadMessageEOF(t *testing.T) {
 	stream := Stream{
 		readRequester: &fakeReadRequester{},
 	}
-	stream.buf.init(mem.DefaultBufferPool())
+	stream.buf.init(mem.DefaultBufferPoolV2())
 	recvBuffer := &stream.buf
 	stream.trReader = transportReader{
 		reader: recvBufferReader{
@@ -3705,7 +3705,7 @@ func (s) TestReadMessageEOF(t *testing.T) {
 // configured deadline is reached. The test verifies that the server sends an
 // RST stream only after the deadline is reached.
 func (s) TestServerSendsRSTAfterDeadlineToMisbehavedClient(t *testing.T) {
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, suspended)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, suspended)
 	defer server.stop()
 	// Create a client that can override server stream quota.
 	mconn, err := net.Dial("tcp", server.lis.Addr().String())
@@ -3794,7 +3794,7 @@ func (s) TestServerSendsRSTAfterDeadlineToMisbehavedClient(t *testing.T) {
 func (s) TestServerSendsResetStreamOnEarlyTrailer(t *testing.T) {
 	// Create a server that expects the client to send a "ping" request and
 	// responds with a "pong" response.
-	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPool()}, normal)
+	server := setUpServerOnly(t, 0, &ServerConfig{BufferPool: mem.DefaultBufferPoolV2()}, normal)
 	defer server.stop()
 
 	// Connect to the above server with a client that sends a DATA frame without
@@ -3982,7 +3982,7 @@ func setupRSTStreamOnEOSTest(ctx context.Context, t *testing.T, sendServerFrames
 	}()
 
 	// Set up a client.
-	copts := ConnectOptions{BufferPool: mem.DefaultBufferPool()}
+	copts := ConnectOptions{BufferPool: mem.DefaultBufferPoolV2()}
 	ct, err := NewHTTP2Client(ctx, ctx, resolver.Address{Addr: lis.Addr().String()}, copts, func(GoAwayInfo) {})
 	if err != nil {
 		t.Fatalf("NewHTTP2Client failed: %v", err)
@@ -4249,13 +4249,13 @@ func (s) TestDeleteStreamMetricsIncrementedOnlyOnce(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			// Setup server configuration with channelz support
 			serverConfig := &ServerConfig{
-				BufferPool:     mem.DefaultBufferPool(),
+				BufferPool:     mem.DefaultBufferPoolV2(),
 				ChannelzParent: channelz.RegisterServer(t.Name()),
 			}
 			defer channelz.RemoveEntry(serverConfig.ChannelzParent.ID)
 
 			// Create server and client with normal handler (not notifyCall)
-			server, client, cancel := setUpWithOptions(t, 0, serverConfig, normal, ConnectOptions{BufferPool: mem.DefaultBufferPool()})
+			server, client, cancel := setUpWithOptions(t, 0, serverConfig, normal, ConnectOptions{BufferPool: mem.DefaultBufferPoolV2()})
 			defer func() {
 				client.Close(fmt.Errorf("test cleanup"))
 				server.stop()
@@ -4459,7 +4459,7 @@ func (s) TestNonGRPCStatus_EmptyDataEndStream(t *testing.T) {
 				}
 			}()
 
-			copts := ConnectOptions{BufferPool: mem.DefaultBufferPool()}
+			copts := ConnectOptions{BufferPool: mem.DefaultBufferPoolV2()}
 			ct, err := NewHTTP2Client(ctx, ctx, resolver.Address{Addr: lis.Addr().String()}, copts, func(GoAwayInfo) {})
 			if err != nil {
 				t.Fatalf("NewHTTP2Client: %v", err)
@@ -4497,7 +4497,7 @@ func (m *mockWindowUpdater) updateWindow(n int) {
 }
 
 func (s) TestRecvBufferCompaction(t *testing.T) {
-	pool := mem.DefaultBufferPool()
+	pool := mem.DefaultBufferPoolV2()
 	b := &recvBuffer{}
 	b.init(pool)
 
@@ -4525,7 +4525,7 @@ func (s) TestRecvBufferCompaction(t *testing.T) {
 	payload := []byte{0x0a}
 
 	for i := 0; i < numMessages-1; i++ {
-		b.put(recvMsg{buffer: mem.Copy(payload, pool)})
+		b.put(recvMsg{buffer: mem.CopyV2(payload, pool)})
 	}
 
 	// Verify no compaction occurred.
@@ -4533,7 +4533,7 @@ func (s) TestRecvBufferCompaction(t *testing.T) {
 		t.Fatalf("Got backlog length %d, want %d", got, want)
 	}
 
-	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
+	b.put(recvMsg{buffer: mem.CopyV2(payload, pool)})
 
 	// Verify that compaction occurred.
 	// The first message is in the channel.
@@ -4580,15 +4580,15 @@ func (s) TestRecvBufferCompaction(t *testing.T) {
 }
 
 func (s) TestRecvBufferErrorResetsCounters(t *testing.T) {
-	pool := mem.DefaultBufferPool()
+	pool := mem.DefaultBufferPoolV2()
 	b := &recvBuffer{}
 	b.init(pool)
 
 	payload := []byte{0x0a}
 	// Push 3 messages. First goes to channel, second and third to backlog.
-	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
-	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
-	b.put(recvMsg{buffer: mem.Copy(payload, pool)})
+	b.put(recvMsg{buffer: mem.CopyV2(payload, pool)})
+	b.put(recvMsg{buffer: mem.CopyV2(payload, pool)})
+	b.put(recvMsg{buffer: mem.CopyV2(payload, pool)})
 
 	// Check for suffix len and size.
 	if got, want := b.uncompactedSuffixLen, 2; got != want {
@@ -4641,7 +4641,7 @@ func (s) TestRecvBufferErrorResetsCounters(t *testing.T) {
 }
 
 func (s) TestRecvBufferCompactionSkippedLargeBuffer(t *testing.T) {
-	pool := mem.DefaultBufferPool()
+	pool := mem.DefaultBufferPoolV2()
 	b := &recvBuffer{}
 	b.init(pool)
 
@@ -4656,7 +4656,7 @@ func (s) TestRecvBufferCompactionSkippedLargeBuffer(t *testing.T) {
 	payload := []byte{0x0a}
 
 	for i := 0; i < numSmallMessages; i++ {
-		b.put(recvMsg{buffer: mem.Copy(payload, pool)})
+		b.put(recvMsg{buffer: mem.CopyV2(payload, pool)})
 	}
 
 	// Verify no compaction occurred and backlog length is BufferPoolingThreshold.
@@ -4667,7 +4667,7 @@ func (s) TestRecvBufferCompactionSkippedLargeBuffer(t *testing.T) {
 	// Send a large buffer. We choose a buffer size that satisfies the utilization factor check.
 	threshold := imem.BufferPoolingThreshold*(recvMsgSize-1) + recvMsgSize
 	largePayload := make([]byte, threshold)
-	b.put(recvMsg{buffer: mem.Copy(largePayload, pool)})
+	b.put(recvMsg{buffer: mem.CopyV2(largePayload, pool)})
 
 	// Verify that compaction was skipped.
 	// Backlog length should be BufferPoolingThreshold + 1.

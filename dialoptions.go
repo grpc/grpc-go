@@ -724,7 +724,7 @@ func defaultDialOptions() dialOptions {
 			WriteBufferSize:   defaultWriteBufSize,
 			SharedWriteBuffer: true,
 			UserAgent:         grpcUA,
-			BufferPool:        mem.DefaultBufferPool(),
+			BufferPool:        mem.DefaultBufferPoolV2(),
 		},
 		bs:                       internalbackoff.DefaultExponential,
 		idleTimeout:              30 * time.Minute,
@@ -806,7 +806,7 @@ func WithMaxCallAttempts(n int) DialOption {
 	})
 }
 
-func withBufferPool(bufferPool mem.BufferPool) DialOption {
+func withBufferPool(bufferPool mem.BufferPoolV2) DialOption {
 	return newFuncDialOption(func(o *dialOptions) {
 		o.copts.BufferPool = bufferPool
 	})

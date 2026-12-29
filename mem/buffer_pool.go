@@ -35,15 +35,10 @@ var uintSize = bits.UintSize // use a variable for mocking during tests.
 // uninitialized buffers. It is implemented by all the concrete pools in this
 // package and internal/mem.
 //
-// TODO: i/8790 - Embed BufferPoolV2 once it is added, and remove this interface
-// once BufferPool is removed.
+// TODO: i/8790 - Remove this interface once BufferPool is removed.
 type dualBufferPool interface {
 	BufferPool
-
-	// GetUninitialized returns a buffer with the specified length from the
-	// pool. The contents of the buffer, up to its capacity, are unspecified
-	// and may contain data from previous users of the buffer.
-	GetUninitialized(length int) *[]byte
+	BufferPoolV2
 }
 
 var (
@@ -55,8 +50,27 @@ var (
 	_ dualBufferPool = (*imem.SimpleBufferPool)(nil)
 )
 
+// BufferPoolV2 is a pool of buffers that can be shared and reused, resulting
+// in decreased memory allocation.
+type BufferPoolV2 interface {
+	// GetUninitialized returns a buffer with the specified length from the
+	// pool. The contents of the buffer, up to its capacity, are unspecified
+	// and may contain data from previous users of the buffer. Callers must
+	// write every byte that they later read or expose to others.
+	GetUninitialized(length int) *[]byte
+
+	// Put returns a buffer to the pool.
+	//
+	// The provided pointer must hold a prefix of the buffer obtained via
+	// GetUninitialized to ensure the buffer's entire capacity can be re-used.
+	Put(*[]byte)
+}
+
 // BufferPool is a pool of buffers that can be shared and reused, resulting in
 // decreased memory allocation.
+//
+// Deprecated: Use BufferPoolV2 instead. BufferPool will be removed in a
+// future release. See https://github.com/grpc/grpc-go/issues/8790.
 type BufferPool interface {
 	// Get returns a buffer with specified length from the pool.
 	Get(length int) *[]byte
@@ -92,7 +106,12 @@ var (
 		19, // 512KB
 		20, // 1MB
 	}
-	defaultBufferPool BufferPool
+	// defaultBufferPoolV2 is the current default buffer pool.
+	defaultBufferPoolV2 BufferPoolV2
+	// defaultBufferPoolV1 is defaultBufferPoolV2 as a BufferPool. It is
+	// computed when the default pool is set, so that DefaultBufferPool doesn't
+	// need to allocate an adapter on every call.
+	defaultBufferPoolV1 BufferPool
 )
 
 func init() {
@@ -100,20 +119,33 @@ func init() {
 	if err != nil {
 		panic(fmt.Sprintf("Failed to create default buffer pool: %v", err))
 	}
-	defaultBufferPool = newMaxSizeBufferPool(pool, defaultBufferPoolMaxSize)
+	setDefaultBufferPool(newMaxSizeBufferPool(pool, defaultBufferPoolMaxSize))
 
-	internal.SetDefaultBufferPool = func(pool BufferPool) {
-		defaultBufferPool = pool
-	}
+	internal.SetDefaultBufferPool = setDefaultBufferPool
 }
 
-// DefaultBufferPool returns the current default buffer pool. It is a BufferPool
-// created with NewBufferPool that uses a set of default sizes optimized for
+func setDefaultBufferPool(pool BufferPoolV2) {
+	defaultBufferPoolV2 = pool
+	defaultBufferPoolV1 = toV1(pool)
+}
+
+// DefaultBufferPoolV2 returns the current default buffer pool. Unless it was
+// replaced, it is a pool that uses a set of default sizes optimized for
 // expected workflows.
 //
 // Very large buffers may not be pooled.
+func DefaultBufferPoolV2() BufferPoolV2 {
+	return defaultBufferPoolV2
+}
+
+// DefaultBufferPool returns the current default buffer pool as a BufferPool.
+// If the default buffer pool implements only BufferPoolV2, the returned pool
+// clears the buffers it fetches from it.
+//
+// Deprecated: Use DefaultBufferPoolV2 instead. See
+// https://github.com/grpc/grpc-go/issues/8790.
 func DefaultBufferPool() BufferPool {
-	return defaultBufferPool
+	return defaultBufferPoolV1
 }
 
 // sizedBufferPool is a BufferPool implementation that is optimized for specific
@@ -180,32 +212,29 @@ func NewTieredBufferPool(poolSizes ...int) *TieredBufferPool {
 	}
 }
 
-// TieredBufferPool is a BufferPool implementation that uses multiple tiers of
-// underlying pools for different buffer sizes. It must be created using
+// TieredBufferPool is a BufferPoolV2 implementation that uses multiple tiers
+// of underlying pools for different buffer sizes. It must be created using
 // NewTieredBufferPool; the zero value is not usable.
 type TieredBufferPool struct {
 	sizedPools   []*sizedBufferPool
 	fallbackPool imem.SimpleBufferPool
 }
 
-// GetUninitialized returns a buffer with the specified length from the pool.
-// The contents of the buffer, up to its capacity, are unspecified and may
-// contain data from previous users of the buffer. Callers must write every byte
-// that they later read or expose to others.
-//
-// The returned buffer may be returned to the pool via Put.
+// GetUninitialized implements BufferPoolV2.
 func (p *TieredBufferPool) GetUninitialized(length int) *[]byte {
 	return p.getPool(length).GetUninitialized(length)
 }
 
 // Get implements BufferPool. The returned buffer's contents are zeroed.
+//
+// Deprecated: Use GetUninitialized instead, and clear the buffer if its
+// contents are read before being written. Get will be removed in a future
+// release. See https://github.com/grpc/grpc-go/issues/8790.
 func (p *TieredBufferPool) Get(length int) *[]byte {
 	return p.getPool(length).Get(length)
 }
 
-// Put implements BufferPool. The provided pointer must hold a prefix of the
-// buffer obtained from the pool via Get or GetUninitialized to ensure the
-// buffer's entire capacity can be re-used.
+// Put implements BufferPoolV2.
 func (p *TieredBufferPool) Put(buf *[]byte) {
 	p.getPool(cap(*buf)).Put(buf)
 }
@@ -285,7 +314,7 @@ func NewBinaryTieredBufferPool(powerOfTwoExponents ...uint8) (*BinaryTieredBuffe
 	}, nil
 }
 
-// BinaryTieredBufferPool is a BufferPool implementation backed by sub-pools
+// BinaryTieredBufferPool is a BufferPoolV2 implementation backed by sub-pools
 // whose buffer capacities are powers of two. It must be created using
 // NewBinaryTieredBufferPool; the zero value is not usable.
 type BinaryTieredBufferPool struct {
@@ -303,17 +332,16 @@ type BinaryTieredBufferPool struct {
 	maxPoolCap                       int // Optimization: Cache max capacity
 }
 
-// GetUninitialized returns a buffer with the specified length from the pool.
-// The contents of the buffer, up to its capacity, are unspecified and may
-// contain data from previous users of the buffer. Callers must write every byte
-// that they later read or expose to others.
-//
-// The returned buffer may be returned to the pool via Put.
+// GetUninitialized implements BufferPoolV2.
 func (p *BinaryTieredBufferPool) GetUninitialized(length int) *[]byte {
 	return p.poolForGet(length).GetUninitialized(length)
 }
 
 // Get implements BufferPool. The returned buffer's contents are zeroed.
+//
+// Deprecated: Use GetUninitialized instead, and clear the buffer if its
+// contents are read before being written. Get will be removed in a future
+// release. See https://github.com/grpc/grpc-go/issues/8790.
 func (p *BinaryTieredBufferPool) Get(length int) *[]byte {
 	return p.poolForGet(length).Get(length)
 }
@@ -342,9 +370,7 @@ func (p *BinaryTieredBufferPool) poolForGet(size int) dualBufferPool {
 	return p.sizedPools[poolIdx]
 }
 
-// Put implements BufferPool. The provided pointer must hold a prefix of the
-// buffer obtained from the pool via Get or GetUninitialized to ensure the
-// buffer's entire capacity can be re-used.
+// Put implements BufferPoolV2.
 func (p *BinaryTieredBufferPool) Put(buf *[]byte) {
 	// We pass the capacity of the buffer, and not the size of the buffer here.
 	// If we did the latter, all buffers would eventually move to the smallest
@@ -352,7 +378,7 @@ func (p *BinaryTieredBufferPool) Put(buf *[]byte) {
 	p.poolForPut(cap(*buf)).Put(buf)
 }
 
-func (p *BinaryTieredBufferPool) poolForPut(bCap int) BufferPool {
+func (p *BinaryTieredBufferPool) poolForPut(bCap int) BufferPoolV2 {
 	if bCap == 0 {
 		return NopBufferPool{}
 	}
@@ -383,22 +409,23 @@ func (p *BinaryTieredBufferPool) poolForPut(bCap int) BufferPool {
 // NopBufferPool is a buffer pool that returns new buffers without pooling.
 type NopBufferPool struct{}
 
-// GetUninitialized returns a newly allocated buffer with the specified length.
-// Since the buffer is always newly allocated, its contents are zeroed.
-//
-// The returned buffer may be passed to Put, which is a no-op.
+// GetUninitialized implements BufferPoolV2. Since the buffer is always newly
+// allocated, its contents are zeroed.
 func (NopBufferPool) GetUninitialized(length int) *[]byte {
 	b := make([]byte, length)
 	return &b
 }
 
 // Get implements BufferPool. The returned buffer's contents are zeroed.
+//
+// Deprecated: Use GetUninitialized instead. Get will be removed in a future
+// release. See https://github.com/grpc/grpc-go/issues/8790.
 func (NopBufferPool) Get(length int) *[]byte {
 	b := make([]byte, length)
 	return &b
 }
 
-// Put implements BufferPool. It is a no-op.
+// Put implements BufferPoolV2. It is a no-op.
 func (NopBufferPool) Put(*[]byte) {}
 
 // maxSizeBufferPool wraps a buffer pool and enforces a maximum buffer size that

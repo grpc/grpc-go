@@ -125,7 +125,7 @@ type http2Server struct {
 
 	// Fields below are for channelz metric collection.
 	channelz   *channelz.Socket
-	bufferPool mem.BufferPool
+	bufferPool mem.BufferPoolV2
 
 	connectionID uint64
 

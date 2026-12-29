@@ -21,6 +21,8 @@ package mem
 import (
 	"fmt"
 	"io"
+
+	"google.golang.org/grpc/internal/mem"
 )
 
 const (
@@ -96,13 +98,13 @@ func (s BufferSlice) Materialize() []byte {
 	return out
 }
 
-// MaterializeToBuffer functions like Materialize except that it writes the data
-// to a single Buffer pulled from the given BufferPool.
+// MaterializeToBufferV2 functions like Materialize except that it writes the data
+// to a single Buffer pulled from the given BufferPoolV2.
 //
 // As a special case, if the input BufferSlice only actually has one Buffer, this
 // function simply increases the refcount before returning said Buffer. Freeing this
 // buffer won't release it until the BufferSlice is itself released.
-func (s BufferSlice) MaterializeToBuffer(pool BufferPool) Buffer {
+func (s BufferSlice) MaterializeToBufferV2(pool BufferPoolV2) Buffer {
 	if len(s) == 1 {
 		s[0].Ref()
 		return s[0]
@@ -111,9 +113,18 @@ func (s BufferSlice) MaterializeToBuffer(pool BufferPool) Buffer {
 	if sLen == 0 {
 		return emptyBuffer{}
 	}
-	buf := pool.Get(sLen)
+	buf := mem.GetZeroed(pool, sLen)
 	s.CopyTo(*buf)
-	return NewBuffer(buf, pool)
+	return NewBufferV2(buf, pool)
+}
+
+// MaterializeToBuffer is like MaterializeToBufferV2, but it accepts a
+// BufferPool.
+//
+// Deprecated: Use MaterializeToBufferV2 instead. See
+// https://github.com/grpc/grpc-go/issues/8790.
+func (s BufferSlice) MaterializeToBuffer(pool BufferPool) Buffer {
+	return s.MaterializeToBufferV2(toV2(pool))
 }
 
 // Reader returns a new Reader for the input slice after taking references to
@@ -228,45 +239,53 @@ var _ io.Writer = (*writer)(nil)
 
 type writer struct {
 	buffers *BufferSlice
-	pool    BufferPool
+	pool    BufferPoolV2
 }
 
 func (w *writer) Write(p []byte) (n int, err error) {
-	b := Copy(p, w.pool)
+	b := CopyV2(p, w.pool)
 	*w.buffers = append(*w.buffers, b)
 	return b.Len(), nil
 }
 
-// NewWriter wraps the given BufferSlice and BufferPool to implement the
+// NewWriterV2 wraps the given BufferSlice and BufferPoolV2 to implement the
 // io.Writer interface. Every call to Write copies the contents of the given
 // buffer into a new Buffer pulled from the given pool and the Buffer is
 // added to the given BufferSlice.
-func NewWriter(buffers *BufferSlice, pool BufferPool) io.Writer {
+func NewWriterV2(buffers *BufferSlice, pool BufferPoolV2) io.Writer {
 	return &writer{buffers: buffers, pool: pool}
 }
 
-// ReadAll reads from r until an error or EOF and returns the data it read.
-// A successful call returns err == nil, not err == EOF. Because ReadAll is
+// NewWriter is like NewWriterV2, but it accepts a BufferPool.
+//
+// Deprecated: Use NewWriterV2 instead. See
+// https://github.com/grpc/grpc-go/issues/8790.
+func NewWriter(buffers *BufferSlice, pool BufferPool) io.Writer {
+	return NewWriterV2(buffers, toV2(pool))
+}
+
+// ReadAllV2 reads from r until an error or EOF and returns the data it read.
+// A successful call returns err == nil, not err == EOF. Because ReadAllV2 is
 // defined to read from src until EOF, it does not treat an EOF from Read
 // as an error to be reported.
 //
 // Important: A failed call returns a non-nil error and may also return
 // partially read buffers. It is the responsibility of the caller to free the
 // BufferSlice returned, or its memory will not be reused.
-func ReadAll(r io.Reader, pool BufferPool) (BufferSlice, error) {
+func ReadAllV2(r io.Reader, pool BufferPoolV2) (BufferSlice, error) {
 	var result BufferSlice
 	if wt, ok := r.(io.WriterTo); ok {
 		// This is more optimal since wt knows the size of chunks it wants to
 		// write and, hence, we can allocate buffers of an optimal size to fit
 		// them. E.g. might be a single big chunk, and we wouldn't chop it
 		// into pieces.
-		w := NewWriter(&result, pool)
+		w := NewWriterV2(&result, pool)
 		_, err := wt.WriteTo(w)
 		return result, err
 	}
 nextBuffer:
 	for {
-		buf := pool.Get(readAllBufSize)
+		buf := mem.GetZeroed(pool, readAllBufSize)
 		// We asked for 32KiB but may have been given a bigger buffer.
 		// Use all of it if that's the case.
 		*buf = (*buf)[:cap(*buf)]
@@ -280,7 +299,7 @@ nextBuffer:
 					pool.Put(buf)
 				} else {
 					*buf = (*buf)[:usedCap]
-					result = append(result, NewBuffer(buf, pool))
+					result = append(result, NewBufferV2(buf, pool))
 				}
 				if err == io.EOF {
 					err = nil
@@ -288,11 +307,19 @@ nextBuffer:
 				return result, err
 			}
 			if len(*buf) == usedCap {
-				result = append(result, NewBuffer(buf, pool))
+				result = append(result, NewBufferV2(buf, pool))
 				continue nextBuffer
 			}
 		}
 	}
+}
+
+// ReadAll is like ReadAllV2, but it accepts a BufferPool.
+//
+// Deprecated: Use ReadAllV2 instead. See
+// https://github.com/grpc/grpc-go/issues/8790.
+func ReadAll(r io.Reader, pool BufferPool) (BufferSlice, error) {
+	return ReadAllV2(r, toV2(pool))
 }
 
 // Discard skips the next n bytes, returning the number of bytes discarded.

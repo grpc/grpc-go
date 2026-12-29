@@ -65,7 +65,7 @@ func makeCompressedSlice(b *testing.B, n int) mem.BufferSlice {
 	for len(compressed) > 0 {
 		end := min(len(compressed), chunkSize)
 		chunk := append([]byte(nil), compressed[:end]...)
-		slice = append(slice, mem.NewBuffer(&chunk, mem.NopBufferPool{}))
+		slice = append(slice, mem.NewBufferV2(&chunk, mem.NopBufferPool{}))
 		compressed = compressed[end:]
 	}
 	return slice
@@ -78,7 +78,7 @@ func makeCompressedSlice(b *testing.B, n int) mem.BufferSlice {
 // decompression.
 func BenchmarkDecompress(b *testing.B) {
 	comp := encoding.GetCompressor("gzip")
-	pool := mem.DefaultBufferPool()
+	pool := mem.DefaultBufferPoolV2()
 
 	sizes := []struct {
 		name string
@@ -104,7 +104,7 @@ func BenchmarkDecompress(b *testing.B) {
 				if err != nil {
 					b.Fatalf("Decompress failed: %v", err)
 				}
-				out, err := mem.ReadAll(dcReader, pool)
+				out, err := mem.ReadAllV2(dcReader, pool)
 				if err != nil {
 					b.Fatalf("ReadAll failed: %v", err)
 				}

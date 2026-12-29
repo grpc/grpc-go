@@ -418,7 +418,7 @@ type framer struct {
 	headerBuf []byte // cached slice for framer headers to reduce heap allocs.
 	reader    io.Reader
 	dataFrame parsedDataFrame // Cached data frame to avoid heap allocations.
-	pool      mem.BufferPool
+	pool      mem.BufferPoolV2
 	errDetail error
 }
 
@@ -436,7 +436,7 @@ func bufferedReader(r io.Reader, bufSize int) io.Reader {
 	return bufio.NewReaderSize(r, bufSize)
 }
 
-func newFramer(conn io.ReadWriter, writeBufferSize, readBufferSize int, sharedWriteBuffer bool, maxHeaderListSize uint32, memPool mem.BufferPool) *framer {
+func newFramer(conn io.ReadWriter, writeBufferSize, readBufferSize int, sharedWriteBuffer bool, maxHeaderListSize uint32, memPool mem.BufferPoolV2) *framer {
 	if writeBufferSize < 0 {
 		writeBufferSize = 0
 	}
@@ -540,14 +540,14 @@ func (f *framer) readDataFrame(fh http2.FrameHeader) (err error) {
 		return http2.ConnectionError(http2.ErrCodeProtocol)
 	}
 	// Converting a *[]byte to a mem.SliceBuffer incurs a heap allocation. This
-	// conversion is performed by mem.NewBuffer. To avoid the extra allocation
+	// conversion is performed by mem.NewBufferV2. To avoid the extra allocation
 	// a []byte is allocated directly if required and cast to a mem.SliceBuffer.
 	var buf []byte
 	// poolHandle is the pointer returned by the buffer pool (if it's used.).
 	var poolHandle *[]byte
 	useBufferPool := !mem.IsBelowBufferPoolingThreshold(int(fh.Length))
 	if useBufferPool {
-		poolHandle = f.pool.Get(int(fh.Length))
+		poolHandle = imem.GetZeroed(f.pool, int(fh.Length))
 		buf = *poolHandle
 		defer func() {
 			if err != nil {
@@ -590,7 +590,7 @@ func (f *framer) readDataFrame(fh http2.FrameHeader) (err error) {
 	if useBufferPool {
 		// Update the handle to point to the (potentially re-sliced) buf.
 		*poolHandle = buf
-		f.dataFrame.data = mem.NewBuffer(poolHandle, f.pool)
+		f.dataFrame.data = mem.NewBufferV2(poolHandle, f.pool)
 	} else {
 		f.dataFrame.data = mem.SliceBuffer(buf)
 	}

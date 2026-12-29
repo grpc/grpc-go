@@ -42,6 +42,37 @@ func init() {
 	}
 }
 
+// bufferPoolV2 is a copy of the public mem.BufferPoolV2 interface used to
+// avoid circular dependencies.
+type bufferPoolV2 interface {
+	// GetUninitialized returns a buffer with the specified length from the
+	// pool. The contents of the buffer, up to its capacity, are unspecified
+	// and may contain data from previous users of the buffer.
+	GetUninitialized(length int) *[]byte
+
+	// Put returns a buffer to the pool.
+	//
+	// The provided pointer must hold a prefix of the buffer obtained via
+	// GetUninitialized to ensure the buffer's entire capacity can be re-used.
+	Put(*[]byte)
+}
+
+// GetZeroed returns a buffer of the given length from the pool, with its
+// contents cleared up to its capacity.
+func GetZeroed(pool bufferPoolV2, length int) *[]byte {
+	// Pools that also have a Get method (the pools in gRPC and adapted V1
+	// pools) are asked for a cleared buffer directly. They can skip clearing
+	// newly allocated buffers.
+	if p, ok := pool.(interface{ Get(int) *[]byte }); ok {
+		return p.Get(length)
+	}
+	// A pool that implements only GetUninitialized can't tell us whether the
+	// buffer is newly allocated, so a new buffer is cleared a second time.
+	buf := pool.GetUninitialized(length)
+	clear((*buf)[:cap(*buf)])
+	return buf
+}
+
 // SimpleBufferPool is an implementation of the mem.BufferPool interface that
 // attempts to pool buffers with a sync.Pool. When Get is invoked, it tries to
 // acquire a buffer from the pool but if that buffer is too small, it returns it

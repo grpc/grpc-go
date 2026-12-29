@@ -763,7 +763,7 @@ type parser struct {
 	header [5]byte
 
 	// bufferPool is the pool of shared receive buffers.
-	bufferPool mem.BufferPool
+	bufferPool mem.BufferPoolV2
 }
 
 // recvMsg reads a complete gRPC message from the stream.
@@ -829,12 +829,12 @@ func encode(c baseCodec, msg any) (mem.BufferSlice, error) {
 // indicating no compression was done.
 //
 // TODO(dfawley): eliminate cp parameter by wrapping Compressor in an encoding.Compressor.
-func compress(in mem.BufferSlice, cp Compressor, compressor encoding.Compressor, pool mem.BufferPool) (mem.BufferSlice, payloadFormat, error) {
+func compress(in mem.BufferSlice, cp Compressor, compressor encoding.Compressor, pool mem.BufferPoolV2) (mem.BufferSlice, payloadFormat, error) {
 	if (compressor == nil && cp == nil) || in.Len() == 0 {
 		return nil, compressionNone, nil
 	}
 	var out mem.BufferSlice
-	w := mem.NewWriter(&out, pool)
+	w := mem.NewWriterV2(&out, pool)
 	wrapErr := func(err error) error {
 		out.Free()
 		return status.Errorf(codes.Internal, "grpc: error while compressing: %v", err.Error())
@@ -857,7 +857,7 @@ func compress(in mem.BufferSlice, cp Compressor, compressor encoding.Compressor,
 		// there is no way around this with the old Compressor API. At least it attempts
 		// to return the buffer to the provider, in the hopes it can be reused (maybe
 		// even by a subsequent call to this very function).
-		buf := in.MaterializeToBuffer(pool)
+		buf := in.MaterializeToBufferV2(pool)
 		defer buf.Free()
 		if err := cp.Do(w, buf.ReadOnlyData()); err != nil {
 			return nil, compressionNone, wrapErr(err)
@@ -980,7 +980,7 @@ func recvAndDecompress(p *parser, s recvCompressor, dc Decompressor, maxReceiveM
 // an error if this limit is exceeded. On success, it returns the decompressed
 // data. Otherwise, it returns an error if decompression fails or the data
 // exceeds the size limit.
-func decompress(compressor encoding.Compressor, d mem.BufferSlice, dc Decompressor, maxReceiveMessageSize int, pool mem.BufferPool) (mem.BufferSlice, error) {
+func decompress(compressor encoding.Compressor, d mem.BufferSlice, dc Decompressor, maxReceiveMessageSize int, pool mem.BufferPoolV2) (mem.BufferSlice, error) {
 	if dc != nil {
 		r := d.Reader()
 		// For the built-in gzip decompressor, bound the decompressed output
@@ -1024,7 +1024,7 @@ func decompress(compressor encoding.Compressor, d mem.BufferSlice, dc Decompress
 		if limit := int64(maxReceiveMessageSize); limit < math.MaxInt64 {
 			dcReader = io.LimitReader(dcReader, limit+1)
 		}
-		out, err := mem.ReadAll(dcReader, pool)
+		out, err := mem.ReadAllV2(dcReader, pool)
 		if err != nil {
 			r.Close() // ensure buffers are reused
 			out.Free()
