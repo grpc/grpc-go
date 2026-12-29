@@ -31,19 +31,58 @@ func TestHeaderMatcherConstructorsLowercaseKeys(t *testing.T) {
 		matcher HeaderMatcher
 		md      metadata.MD
 	}{
-		{name: "exact", matcher: NewHeaderExactMatcher("X-Test", "value", false), md: metadata.Pairs("x-test", "value")},
-		{name: "regex", matcher: NewHeaderRegexMatcher("X-Test", regexp.MustCompile("value"), false), md: metadata.Pairs("x-test", "value")},
-		{name: "range", matcher: NewHeaderRangeMatcher("X-Test", 1, 10, false), md: metadata.Pairs("x-test", "5")},
-		{name: "present", matcher: NewHeaderPresentMatcher("X-Test", true, false), md: metadata.Pairs("x-test", "value")},
-		{name: "prefix", matcher: NewHeaderPrefixMatcher("X-Test", "val", false), md: metadata.Pairs("x-test", "value")},
-		{name: "suffix", matcher: NewHeaderSuffixMatcher("X-Test", "lue", false), md: metadata.Pairs("x-test", "value")},
-		{name: "contains", matcher: NewHeaderContainsMatcher("X-Test", "alu", false), md: metadata.Pairs("x-test", "value")},
-		{name: "string", matcher: NewHeaderStringMatcher("X-Test", NewExactStringMatcher("value", false), false), md: metadata.Pairs("x-test", "value")},
+		{name: "exact", matcher: NewHeaderExactMatcher("X-Test", "value", HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
+		{name: "regex", matcher: NewHeaderRegexMatcher("X-Test", regexp.MustCompile("value"), HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
+		{name: "range", matcher: NewHeaderRangeMatcher("X-Test", 1, 10, HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "5")},
+		{name: "present", matcher: NewHeaderPresentMatcher("X-Test", true, HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
+		{name: "prefix", matcher: NewHeaderPrefixMatcher("X-Test", "val", HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
+		{name: "suffix", matcher: NewHeaderSuffixMatcher("X-Test", "lue", HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
+		{name: "contains", matcher: NewHeaderContainsMatcher("X-Test", "alu", HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
+		{name: "string", matcher: NewHeaderStringMatcher("X-Test", NewExactStringMatcher("value", false), HeaderMatcherOptions{}), md: metadata.Pairs("x-test", "value")},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			if !test.matcher.Match(test.md) {
 				t.Errorf("matcher with mixed-case key did not match lowercase metadata: %v", test.matcher)
+			}
+		})
+	}
+}
+
+// Tests that a missing header never matches a value matcher, even if the match is
+// inverted, unless it is treated as empty.
+func TestHeaderMatcherMissingHeader(t *testing.T) {
+	md := metadata.Pairs("other", "value")
+	re := regexp.MustCompile("^value$")
+	sm := NewExactStringMatcher("value", false)
+
+	for _, tc := range []struct {
+		name string
+		opts HeaderMatcherOptions
+	}{
+		{name: "default"},
+		{name: "invert", opts: HeaderMatcherOptions{Invert: true}},
+		{name: "treat_missing_as_empty", opts: HeaderMatcherOptions{TreatMissingAsEmpty: true}},
+		{name: "invert_and_treat_missing_as_empty", opts: HeaderMatcherOptions{Invert: true, TreatMissingAsEmpty: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.opts.Invert && tc.opts.TreatMissingAsEmpty
+			matchers := []struct {
+				name    string
+				matcher HeaderMatcher
+			}{
+				{name: "exact", matcher: NewHeaderExactMatcher("th", "value", tc.opts)},
+				{name: "regex", matcher: NewHeaderRegexMatcher("th", re, tc.opts)},
+				{name: "range", matcher: NewHeaderRangeMatcher("th", 0, 10, tc.opts)},
+				{name: "prefix", matcher: NewHeaderPrefixMatcher("th", "val", tc.opts)},
+				{name: "suffix", matcher: NewHeaderSuffixMatcher("th", "lue", tc.opts)},
+				{name: "contains", matcher: NewHeaderContainsMatcher("th", "alu", tc.opts)},
+				{name: "string", matcher: NewHeaderStringMatcher("th", sm, tc.opts)},
+			}
+			for _, m := range matchers {
+				if got := m.matcher.Match(md); got != want {
+					t.Errorf("%s.Match(%v) with options %+v = %v, want %v", m.name, md, tc.opts, got, want)
+				}
 			}
 		})
 	}
@@ -113,7 +152,7 @@ func TestHeaderExactMatcherMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hem := NewHeaderExactMatcher(tt.key, tt.exact, tt.invert)
+			hem := NewHeaderExactMatcher(tt.key, tt.exact, HeaderMatcherOptions{Invert: tt.invert})
 			if got := hem.Match(tt.md); got != tt.want {
 				t.Errorf("match() = %v, want %v", got, tt.want)
 			}
@@ -198,7 +237,7 @@ func TestHeaderRegexMatcherMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hrm := NewHeaderRegexMatcher(tt.key, regexp.MustCompile(tt.regexStr), tt.invert)
+			hrm := NewHeaderRegexMatcher(tt.key, regexp.MustCompile(tt.regexStr), HeaderMatcherOptions{Invert: tt.invert})
 			if got := hrm.Match(tt.md); got != tt.want {
 				t.Errorf("match() = %v, want %v", got, tt.want)
 			}
@@ -270,7 +309,7 @@ func TestHeaderRangeMatcherMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hrm := NewHeaderRangeMatcher(tt.key, tt.start, tt.end, tt.invert)
+			hrm := NewHeaderRangeMatcher(tt.key, tt.start, tt.end, HeaderMatcherOptions{Invert: tt.invert})
 			if got := hrm.Match(tt.md); got != tt.want {
 				t.Errorf("match() = %v, want %v", got, tt.want)
 			}
@@ -371,7 +410,7 @@ func TestHeaderPresentMatcherMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hpm := NewHeaderPresentMatcher(tt.key, tt.present, tt.invert)
+			hpm := NewHeaderPresentMatcher(tt.key, tt.present, HeaderMatcherOptions{Invert: tt.invert})
 			if got := hpm.Match(tt.md); got != tt.want {
 				t.Errorf("match() = %v, want %v", got, tt.want)
 			}
@@ -442,7 +481,7 @@ func TestHeaderPrefixMatcherMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hpm := NewHeaderPrefixMatcher(tt.key, tt.prefix, tt.invert)
+			hpm := NewHeaderPrefixMatcher(tt.key, tt.prefix, HeaderMatcherOptions{Invert: tt.invert})
 			if got := hpm.Match(tt.md); got != tt.want {
 				t.Errorf("match() = %v, want %v", got, tt.want)
 			}
@@ -513,7 +552,7 @@ func TestHeaderSuffixMatcherMatch(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			hsm := NewHeaderSuffixMatcher(tt.key, tt.suffix, tt.invert)
+			hsm := NewHeaderSuffixMatcher(tt.key, tt.suffix, HeaderMatcherOptions{Invert: tt.invert})
 			if got := hsm.Match(tt.md); got != tt.want {
 				t.Errorf("match() = %v, want %v", got, tt.want)
 			}
@@ -593,7 +632,7 @@ func TestHeaderStringMatch(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			hsm := NewHeaderStringMatcher(test.key, test.sm, test.invert)
+			hsm := NewHeaderStringMatcher(test.key, test.sm, HeaderMatcherOptions{Invert: test.invert})
 			if got := hsm.Match(test.md); got != test.want {
 				t.Errorf("match() = %v, want %v", got, test.want)
 			}

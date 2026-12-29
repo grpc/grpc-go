@@ -48,6 +48,90 @@ func (s) TestFromProto(t *testing.T) {
 		wantErr      string
 	}{
 		{
+			name: "missing_header_inverted_exact_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                 "X-Test",
+				HeaderMatchSpecifier: &v3routepb.HeaderMatcher_ExactMatch{ExactMatch: "value"},
+				InvertMatch:          true,
+			},
+			md: metadata.Pairs("x-other", "value"),
+		},
+		{
+			name: "missing_header_as_empty_inverted_exact_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_ExactMatch{ExactMatch: "value"},
+				InvertMatch:               true,
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md:        metadata.Pairs("x-other", "value"),
+			wantMatch: true,
+		},
+		{
+			name: "present_header_as_empty_inverted_exact_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_ExactMatch{ExactMatch: "value"},
+				InvertMatch:               true,
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md: metadata.Pairs("x-test", "value"),
+		},
+		{
+			name: "missing_header_as_empty_safe_regex_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name: "X-Test",
+				HeaderMatchSpecifier: &v3routepb.HeaderMatcher_SafeRegexMatch{
+					SafeRegexMatch: &v3matcherpb.RegexMatcher{Regex: "^$"},
+				},
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md:        metadata.MD{},
+			wantMatch: true,
+		},
+		{
+			name: "missing_header_as_empty_inverted_range_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name: "X-Test",
+				HeaderMatchSpecifier: &v3routepb.HeaderMatcher_RangeMatch{
+					RangeMatch: &v3typepb.Int64Range{Start: 0, End: 10},
+				},
+				InvertMatch:               true,
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md:        metadata.MD{},
+			wantMatch: true,
+		},
+		{
+			name: "missing_header_as_empty_present_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md:        metadata.MD{},
+			wantMatch: true,
+		},
+		{
+			name: "missing_header_as_empty_inverted_present_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: true},
+				InvertMatch:               true,
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md: metadata.MD{},
+		},
+		{
+			name: "missing_header_as_empty_absent_match",
+			matcherProto: &v3routepb.HeaderMatcher{
+				Name:                      "X-Test",
+				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_PresentMatch{PresentMatch: false},
+				TreatMissingHeaderAsEmpty: true,
+			},
+			md: metadata.MD{},
+		},
+		{
 			name: "exact_match",
 			matcherProto: &v3routepb.HeaderMatcher{
 				Name:                 "X-Test",
@@ -166,13 +250,14 @@ func (s) TestFromProto(t *testing.T) {
 			wantMatch: true,
 		},
 		{
-			name: "treat_missing_header_as_empty_unsupported",
+			name: "missing_header_as_empty_empty_exact_match",
 			matcherProto: &v3routepb.HeaderMatcher{
 				Name:                      "X-Test",
 				HeaderMatchSpecifier:      &v3routepb.HeaderMatcher_ExactMatch{},
 				TreatMissingHeaderAsEmpty: true,
 			},
-			md: metadata.Pairs("other", "value"),
+			md:        metadata.Pairs("other", "value"),
+			wantMatch: true,
 		},
 		{
 			name: "empty_exact_match_accepted",

@@ -39,10 +39,13 @@ func FromProto(matcherProto *v3routepb.HeaderMatcher) (matcher.HeaderMatcher, er
 	}
 
 	name := matcherProto.GetName()
-	invert := matcherProto.GetInvertMatch()
+	opts := matcher.HeaderMatcherOptions{
+		Invert:              matcherProto.GetInvertMatch(),
+		TreatMissingAsEmpty: matcherProto.GetTreatMissingHeaderAsEmpty(),
+	}
 	switch m := matcherProto.GetHeaderMatchSpecifier().(type) {
 	case *v3routepb.HeaderMatcher_ExactMatch:
-		return matcher.NewHeaderExactMatcher(name, m.ExactMatch, invert), nil
+		return matcher.NewHeaderExactMatcher(name, m.ExactMatch, opts), nil
 	case *v3routepb.HeaderMatcher_SafeRegexMatch:
 		if m.SafeRegexMatch == nil {
 			return nil, errors.New("safe regex header matcher is nil")
@@ -51,29 +54,29 @@ func FromProto(matcherProto *v3routepb.HeaderMatcher) (matcher.HeaderMatcher, er
 		if err != nil {
 			return nil, fmt.Errorf("safe regex header matcher %q is invalid: %v", m.SafeRegexMatch.GetRegex(), err)
 		}
-		return matcher.NewHeaderRegexMatcher(name, re, invert), nil
+		return matcher.NewHeaderRegexMatcher(name, re, opts), nil
 	case *v3routepb.HeaderMatcher_RangeMatch:
 		if m.RangeMatch == nil {
 			return nil, errors.New("range header matcher is nil")
 		}
-		return matcher.NewHeaderRangeMatcher(name, m.RangeMatch.GetStart(), m.RangeMatch.GetEnd(), invert), nil
+		return matcher.NewHeaderRangeMatcher(name, m.RangeMatch.GetStart(), m.RangeMatch.GetEnd(), opts), nil
 	case *v3routepb.HeaderMatcher_PresentMatch:
-		return matcher.NewHeaderPresentMatcher(name, m.PresentMatch, invert), nil
+		return matcher.NewHeaderPresentMatcher(name, m.PresentMatch, opts), nil
 	case *v3routepb.HeaderMatcher_PrefixMatch:
 		if m.PrefixMatch == "" {
 			return nil, errors.New("empty prefix is not allowed in HeaderMatcher")
 		}
-		return matcher.NewHeaderPrefixMatcher(name, m.PrefixMatch, invert), nil
+		return matcher.NewHeaderPrefixMatcher(name, m.PrefixMatch, opts), nil
 	case *v3routepb.HeaderMatcher_SuffixMatch:
 		if m.SuffixMatch == "" {
 			return nil, errors.New("empty suffix is not allowed in HeaderMatcher")
 		}
-		return matcher.NewHeaderSuffixMatcher(name, m.SuffixMatch, invert), nil
+		return matcher.NewHeaderSuffixMatcher(name, m.SuffixMatch, opts), nil
 	case *v3routepb.HeaderMatcher_ContainsMatch:
 		if m.ContainsMatch == "" {
 			return nil, errors.New("empty contains is not allowed in HeaderMatcher")
 		}
-		return matcher.NewHeaderContainsMatcher(name, m.ContainsMatch, invert), nil
+		return matcher.NewHeaderContainsMatcher(name, m.ContainsMatch, opts), nil
 	case *v3routepb.HeaderMatcher_StringMatch:
 		if m.StringMatch == nil {
 			return nil, errors.New("string header matcher is nil")
@@ -82,7 +85,7 @@ func FromProto(matcherProto *v3routepb.HeaderMatcher) (matcher.HeaderMatcher, er
 		if err != nil {
 			return nil, fmt.Errorf("string header matcher is invalid: %v", err)
 		}
-		return matcher.NewHeaderStringMatcher(name, sm, invert), nil
+		return matcher.NewHeaderStringMatcher(name, sm, opts), nil
 	default:
 		return nil, errors.New("header matcher type is not set")
 	}
