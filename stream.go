@@ -907,13 +907,50 @@ func (a *csAttempt) shouldRetry(err error) (bool, error) {
 	}
 }
 
-// Returns nil if a retry was performed and succeeded; error otherwise.
+func (cs *clientStream) waitForReplayDone(done <-chan struct{}) error {
+	// The cancellation handler needs cs.mu to finish the attempt.
+	select {
+	case <-done:
+	case <-cs.ctx.Done():
+		// Use the transport status if it is already available.
+		select {
+		case <-done:
+		default:
+			return toRPCErr(cs.ctx.Err())
+		}
+	}
+	return nil
+}
+
+// retryLocked retries a failed attempt. A nil return lets withRetry resume
+// the original operation on the current attempt.
 func (cs *clientStream) retryLocked(attempt *csAttempt, lastErr error) error {
+	// withRetry handles successful EOF. An initial EOF here comes from a failed send.
+	sending := lastErr == io.EOF
 	for {
+		var writeStatus error
+		if lastErr == io.EOF && attempt.transportStream != nil {
+			// A replayed write can fail before the stream has published its status.
+			if err := cs.waitForReplayDone(attempt.transportStream.Done()); err != nil {
+				return err
+			}
+			writeStatus = attempt.transportStream.Status().Err()
+			if writeStatus == nil {
+				// The server completed the RPC before reading the whole request.
+				// Commit the attempt so the caller can read its response.
+				cs.commitAttemptLocked()
+				return nil
+			}
+			lastErr = writeStatus
+		}
 		attempt.finish(toRPCErr(lastErr))
 		isTransparent, err := attempt.shouldRetry(lastErr)
 		if err != nil {
 			cs.commitAttemptLocked()
+			if sending && err == writeStatus {
+				// Let RecvMsg report the status of the failed send.
+				return io.EOF
+			}
 			return err
 		}
 		cs.firstAttempt = false
