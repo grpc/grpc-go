@@ -452,6 +452,9 @@ func securityConfigFromCommonTLSContextWithDeprecatedFields(common *v3tlspb.Comm
 		combined := common.GetCombinedValidationContext()
 		var matchers []matcher.StringMatcher
 		if def := combined.GetDefaultValidationContext(); def != nil {
+			if err := checkUnsupportedValidationContextFields(common, def); err != nil {
+				return nil, err
+			}
 			for _, m := range def.GetMatchSubjectAltNames() {
 				matcher, err := matcher.StringMatcherFromProto(m)
 				if err != nil {
@@ -569,22 +572,8 @@ func securityConfigFromCommonTLSContextUsingNewFields(common *v3tlspb.CommonTlsC
 		}
 	}
 
-	// The following fields are ignored:
-	// - trusted_ca
-	// - watched_directory
-	// - allow_expired_certificate
-	// - trust_chain_verification
-	switch {
-	case len(validationCtx.GetVerifyCertificateSpki()) != 0:
-		return nil, fmt.Errorf("unsupported verify_certificate_spki field in CommonTlsContext message: %+v", common)
-	case len(validationCtx.GetVerifyCertificateHash()) != 0:
-		return nil, fmt.Errorf("unsupported verify_certificate_hash field in CommonTlsContext message: %+v", common)
-	case validationCtx.GetRequireSignedCertificateTimestamp().GetValue():
-		return nil, fmt.Errorf("unsupported require_signed_certificate_timestamp field in CommonTlsContext message: %+v", common)
-	case validationCtx.GetCrl() != nil:
-		return nil, fmt.Errorf("unsupported crl field in CommonTlsContext message: %+v", common)
-	case validationCtx.GetCustomValidatorConfig() != nil:
-		return nil, fmt.Errorf("unsupported custom_validator_config field in CommonTlsContext message: %+v", common)
+	if err := checkUnsupportedValidationContextFields(common, validationCtx); err != nil {
+		return nil, err
 	}
 
 	if rootProvider := validationCtx.GetCaCertificateProviderInstance(); rootProvider != nil {
@@ -612,6 +601,36 @@ func securityConfigFromCommonTLSContextUsingNewFields(common *v3tlspb.CommonTlsC
 	}
 	sc.SubjectAltNameMatchers = matchers
 	return sc, nil
+}
+
+// checkUnsupportedValidationContextFields returns an error if validationCtx,
+// which is part of common, contains a field that gRPC doesn't support and that
+// can't be ignored because it restricts which peer certificates are accepted,
+// as specified in gRFC A29.
+//
+// The following fields are ignored:
+//   - trusted_ca
+//   - watched_directory
+//   - allow_expired_certificate
+//   - trust_chain_verification
+func checkUnsupportedValidationContextFields(common *v3tlspb.CommonTlsContext, validationCtx *v3tlspb.CertificateValidationContext) error {
+	switch {
+	case len(validationCtx.GetVerifyCertificateSpki()) != 0:
+		return fmt.Errorf("unsupported verify_certificate_spki field in CommonTlsContext message: %+v", common)
+	case len(validationCtx.GetVerifyCertificateHash()) != 0:
+		return fmt.Errorf("unsupported verify_certificate_hash field in CommonTlsContext message: %+v", common)
+	case validationCtx.GetRequireSignedCertificateTimestamp().GetValue():
+		return fmt.Errorf("unsupported require_signed_certificate_timestamp field in CommonTlsContext message: %+v", common)
+	case validationCtx.GetCrl() != nil:
+		return fmt.Errorf("unsupported crl field in CommonTlsContext message: %+v", common)
+	case validationCtx.GetCustomValidatorConfig() != nil:
+		return fmt.Errorf("unsupported custom_validator_config field in CommonTlsContext message: %+v", common)
+	case len(validationCtx.GetMatchTypedSubjectAltNames()) != 0 && len(validationCtx.GetMatchSubjectAltNames()) == 0:
+		// Envoy has deprecated match_subject_alt_names in favor of this field.
+		// If the control plane sets both, the deprecated one is used.
+		return fmt.Errorf("unsupported match_typed_subject_alt_names field, without match_subject_alt_names, in CommonTlsContext message: %+v", common)
+	}
+	return nil
 }
 
 // circuitBreakersFromCluster extracts the circuit breakers configuration from
