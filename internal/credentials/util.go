@@ -20,9 +20,15 @@ package credentials
 
 import (
 	"crypto/tls"
+	"fmt"
+
+	"google.golang.org/grpc/internal/envconfig"
 )
 
-const alpnProtoStrH2 = "h2"
+const (
+	alpnProtoStrH2         = "h2"
+	alpnFailureHelpMessage = "If you upgraded from a grpc-go version earlier than 1.67, your TLS connections may have stopped working due to ALPN enforcement. For more details, see: https://github.com/grpc/grpc-go/issues/434"
+)
 
 // AppendH2ToNextProtos appends h2 to next protos.
 func AppendH2ToNextProtos(ps []string) []string {
@@ -34,6 +40,16 @@ func AppendH2ToNextProtos(ps []string) []string {
 	ret := make([]string, 0, len(ps)+1)
 	ret = append(ret, ps...)
 	return append(ret, alpnProtoStrH2)
+}
+
+// CheckALPN returns an error if no application protocol was negotiated in the
+// TLS handshake, unless ALPN enforcement is disabled. ALPN is a requirement for
+// using HTTP/2 over TLS.
+func CheckALPN(cs tls.ConnectionState) error {
+	if cs.NegotiatedProtocol == "" && envconfig.EnforceALPNEnabled {
+		return fmt.Errorf("credentials: cannot check peer: missing selected ALPN property. %s", alpnFailureHelpMessage)
+	}
+	return nil
 }
 
 // CloneTLSConfig returns a shallow clone of the exported

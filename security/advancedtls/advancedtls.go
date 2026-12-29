@@ -476,13 +476,18 @@ func (c *advancedTLSCreds) ClientHandshake(ctx context.Context, authority string
 		conn.Close()
 		return nil, nil, ctx.Err()
 	}
+	cs := conn.ConnectionState()
+	if err := credinternal.CheckALPN(cs); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
 	info := credentials.TLSInfo{
-		State: conn.ConnectionState(),
+		State: cs,
 		CommonAuthInfo: credentials.CommonAuthInfo{
 			SecurityLevel: credentials.PrivacyAndIntegrity,
 		},
 	}
-	info.SPIFFEID = credinternal.SPIFFEIDFromState(conn.ConnectionState())
+	info.SPIFFEID = credinternal.SPIFFEIDFromState(cs)
 	info.State.VerifiedChains = peerVerifiedChains
 	return credinternal.WrapSyscallConn(rawConn, conn), info, nil
 }
@@ -496,13 +501,18 @@ func (c *advancedTLSCreds) ServerHandshake(rawConn net.Conn) (net.Conn, credenti
 		conn.Close()
 		return nil, nil, err
 	}
+	cs := conn.ConnectionState()
+	if err := credinternal.CheckALPN(cs); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
 	info := credentials.TLSInfo{
-		State: conn.ConnectionState(),
+		State: cs,
 		CommonAuthInfo: credentials.CommonAuthInfo{
 			SecurityLevel: credentials.PrivacyAndIntegrity,
 		},
 	}
-	info.SPIFFEID = credinternal.SPIFFEIDFromState(conn.ConnectionState())
+	info.SPIFFEID = credinternal.SPIFFEIDFromState(cs)
 	info.State.VerifiedChains = peerVerifiedChains
 	return credinternal.WrapSyscallConn(rawConn, conn), info, nil
 }
