@@ -65,6 +65,9 @@ func (Tester) Setup(t *testing.T) {
 
 // Teardown performs a leak check.
 func (Tester) Teardown(t *testing.T) {
+	// Always detach the logger target, including when a leak check fails and an
+	// early return below skips the remaining checks.
+	defer tLogr.endTest(t)
 	leakcheck.CheckTrackingBufferPool()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -80,7 +83,6 @@ func (Tester) Teardown(t *testing.T) {
 	if atomic.LoadUint32(&lcFailed) == 1 {
 		return
 	}
-	tLogr.endTest(t)
 }
 
 // Interface defines Tester's methods for use in this package.

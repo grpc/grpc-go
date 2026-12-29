@@ -107,6 +107,12 @@ func getCallingPrefix(depth int) (string, error) {
 func (tl *tLogger) log(ltype logType, depth int, format string, args ...any) {
 	tl.mu.Lock()
 	defer tl.mu.Unlock()
+	// Logging can happen from background goroutines after a test has completed.
+	// Once endTest clears t, discard those late messages instead of calling into
+	// testing.T after the test runner has marked it done.
+	if tl.t == nil {
+		return
+	}
 	prefix, err := getCallingPrefix(callingFrame + depth)
 	if err != nil {
 		tl.t.Error(err)
@@ -214,6 +220,9 @@ func (tl *tLogger) endTest(t *testing.T) {
 	}
 	tl.logs[errorLog] = map[*regexp.Regexp]int{}
 	tl.logs[warningLog] = map[*regexp.Regexp]int{}
+	// Prevent late logs from retaining or using a testing.T after this test's
+	// cleanup has completed. The mutex also serializes this with log().
+	tl.t = nil
 }
 
 // expected determines if the log string of the particular type is protected or
