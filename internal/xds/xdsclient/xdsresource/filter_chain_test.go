@@ -33,6 +33,7 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	v3xdsmatcherpb "github.com/cncf/xds/go/xds/type/matcher/v3"
 	v3corepb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	v3listenerpb "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	v3httppb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
@@ -190,6 +191,37 @@ func (s) TestUnmarshalListener_ServerSide_FilterChains_FailureCases(t *testing.T
 				},
 			},
 			wantErr: `failed to parse source prefix ranges: length 50 is invalid for "10.1.1.0" (max 32)`,
+		},
+		{
+			desc: "unsupported direct source prefix ranges",
+			lis: &v3listenerpb.Listener{
+				Name:    "test-listener",
+				Address: localSocketAddress,
+				FilterChains: []*v3listenerpb.FilterChain{
+					{
+						FilterChainMatch: &v3listenerpb.FilterChainMatch{DirectSourcePrefixRanges: []*v3corepb.CidrRange{cidrRangeFromAddressAndPrefixLen("10.1.1.0", 24)}},
+						Name:             "test-filter-chain",
+						Filters:          emptyValidNetworkFilters(t),
+					},
+				},
+				DefaultFilterChain: &v3listenerpb.FilterChain{Filters: emptyValidNetworkFilters(t)},
+			},
+			wantErr: `unsupported field 'direct_source_prefix_ranges' contains 1 entries in filter chain "test-filter-chain"`,
+		},
+		{
+			desc: "unsupported filter chain matcher",
+			lis: &v3listenerpb.Listener{
+				Name:               "test-listener",
+				Address:            localSocketAddress,
+				FilterChainMatcher: &v3xdsmatcherpb.Matcher{},
+				FilterChains: []*v3listenerpb.FilterChain{
+					{
+						Name:    "test-filter-chain",
+						Filters: emptyValidNetworkFilters(t),
+					},
+				},
+			},
+			wantErr: "unsupported field 'filter_chain_matcher' is present",
 		},
 	}
 
