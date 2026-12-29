@@ -798,10 +798,10 @@ func WithIdleTimeout(d time.Duration) DialOption {
 //
 // A value of 5 will be used if this dial option is not set or n < 2.
 func WithMaxCallAttempts(n int) DialOption {
+	if n < 2 {
+		n = defaultMaxCallAttempts
+	}
 	return newFuncDialOption(func(o *dialOptions) {
-		if n < 2 {
-			n = defaultMaxCallAttempts
-		}
 		o.maxCallAttempts = n
 	})
 }
