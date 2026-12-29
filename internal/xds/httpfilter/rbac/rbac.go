@@ -56,6 +56,13 @@ func (builder) TypeURLs() []string {
 
 // Parsing is the same for the base config and the override config.
 func parseConfig(rbacCfg *rpb.RBAC) (httpfilter.FilterConfig, error) {
+	// gRPC supports only the rules field. The matcher field is another way to
+	// specify the policy to enforce. If only that field is set, ignoring it
+	// would let all RPCs through.
+	if rbacCfg.GetMatcher() != nil && rbacCfg.GetRules() == nil {
+		return nil, errors.New("rbac: RBAC.matcher is set without RBAC.rules, which is not supported")
+	}
+
 	// All the validation logic described in A41.
 	for _, policy := range rbacCfg.GetRules().GetPolicies() {
 		// "Policy.condition and Policy.checked_condition must cause a

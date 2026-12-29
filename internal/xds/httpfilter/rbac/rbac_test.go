@@ -22,7 +22,10 @@ import (
 	"testing"
 
 	"google.golang.org/grpc/internal/grpctest"
+	"google.golang.org/grpc/internal/testutils"
+	"google.golang.org/grpc/internal/xds/httpfilter"
 
+	v3xdsmatcherpb "github.com/cncf/xds/go/xds/type/matcher/v3"
 	v3rbacpb "github.com/envoyproxy/go-control-plane/envoy/config/rbac/v3"
 	v3routepb "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	rpb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/rbac/v3"
@@ -179,6 +182,54 @@ func (s) TestHeaderMatcherValidationIsCaseInsensitive(t *testing.T) {
 			}
 			if _, err := parseConfig(rbacConfig(anyPermission, headerPrincipal(name))); err == nil {
 				t.Errorf("parseConfig() succeeded for principal header matcher %q; want error rejecting a :scheme/grpc- header matcher", name)
+			}
+		})
+	}
+}
+
+// TestMatcherWithoutRules checks that a config with only the unsupported matcher
+// field is rejected, in the RBAC filter and in its per-route override, instead
+// of being treated as a config without a policy, which allows all RPCs.
+func (s) TestMatcherWithoutRules(t *testing.T) {
+	anyPermission := &v3rbacpb.Permission{Rule: &v3rbacpb.Permission_Any{Any: true}}
+	rules := rbacConfig(anyPermission, headerPrincipal("test-header")).GetRules()
+	tests := []struct {
+		name    string
+		cfg     *rpb.RBAC
+		wantErr bool
+	}{
+		{
+			name:    "matcher_only",
+			cfg:     &rpb.RBAC{Matcher: &v3xdsmatcherpb.Matcher{}},
+			wantErr: true,
+		},
+		{
+			name: "matcher_and_rules",
+			cfg:  &rpb.RBAC{Matcher: &v3xdsmatcherpb.Matcher{}, Rules: rules},
+		},
+		{
+			name: "rules_only",
+			cfg:  &rpb.RBAC{Rules: rules},
+		},
+		{
+			name: "shadow_matcher_only",
+			cfg:  &rpb.RBAC{ShadowMatcher: &v3xdsmatcherpb.Matcher{}},
+		},
+		{
+			name: "empty",
+			cfg:  &rpb.RBAC{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			b := builder{}
+			if _, err := b.ParseFilterConfig(testutils.MarshalAny(t, test.cfg), httpfilter.ParseOptions{}); (err != nil) != test.wantErr {
+				t.Errorf("ParseFilterConfig(%v) returned err: %v, want error: %v", test.cfg, err, test.wantErr)
+			}
+			override := &rpb.RBACPerRoute{Rbac: test.cfg}
+			if _, err := b.ParseFilterConfigOverride(testutils.MarshalAny(t, override), httpfilter.ParseOptions{}); (err != nil) != test.wantErr {
+				t.Errorf("ParseFilterConfigOverride(%v) returned err: %v, want error: %v", override, err, test.wantErr)
 			}
 		})
 	}
