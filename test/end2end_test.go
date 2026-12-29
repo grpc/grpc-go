@@ -3888,7 +3888,7 @@ func (s) TestUnaryRPC_ServerCallSendMsgTwice(t *testing.T) {
 	}
 	s.RegisterService(&serviceDesc, &testServer{})
 	go s.Serve(lis)
-	defer s.GracefulStop()
+	defer s.Stop()
 
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 	defer cancel()
