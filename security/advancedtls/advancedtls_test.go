@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -34,6 +35,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/tls/certprovider"
+	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpctest"
 	"google.golang.org/grpc/security/advancedtls/internal/testutils"
 	"google.golang.org/grpc/security/advancedtls/testdata"
@@ -1320,5 +1322,82 @@ func (s) TestServerAuthEKUValidation(t *testing.T) {
 				t.Fatalf("ClientHandshake() got error: %v, want error: %v", handshakeErr, test.wantErr)
 			}
 		})
+	}
+}
+
+// TestClientHandshakeDisabledALPN tests the behavior of the client credentials
+// when connecting to a server that doesn't support ALPN.
+func (s) TestClientHandshakeDisabledALPN(t *testing.T) {
+	rootPool, serverCert := generateCertificates(t, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+
+	for _, enforceALPN := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enforced=%v", enforceALPN), func(t *testing.T) {
+			setEnforceALPN(t, enforceALPN)
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			// Keep reading after the handshake, because the client sends an alert
+			// when it closes the connection.
+			go io.Copy(io.Discard, tls.Server(serverConn, &tls.Config{Certificates: []tls.Certificate{serverCert}}))
+
+			creds, err := NewClientCreds(&Options{
+				RootOptions:      RootCertificateOptions{RootCertificates: rootPool},
+				VerificationType: CertVerification,
+			})
+			if err != nil {
+				t.Fatalf("NewClientCreds() failed: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			_, _, err = creds.ClientHandshake(ctx, "localhost", clientConn)
+			checkALPNError(t, err, enforceALPN)
+		})
+	}
+}
+
+// TestServerHandshakeDisabledALPN tests the behavior of the server credentials
+// when a client doesn't support ALPN.
+func (s) TestServerHandshakeDisabledALPN(t *testing.T) {
+	rootPool, serverCert := generateCertificates(t, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+
+	for _, enforceALPN := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enforced=%v", enforceALPN), func(t *testing.T) {
+			setEnforceALPN(t, enforceALPN)
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+			// Keep reading after the handshake, because the server sends session
+			// tickets at the end of it.
+			go io.Copy(io.Discard, tls.Client(clientConn, &tls.Config{RootCAs: rootPool, ServerName: "localhost"}))
+
+			creds, err := NewServerCreds(&Options{
+				IdentityOptions: IdentityCertificateOptions{Certificates: []tls.Certificate{serverCert}},
+			})
+			if err != nil {
+				t.Fatalf("NewServerCreds() failed: %v", err)
+			}
+			_, _, err = creds.ServerHandshake(serverConn)
+			checkALPNError(t, err, enforceALPN)
+		})
+	}
+}
+
+func setEnforceALPN(t *testing.T, enforce bool) {
+	old := envconfig.EnforceALPNEnabled
+	t.Cleanup(func() { envconfig.EnforceALPNEnabled = old })
+	envconfig.EnforceALPNEnabled = enforce
+}
+
+func checkALPNError(t *testing.T, err error, enforceALPN bool) {
+	t.Helper()
+	if !enforceALPN {
+		if err != nil {
+			t.Fatalf("Handshake failed: %v", err)
+		}
+		return
+	}
+	const wantErr = "missing selected ALPN property"
+	if err == nil || !strings.Contains(err.Error(), wantErr) {
+		t.Fatalf("Handshake returned error %v, want error containing %q", err, wantErr)
 	}
 }

@@ -29,10 +29,7 @@ import (
 
 	"google.golang.org/grpc/grpclog"
 	credinternal "google.golang.org/grpc/internal/credentials"
-	"google.golang.org/grpc/internal/envconfig"
 )
-
-const alpnFailureHelpMessage = "If you upgraded from a grpc-go version earlier than 1.67, your TLS connections may have stopped working due to ALPN enforcement. For more details, see: https://github.com/grpc/grpc-go/issues/434"
 
 var logger = grpclog.Component("credentials")
 
@@ -144,12 +141,12 @@ func (c *tlsCreds) ClientHandshake(ctx context.Context, authority string, rawCon
 	//    by the client.
 	// 2. "" (empty string): If the server doesn't support ALPN. ALPN is a requirement
 	//    for using HTTP/2 over TLS. We can terminate the connection immediately.
-	np := conn.ConnectionState().NegotiatedProtocol
-	if np == "" {
-		if envconfig.EnforceALPNEnabled {
-			conn.Close()
-			return nil, nil, fmt.Errorf("credentials: cannot check peer: missing selected ALPN property. %s", alpnFailureHelpMessage)
-		}
+	cs := conn.ConnectionState()
+	if err := credinternal.CheckALPN(cs); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	if cs.NegotiatedProtocol == "" {
 		logger.Warningf("Allowing TLS connection to server %q with ALPN disabled. TLS connections to servers with ALPN disabled will be disallowed in future grpc-go releases", cfg.ServerName)
 	}
 	tlsInfo := TLSInfo{
@@ -175,13 +172,12 @@ func (c *tlsCreds) ServerHandshake(rawConn net.Conn) (net.Conn, AuthInfo, error)
 	// The negotiated application protocol can be empty only if the client doesn't
 	// support ALPN. In such cases, we can close the connection since ALPN is required
 	// for using HTTP/2 over TLS.
-	if cs.NegotiatedProtocol == "" {
-		if envconfig.EnforceALPNEnabled {
-			conn.Close()
-			return nil, nil, fmt.Errorf("credentials: cannot check peer: missing selected ALPN property. %s", alpnFailureHelpMessage)
-		} else if logger.V(2) {
-			logger.Info("Allowing TLS connection from client with ALPN disabled. TLS connections with ALPN disabled will be disallowed in future grpc-go releases")
-		}
+	if err := credinternal.CheckALPN(cs); err != nil {
+		conn.Close()
+		return nil, nil, err
+	}
+	if cs.NegotiatedProtocol == "" && logger.V(2) {
+		logger.Info("Allowing TLS connection from client with ALPN disabled. TLS connections with ALPN disabled will be disallowed in future grpc-go releases")
 	}
 	tlsInfo := TLSInfo{
 		State: cs,

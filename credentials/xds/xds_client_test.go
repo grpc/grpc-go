@@ -174,8 +174,22 @@ func testServerMutualTLSHandshake(rawConn net.Conn) handshakeResult {
 	cfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		ClientCAs:    roots,
+		NextProtos:   []string{"h2"},
 	}
 	conn := tls.Server(rawConn, cfg)
+	if err := conn.Handshake(); err != nil {
+		return handshakeResult{err: err}
+	}
+	return handshakeResult{connState: conn.ConnectionState()}
+}
+
+// A handshake function which simulates a server that doesn't support ALPN.
+func testServerTLSHandshakeWithoutALPN(rawConn net.Conn) handshakeResult {
+	cert, err := tls.LoadX509KeyPair(testdata.Path("x509/server1_cert.pem"), testdata.Path("x509/server1_key.pem"))
+	if err != nil {
+		return handshakeResult{err: err}
+	}
+	conn := tls.Server(rawConn, &tls.Config{Certificates: []tls.Certificate{cert}})
 	if err := conn.Handshake(); err != nil {
 		return handshakeResult{err: err}
 	}
@@ -588,6 +602,45 @@ func (s) TestClientCredsHandshakeFailure(t *testing.T) {
 			ctx = newTestContextWithHandshakeInfo(ctx, test.rootProvider, nil, test.san, test.sni, test.validateSANUsingSNI)
 			if _, _, err := creds.ClientHandshake(ctx, authority, conn); err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("ClientHandshake() returned %q, wantErr %q", err, test.wantErr)
+			}
+		})
+	}
+}
+
+// TestClientCredsDisabledALPN verifies the behavior of the xDS client
+// credentials when connecting to a server that doesn't support ALPN.
+func (s) TestClientCredsDisabledALPN(t *testing.T) {
+	for _, enforceALPN := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enforced=%v", enforceALPN), func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.EnforceALPNEnabled, enforceALPN)
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			ts := newTestServerWithHandshakeFunc(ctx, testServerTLSHandshakeWithoutALPN)
+			defer ts.stop()
+
+			opts := ClientOptions{FallbackCreds: &errorCreds{}}
+			creds, err := NewClientCredentials(opts)
+			if err != nil {
+				t.Fatalf("NewClientCredentials(%v) failed: %v", opts, err)
+			}
+
+			conn, err := net.Dial("tcp", ts.address)
+			if err != nil {
+				t.Fatalf("net.Dial(%s) failed: %v", ts.address, err)
+			}
+			defer conn.Close()
+
+			ctx = newTestContextWithHandshakeInfo(ctx, makeRootProvider(t, "x509/server_ca_cert.pem"), nil, defaultTestCertSAN, "", false)
+			_, _, err = creds.ClientHandshake(ctx, authority, conn)
+			if !enforceALPN {
+				if err != nil {
+					t.Fatalf("ClientHandshake() failed: %v", err)
+				}
+				return
+			}
+			const wantErr = "missing selected ALPN property"
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("ClientHandshake() returned error %v, want error containing %q", err, wantErr)
 			}
 		})
 	}

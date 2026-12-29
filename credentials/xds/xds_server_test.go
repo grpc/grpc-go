@@ -33,7 +33,9 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/tls/certprovider"
 	xdsinternal "google.golang.org/grpc/internal/credentials/xds"
+	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpcsync"
+	"google.golang.org/grpc/internal/testutils"
 	"google.golang.org/grpc/testdata"
 )
 
@@ -324,6 +326,60 @@ func (s) TestServerCredsHandshakeFailure(t *testing.T) {
 	hsr := val.(handshakeResult)
 	if hsr.err != nil {
 		t.Fatalf("testServer handshake failure: %v", hsr.err)
+	}
+}
+
+// TestServerCredsDisabledALPN verifies the behavior of the xDS server
+// credentials when a client doesn't support ALPN.
+func (s) TestServerCredsDisabledALPN(t *testing.T) {
+	for _, enforceALPN := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enforced=%v", enforceALPN), func(t *testing.T) {
+			testutils.SetEnvConfig(t, &envconfig.EnforceALPNEnabled, enforceALPN)
+			opts := ServerOptions{FallbackCreds: &errorCreds{}}
+			creds, err := NewServerCredentials(opts)
+			if err != nil {
+				t.Fatalf("NewServerCredentials(%v) failed: %v", opts, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+
+			ts := newTestServerWithHandshakeFunc(ctx, func(rawConn net.Conn) handshakeResult {
+				hi := xdsinternal.NewHandshakeInfo(nil, makeIdentityProvider(t, "x509/server2_cert.pem", "x509/server2_key.pem"), nil, "", false, false, false)
+				conn := newWrappedConn(rawConn, hi, time.Now().Add(defaultTestTimeout))
+				_, _, err := creds.ServerHandshake(conn)
+				return handshakeResult{err: err}
+			})
+			defer ts.stop()
+
+			rawConn, err := net.Dial("tcp", ts.address)
+			if err != nil {
+				t.Fatalf("net.Dial(%s) failed: %v", ts.address, err)
+			}
+			defer rawConn.Close()
+			cfg := makeClientTLSConfig(t, false)
+			cfg.NextProtos = nil
+			tlsConn := tls.Client(rawConn, cfg)
+			tlsConn.SetDeadline(time.Now().Add(defaultTestTimeout))
+			if err := tlsConn.Handshake(); err != nil {
+				t.Fatal(err)
+			}
+
+			val, err := ts.hsResult.Receive(ctx)
+			if err != nil {
+				t.Fatalf("testServer failed to return handshake result: %v", err)
+			}
+			err = val.(handshakeResult).err
+			if !enforceALPN {
+				if err != nil {
+					t.Fatalf("ServerHandshake() failed: %v", err)
+				}
+				return
+			}
+			const wantErr = "missing selected ALPN property"
+			if err == nil || !strings.Contains(err.Error(), wantErr) {
+				t.Fatalf("ServerHandshake() returned error %v, want error containing %q", err, wantErr)
+			}
+		})
 	}
 }
 
