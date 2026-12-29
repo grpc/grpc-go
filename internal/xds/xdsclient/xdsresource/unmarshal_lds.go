@@ -276,6 +276,11 @@ func processServerSideListener(lis *v3listenerpb.Listener, bc *bootstrap.Config,
 	if lis.GetUseOriginalDst().GetValue() {
 		return nil, errors.New("unsupported field 'use_original_dst' is present and set to true")
 	}
+	// If this field is set, the control plane selects the filter chain with it
+	// and not with the filter_chain_match field of the filter chains.
+	if lis.GetFilterChainMatcher() != nil {
+		return nil, errors.New("unsupported field 'filter_chain_matcher' is present")
+	}
 	addr := lis.GetAddress()
 	if addr == nil {
 		return nil, fmt.Errorf("no address field in LDS response: %+v", lis)
@@ -382,6 +387,13 @@ func buildFilterChainMap(fcs []*v3listenerpb.FilterChain, bc *bootstrap.Config, 
 			// support filter chains that contain this match criteria.
 			logger.Warningf("Dropping filter chain %q since it contains unsupported destination_port match field", fc.GetName())
 			continue
+		}
+
+		if n := len(fcMatch.GetDirectSourcePrefixRanges()); n != 0 {
+			// This field can't be ignored because the filter chain, with its
+			// security config, would then be used for connections that it isn't
+			// meant for.
+			return NetworkFilterChainMap{}, fmt.Errorf("unsupported field 'direct_source_prefix_ranges' contains %d entries in filter chain %q", n, fc.GetName())
 		}
 
 		var err error
