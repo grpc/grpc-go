@@ -211,14 +211,30 @@ func (h *altsHandshaker) ClientHandshake(ctx context.Context) (net.Conn, credent
 // ServerHandshake starts and completes a server ALTS handshake for GCP. Once
 // done, ServerHandshake returns a secure connection.
 func (h *altsHandshaker) ServerHandshake(ctx context.Context) (net.Conn, credentials.AuthInfo, error) {
+	if h.side != core.ServerSide {
+		return nil, nil, errors.New("only handshakers created using NewServerHandshaker can perform a server handshaker")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	// Defer permit acquisition, handshaker stream creation, and frame buffer
+	// allocation until the peer sends at least one byte so idle connections do
+	// not consume concurrency slots.
+	var first [1]byte
+	n, err := h.conn.Read(first[:])
+	if err != nil {
+		return nil, nil, err
+	}
+	if n == 0 {
+		return nil, nil, core.PeerNotRespondingError
+	}
+
 	if err := serverHandshakes.Acquire(ctx, 1); err != nil {
 		return nil, nil, err
 	}
 	defer serverHandshakes.Release(1)
-
-	if h.side != core.ServerSide {
-		return nil, nil, errors.New("only handshakers created using NewServerHandshaker can perform a server handshaker")
-	}
 
 	// TODO(matthewstevenson88): Change unit tests to use public APIs so
 	// that h.stream can unconditionally be set based on h.clientConn.
@@ -231,10 +247,12 @@ func (h *altsHandshaker) ServerHandshake(ctx context.Context) (net.Conn, credent
 	}
 
 	p := make([]byte, frameLimit)
-	n, err := h.conn.Read(p)
+	p[0] = first[0]
+	n, err = h.conn.Read(p[1:])
 	if err != nil {
 		return nil, nil, err
 	}
+	n++
 
 	// Prepare server parameters.
 	params := make(map[int32]*altspb.ServerHandshakeParameters)
