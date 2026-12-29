@@ -346,10 +346,8 @@ func (s) TestFaultInjection_Unary(t *testing.T) {
 				headerAbortGRPCStatus: []string{fmt.Sprintf("%d", codes.OK)},
 				headerAbortPercentage: []string{"100"},
 			},
-			// This should be Unimplemented (mismatched request/response
-			// count), per spec in statuscodes.md, but grpc-go currently
-			// returns io.EOF which status.Code() converts to Unknown
-			code:   codes.Unknown,
+			// A unary RPC cannot succeed without a response message.
+			code:   codes.Internal,
 			randIn: []int{100},
 			repeat: 1,
 		}, {

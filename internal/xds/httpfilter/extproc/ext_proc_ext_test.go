@@ -1197,6 +1197,7 @@ func (s) TestImmediateResponse(t *testing.T) {
 		name                     string
 		disableImmediateResponse bool
 		failureModeAllow         bool
+		grpcStatus               *v3procservicepb.GrpcStatus
 		wantCode                 codes.Code
 		wantMsgContains          string
 	}{
@@ -1204,6 +1205,7 @@ func (s) TestImmediateResponse(t *testing.T) {
 			name:                     "Enabled",
 			disableImmediateResponse: false,
 			failureModeAllow:         false,
+			grpcStatus:               &v3procservicepb.GrpcStatus{Status: uint32(codes.Aborted)},
 			wantCode:                 codes.Aborted,
 			wantMsgContains:          simulatedImmediateResp,
 		},
@@ -1211,6 +1213,7 @@ func (s) TestImmediateResponse(t *testing.T) {
 			name:                     "EnabledWithFailureModeAllow",
 			disableImmediateResponse: false,
 			failureModeAllow:         true,
+			grpcStatus:               &v3procservicepb.GrpcStatus{Status: uint32(codes.Aborted)},
 			wantCode:                 codes.Aborted,
 			wantMsgContains:          simulatedImmediateResp,
 		},
@@ -1218,6 +1221,7 @@ func (s) TestImmediateResponse(t *testing.T) {
 			name:                     "Disabled",
 			disableImmediateResponse: true,
 			failureModeAllow:         false,
+			grpcStatus:               &v3procservicepb.GrpcStatus{Status: uint32(codes.Aborted)},
 			wantCode:                 codes.Internal,
 			wantMsgContains:          "external processor sent an immediate response but immediate responses are disabled in configuration",
 		},
@@ -1225,7 +1229,27 @@ func (s) TestImmediateResponse(t *testing.T) {
 			name:                     "DisabledWithFailureModeAllow",
 			disableImmediateResponse: true,
 			failureModeAllow:         true,
+			grpcStatus:               &v3procservicepb.GrpcStatus{Status: uint32(codes.Aborted)},
 			wantCode:                 codes.OK,
+		},
+		{
+			// Per gRFC A93, UNKNOWN is used if grpc_status is unset.
+			name:            "StatusUnset",
+			wantCode:        codes.Unknown,
+			wantMsgContains: simulatedImmediateResp,
+		},
+		{
+			name:            "StatusOutOfRange",
+			grpcStatus:      &v3procservicepb.GrpcStatus{Status: 17},
+			wantCode:        codes.Unknown,
+			wantMsgContains: simulatedImmediateResp,
+		},
+		{
+			// An RPC cannot succeed before the server trailers are received.
+			name:            "StatusOK",
+			grpcStatus:      &v3procservicepb.GrpcStatus{Status: uint32(codes.OK)},
+			wantCode:        codes.Internal,
+			wantMsgContains: simulatedImmediateResp,
 		},
 	}
 
@@ -1239,15 +1263,13 @@ func (s) TestImmediateResponse(t *testing.T) {
 				if req.GetRequestHeaders() == nil {
 					return fmt.Errorf("proc server got %v, want request headers", req)
 				}
-				// When the request headers arrive, respond immediately with an aborted
-				// status and simulated details.
+				// When the request headers arrive, respond immediately with the
+				// configured status and simulated details.
 				resp := &v3procservicepb.ProcessingResponse{
 					Response: &v3procservicepb.ProcessingResponse_ImmediateResponse{
 						ImmediateResponse: &v3procservicepb.ImmediateResponse{
-							GrpcStatus: &v3procservicepb.GrpcStatus{
-								Status: uint32(codes.Aborted),
-							},
-							Details: simulatedImmediateResp,
+							GrpcStatus: tc.grpcStatus,
+							Details:    simulatedImmediateResp,
 						},
 					},
 				}
@@ -2437,6 +2459,156 @@ func (s) TestImmediateResponseTrailers(t *testing.T) {
 	gotTrailer := stream.Trailer()
 	if got := gotTrailer.Get(testTrailerKey); len(got) != 1 || got[0] != immediateMutatedVal {
 		t.Fatalf("Trailer() returned %v, want test-trailer containing mutated-immediate-val", gotTrailer)
+	}
+}
+
+// TestImmediateResponseTrailersOK tests the scenario where an immediate response
+// with an OK status is received during the trailers event phase. Verifies that
+// the status from the immediate response replaces the one sent by the backend,
+// so that the RPC succeeds.
+func (s) TestImmediateResponseTrailersOK(t *testing.T) {
+	lisAddr, _ := startTestExtProcessor(t, func(stream v3procservicegrpc.ExternalProcessor_ProcessServer) error {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if req.GetResponseTrailers() == nil {
+			return fmt.Errorf("proc server got %v, want response trailers", req)
+		}
+		return stream.Send(&v3procservicepb.ProcessingResponse{
+			Response: &v3procservicepb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &v3procservicepb.ImmediateResponse{
+					GrpcStatus: &v3procservicepb.GrpcStatus{Status: uint32(codes.OK)},
+				},
+			},
+		})
+	})
+
+	stub := stubserver.StartTestService(t, &stubserver.StubServer{
+		FullDuplexCallF: func(stream testgrpc.TestService_FullDuplexCallServer) error {
+			if err := stream.Send(&testpb.StreamingOutputCallResponse{}); err != nil {
+				return err
+			}
+			return status.Error(codes.Aborted, "backend error")
+		},
+	})
+	defer stub.Stop()
+
+	cc, err := setupTestClient(t, lisAddr, &v3procfilterpb.ExternalProcessor{
+		ProcessingMode: &v3procfilterpb.ProcessingMode{
+			RequestHeaderMode:   v3procfilterpb.ProcessingMode_SKIP,
+			ResponseHeaderMode:  v3procfilterpb.ProcessingMode_SKIP,
+			ResponseTrailerMode: v3procfilterpb.ProcessingMode_SEND,
+		},
+	}, stub.Address)
+	if err != nil {
+		t.Fatalf("Failed to dial: %v", err)
+	}
+	defer cc.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+	defer cancel()
+
+	stream, err := testgrpc.NewTestServiceClient(cc).FullDuplexCall(ctx)
+	if err != nil {
+		t.Fatalf("FullDuplexCall() failed: %v", err)
+	}
+	if _, err := stream.Recv(); err != nil {
+		t.Fatalf("stream.Recv() failed: %v", err)
+	}
+	if _, err := stream.Recv(); err != io.EOF {
+		t.Fatalf("stream.Recv() returned error %v, want %v", err, io.EOF)
+	}
+}
+
+// TestImmediateResponseTrailersOKWithoutMessage tests the scenario where the
+// backend fails an RPC without sending a response message, and an immediate
+// response with an OK status is received during the trailers event phase.
+// Verifies that an RPC that is not server-streaming fails with INTERNAL, because
+// it cannot succeed without a response message.
+func (s) TestImmediateResponseTrailersOKWithoutMessage(t *testing.T) {
+	lisAddr, _ := startTestExtProcessor(t, func(stream v3procservicegrpc.ExternalProcessor_ProcessServer) error {
+		req, err := stream.Recv()
+		if err != nil {
+			return err
+		}
+		if req.GetResponseTrailers() == nil {
+			return fmt.Errorf("proc server got %v, want response trailers", req)
+		}
+		return stream.Send(&v3procservicepb.ProcessingResponse{
+			Response: &v3procservicepb.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &v3procservicepb.ImmediateResponse{
+					GrpcStatus: &v3procservicepb.GrpcStatus{Status: uint32(codes.OK)},
+				},
+			},
+		})
+	})
+
+	// Send the headers first, because the trailers of a trailers-only response
+	// are processed as headers.
+	stub := stubserver.StartTestService(t, &stubserver.StubServer{
+		UnaryCallF: func(ctx context.Context, _ *testpb.SimpleRequest) (*testpb.SimpleResponse, error) {
+			if err := grpc.SendHeader(ctx, metadata.Pairs("key", "value")); err != nil {
+				return nil, err
+			}
+			return nil, status.Error(codes.Aborted, "backend error")
+		},
+		StreamingInputCallF: func(stream testgrpc.TestService_StreamingInputCallServer) error {
+			if err := stream.SendHeader(metadata.Pairs("key", "value")); err != nil {
+				return err
+			}
+			return status.Error(codes.Aborted, "backend error")
+		},
+	})
+	defer stub.Stop()
+
+	cc, err := setupTestClient(t, lisAddr, &v3procfilterpb.ExternalProcessor{
+		ProcessingMode: &v3procfilterpb.ProcessingMode{
+			RequestHeaderMode:   v3procfilterpb.ProcessingMode_SKIP,
+			ResponseHeaderMode:  v3procfilterpb.ProcessingMode_SKIP,
+			ResponseTrailerMode: v3procfilterpb.ProcessingMode_SEND,
+		},
+	}, stub.Address)
+	if err != nil {
+		t.Fatalf("Failed to dial: %v", err)
+	}
+	defer cc.Close()
+	client := testgrpc.NewTestServiceClient(cc)
+
+	tests := []struct {
+		name string
+		call func(context.Context) error
+	}{
+		{
+			name: "Unary",
+			call: func(ctx context.Context) error {
+				_, err := client.UnaryCall(ctx, &testpb.SimpleRequest{})
+				return err
+			},
+		},
+		{
+			name: "ClientStreaming",
+			call: func(ctx context.Context) error {
+				stream, err := client.StreamingInputCall(ctx)
+				if err != nil {
+					return err
+				}
+				_, err = stream.CloseAndRecv()
+				return err
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			err := tc.call(ctx)
+			if got, want := status.Code(err), codes.Internal; got != want {
+				t.Fatalf("RPC failed with error %v, want code %v", err, want)
+			}
+			if want := "received no response message"; !strings.Contains(err.Error(), want) {
+				t.Fatalf("RPC failed with error %v, want an error that contains %q", err, want)
+			}
+		})
 	}
 }
 
