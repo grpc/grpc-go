@@ -71,7 +71,7 @@ func (p *picker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 		}
 	}
 
-	e := p.ring.pick(requestHash)
+	start := p.ring.pick(requestHash)
 	ringSize := len(p.ring.items)
 	if !usingRandomHash {
 		// Per gRFC A61, because of sticky-TF with PickFirst's auto reconnect on TF,
@@ -80,8 +80,11 @@ func (p *picker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 		// connection. Use the endpoint's exitIdle rather than its picker, so
 		// that endpointsharding ignores the call if the child was closed.
 		for i := 0; i < ringSize; i++ {
-			index := (e.idx + i) % ringSize
-			es := p.endpointState(p.ring.items[index])
+			index := start + i
+			if index >= ringSize {
+				index -= ringSize
+			}
+			es := p.endpointState(index)
 			switch es.state.ConnectivityState {
 			case connectivity.Ready, connectivity.Connecting:
 				return es.state.Picker.Pick(info)
@@ -100,8 +103,11 @@ func (p *picker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 		// on at most one endpoint that is in IDLE state along the way. - A76
 		requestedConnection := p.hasEndpointInConnectingState
 		for i := 0; i < ringSize; i++ {
-			index := (e.idx + i) % ringSize
-			es := p.endpointState(p.ring.items[index])
+			index := start + i
+			if index >= ringSize {
+				index -= ringSize
+			}
+			es := p.endpointState(index)
 			if es.state.ConnectivityState == connectivity.Ready {
 				return es.state.Picker.Pick(info)
 			}
@@ -119,9 +125,9 @@ func (p *picker) Pick(info balancer.PickInfo) (balancer.PickResult, error) {
 	}
 
 	// All children are in transient failure. Return the first failure.
-	return p.endpointState(e).state.Picker.Pick(info)
+	return p.endpointState(start).state.Picker.Pick(info)
 }
 
-func (p *picker) endpointState(e *ringEntry) endpointState {
-	return p.endpointStates[e.hashKey]
+func (p *picker) endpointState(index int) endpointState {
+	return p.endpointStates[p.ring.hashKey(index)]
 }

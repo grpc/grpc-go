@@ -60,8 +60,8 @@ func (s) TestRingNew(t *testing.T) {
 				}
 				for _, e := range testEndpoints {
 					var count int
-					for _, ii := range r.items {
-						if ii.hashKey == hashKey(e) {
+					for i := range r.items {
+						if r.hashKey(i) == hashKey(e) {
 							count++
 						}
 					}
@@ -96,8 +96,8 @@ func (s) TestRingNewWeightSumOverflow(t *testing.T) {
 	}
 	for _, e := range endpoints {
 		var count int
-		for _, ii := range r.items {
-			if ii.hashKey == hashKey(e) {
+		for i := range r.items {
+			if r.hashKey(i) == hashKey(e) {
 				count++
 			}
 		}
@@ -131,8 +131,8 @@ func (s) TestRingNewWeightSumOverflowToNonZero(t *testing.T) {
 	wantFractions := map[string]float64{"a": 0.4, "b": 0.4, "c": 0.2}
 	for _, e := range endpoints {
 		var count int
-		for _, ii := range r.items {
-			if ii.hashKey == hashKey(e) {
+		for i := range r.items {
+			if r.hashKey(i) == hashKey(e) {
 				count++
 			}
 		}
@@ -149,31 +149,53 @@ func equalApproximately(x, y float64) bool {
 	return delta/mean < 0.25
 }
 
-func (s) TestRingPick(t *testing.T) {
-	r := newRing(testEndpointStateMap, 10, 20, nil)
-	for _, h := range []uint64{xxhash.Sum64String("1"), xxhash.Sum64String("2"), xxhash.Sum64String("3"), xxhash.Sum64String("4")} {
-		t.Run(fmt.Sprintf("picking-hash-%v", h), func(t *testing.T) {
-			e := r.pick(h)
-			var low uint64
-			if e.idx > 0 {
-				low = r.items[e.idx-1].hash
+func (s) TestRingOrder(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		weights []uint32
+		want    []string
+	}{
+		{"capped", []uint32{1, 1, 1, 1}, []string{"a_0", "c_0"}},
+		{"equal", []uint32{1, 1, 1}, []string{"b_0", "a_0", "c_0"}},
+		{"fractional", []uint32{3, 3, 4}, []string{"a_2", "c_1", "b_0", "b_1", "a_0", "c_0", "a_1"}},
+		{"skewed", []uint32{1, 9}, []string{"b_3", "b_2", "b_0", "b_1", "a_0"}},
+		{"overflow", []uint32{1 << 31, 1 << 31}, []string{"b_0", "b_1", "a_0", "a_1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := resolver.NewEndpointMap[*endpointState]()
+			for i, w := range tt.weights {
+				k := string(rune('a' + i))
+				m.Set(testEndpoint(k, w), &endpointState{hashKey: k, weight: w})
 			}
-			high := e.hash
-			// h should be in [low, high).
-			if h < low || h >= high {
-				t.Fatalf("unexpected item picked, hash: %v, low: %v, high: %v", h, low, high)
+			size := uint64(len(tt.want))
+			r := newRing(m, size, size, nil)
+			if len(r.items) != len(tt.want) {
+				t.Fatalf("got %d entries, want %d", len(r.items), size)
+			}
+			for i, input := range tt.want {
+				e := r.items[i]
+				if e.hash != xxhash.Sum64String(input) || r.hashKey(i) != input[:1] {
+					t.Errorf("entry %d = %v, want %s", i, e, input)
+				}
 			}
 		})
 	}
 }
 
-func (s) TestRingNext(t *testing.T) {
-	r := newRing(testEndpointStateMap, 10, 20, nil)
-
-	for _, e := range r.items {
-		ne := r.next(e)
-		if ne.idx != (e.idx+1)%len(r.items) {
-			t.Fatalf("next(%+v) returned unexpected %+v", e, ne)
+func (s) TestRingPick(t *testing.T) {
+	r := &ring{items: []ringEntry{{hash: 10}, {hash: 20}, {hash: 20}, {hash: 30}}}
+	for _, tt := range []struct {
+		h    uint64
+		want int
+	}{
+		{0, 0}, {10, 0}, {11, 1}, {20, 1}, {21, 3}, {30, 3}, {31, 0}, {math.MaxUint64, 0},
+	} {
+		if got := r.pick(tt.h); got != tt.want {
+			t.Errorf("pick(%d) = %d, want %d", tt.h, got, tt.want)
 		}
+	}
+	r.items = r.items[:1]
+	if got := r.pick(math.MaxUint64); got != 0 {
+		t.Errorf("singleton pick = %d, want 0", got)
 	}
 }

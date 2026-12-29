@@ -21,6 +21,7 @@ package ringhash
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -176,6 +177,9 @@ func (s) TestOneEndpoint(t *testing.T) {
 
 	// Test pick with one backend.
 	p1 := <-cc.NewPickerCh
+	if p1.(*picker).ring != ring0 {
+		t.Fatal("connectivity update replaced ring")
+	}
 	for i := 0; i < 5; i++ {
 		gotSCSt, _ := p1.Pick(balancer.PickInfo{Ctx: iringhash.SetXDSRequestHash(ctx, testHash)})
 		if gotSCSt.SubConn != sc0 {
@@ -221,7 +225,7 @@ func (s) TestThreeSubConnsAffinity(t *testing.T) {
 		t.Fatalf("Timed out waiting for SubConn creation.")
 	case subConns[1] = <-cc.NewSubConnCh:
 	}
-	if got, want := subConns[1].Addresses[0].Addr, ring.items[1].hashKey; got != want {
+	if got, want := subConns[1].Addresses[0].Addr, ring.hashKey(1); got != want {
 		t.Fatalf("SubConn.Address = %v, want = %v", got, want)
 	}
 	select {
@@ -229,7 +233,7 @@ func (s) TestThreeSubConnsAffinity(t *testing.T) {
 	case <-time.After(defaultTestTimeout):
 		t.Errorf("timeout waiting for Connect() from SubConn %v", subConns[1])
 	}
-	delete(remainingAddrs, ring.items[1].hashKey)
+	delete(remainingAddrs, ring.hashKey(1))
 
 	// Turn down the subConn in use.
 	subConns[1].UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
@@ -253,9 +257,9 @@ func (s) TestThreeSubConnsAffinity(t *testing.T) {
 	case <-time.After(defaultTestTimeout):
 		t.Errorf("timeout waiting for Connect() from SubConn %v", subConns[1])
 	}
-	if scAddr == ring.items[0].hashKey {
+	if scAddr == ring.hashKey(0) {
 		subConns[0] = sc
-	} else if scAddr == ring.items[2].hashKey {
+	} else if scAddr == ring.hashKey(2) {
 		subConns[2] = sc
 	}
 
@@ -278,9 +282,9 @@ func (s) TestThreeSubConnsAffinity(t *testing.T) {
 	case <-time.After(defaultTestTimeout):
 		t.Errorf("timeout waiting for Connect() from SubConn %v", subConns[1])
 	}
-	if scAddr == ring.items[0].hashKey {
+	if scAddr == ring.hashKey(0) {
 		subConns[0] = sc
-	} else if scAddr == ring.items[2].hashKey {
+	} else if scAddr == ring.hashKey(2) {
 		subConns[2] = sc
 	}
 	sc.UpdateState(balancer.SubConnState{ConnectivityState: connectivity.Connecting})
@@ -361,7 +365,7 @@ func (s) TestThreeBackendsAffinityMultiple(t *testing.T) {
 		t.Fatalf("Timed out waiting for SubConn creation.")
 	case sc0 = <-cc.NewSubConnCh:
 	}
-	if got, want := sc0.Addresses[0].Addr, ring0.items[1].hashKey; got != want {
+	if got, want := sc0.Addresses[0].Addr, ring0.hashKey(1); got != want {
 		t.Fatalf("SubConn.Address = %v, want = %v", got, want)
 	}
 	select {
@@ -398,7 +402,7 @@ func (s) TestThreeBackendsAffinityMultiple(t *testing.T) {
 		t.Fatalf("Timed out waiting for SubConn creation.")
 	case sc1 = <-cc.NewSubConnCh:
 	}
-	if got, want := sc1.Addresses[0].Addr, ring0.items[2].hashKey; got != want {
+	if got, want := sc1.Addresses[0].Addr, ring0.hashKey(2); got != want {
 		t.Fatalf("SubConn.Address = %v, want = %v", got, want)
 	}
 	select {
@@ -428,7 +432,7 @@ func (s) TestThreeBackendsAffinityMultiple(t *testing.T) {
 
 // TestAddrWeightChange covers the following scenarios after setting up the
 // balancer with 3 addresses [A, B, C]:
-//   - updates balancer with [A, B, C], a new Picker should not be sent.
+//   - updates balancer with [A, B, C], the new picker reuses the ring.
 //   - updates balancer with [A, B] (C removed), a new Picker is sent and the
 //     ring is updated.
 //   - updates balancer with [A, B], but B has a weight of 2, a new Picker is
@@ -442,6 +446,10 @@ func (s) TestAddrWeightChange(t *testing.T) {
 	}
 	cc, b, p0 := setupTest(t, endpoints)
 	ring0 := p0.(*picker).ring
+	oldKeys := make([]string, len(ring0.items))
+	for i := range ring0.items {
+		oldKeys[i] = ring0.hashKey(i)
+	}
 
 	// Update with the same addresses, it will result in a new picker, but with
 	// the same ring.
@@ -499,26 +507,18 @@ func (s) TestAddrWeightChange(t *testing.T) {
 	if p3.(*picker).ring == ring2 {
 		t.Fatalf("new picker after changing address weight has the same ring as before, want different")
 	}
-	// With the new update, the ring must look like this:
-	//   [
-	//     {idx:0 endpoint: {addr: testBackendAddrStrs[0], weight: 1}},
-	//     {idx:1 endpoint: {addr: testBackendAddrStrs[1], weight: 2}},
-	//     {idx:2 endpoint: {addr: testBackendAddrStrs[2], weight: 1}},
-	//   ].
-	if len(p3.(*picker).ring.items) != 3 {
-		t.Fatalf("new picker after changing address weight has %d entries, want 3", len(p3.(*picker).ring.items))
+	for i, key := range oldKeys {
+		if got := p0.(*picker).ring.hashKey(i); got != key {
+			t.Errorf("old picker key %d = %q, want %q", i, got, key)
+		}
 	}
-	for _, i := range p3.(*picker).ring.items {
-		if i.hashKey == testBackendAddrStrs[0] {
-			if i.weight != 1 {
-				t.Fatalf("new picker after changing address weight has weight %d for %v, want 1", i.weight, i.hashKey)
-			}
-		}
-		if i.hashKey == testBackendAddrStrs[1] {
-			if i.weight != 2 {
-				t.Fatalf("new picker after changing address weight has weight %d for %v, want 2", i.weight, i.hashKey)
-			}
-		}
+	counts := make(map[string]int)
+	updated := p3.(*picker).ring
+	for i := range updated.items {
+		counts[updated.hashKey(i)]++
+	}
+	if want := map[string]int{testBackendAddrStrs[0]: 1, testBackendAddrStrs[1]: 2}; !maps.Equal(counts, want) {
+		t.Errorf("ring counts after weight change = %v, want %v", counts, want)
 	}
 }
 
