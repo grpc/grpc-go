@@ -44,6 +44,7 @@ import (
 	"google.golang.org/grpc/internal/grpcsync"
 	"google.golang.org/grpc/internal/grpcutil"
 	imetadata "google.golang.org/grpc/internal/metadata"
+	"google.golang.org/grpc/internal/metadata/mdutil"
 	"google.golang.org/grpc/internal/proxyattributes"
 	istats "google.golang.org/grpc/internal/stats"
 	istatus "google.golang.org/grpc/internal/status"
@@ -600,12 +601,12 @@ func (t *http2Client) createHeaderFields(ctx context.Context, callHdr *CallHdr) 
 	// so this may slightly over-count, which is preferable to growing the slice.
 	md, added, mdOK := metadataFromOutgoingContextRaw(ctx)
 	if mdOK {
-		hfLen += headerFieldsCountFromMD(md)
+		hfLen += mdutil.ValueCount(md)
 		for _, vv := range added {
 			hfLen += len(vv) / 2
 		}
 	}
-	hfLen += headerFieldsCountFromMD(t.md)
+	hfLen += mdutil.ValueCount(t.md)
 	headerFields := make([]hpack.HeaderField, 0, hfLen)
 	headerFields = append(headerFields, hpack.HeaderField{Name: ":method", Value: "POST"})
 	headerFields = append(headerFields, hpack.HeaderField{Name: ":scheme", Value: t.scheme})
@@ -1516,6 +1517,10 @@ func (t *http2Client) handleWindowUpdate(f *http2.WindowUpdateFrame) {
 	})
 }
 
+// defaultClientHeaderMD is read-only. Header, Trailer and stats handlers
+// receive copies, never the shared map or its value slice.
+var defaultClientHeaderMD = metadata.MD{"content-type": {"application/grpc"}}
+
 // operateHeaders takes action on the decoded headers.
 func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 	s := t.getStream(frame)
@@ -1556,7 +1561,8 @@ func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 		// If a gRPC Response-Headers has already been received, then it means
 		// that the peer is speaking gRPC and we are in gRPC mode.
 		isGRPC         = !initialHeader
-		mdata          = make(map[string][]string)
+		md             mdutil.Builder
+		defaultType    bool
 		contentTypeErr = "malformed header: missing HTTP content-type"
 		grpcMessage    string
 		recvCompress   string
@@ -1568,6 +1574,22 @@ func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 		httpStatus  string
 	)
 
+	// Most responses have only the default content type and no application
+	// trailers. Allocate a private map only when another value arrives.
+	appendMD := func(k, v string) {
+		if md.Len() == 0 {
+			if !defaultType && k == "content-type" && v == "application/grpc" {
+				defaultType = true
+				return
+			}
+			// Usually at least one field is :status or grpc-status.
+			md = mdutil.NewBuilder(max(len(frame.Fields)-1, 1))
+			if defaultType {
+				md.Add("content-type", "application/grpc")
+			}
+		}
+		md.Add(k, v)
+	}
 	for _, hf := range frame.Fields {
 		switch hf.Name {
 		case "content-type":
@@ -1576,7 +1598,7 @@ func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 				break
 			}
 			contentTypeErr = ""
-			mdata[hf.Name] = append(mdata[hf.Name], hf.Value)
+			appendMD(hf.Name, hf.Value)
 			isGRPC = true
 		case "grpc-encoding":
 			recvCompress = hf.Value
@@ -1602,7 +1624,7 @@ func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 				logger.Warningf("Failed to decode metadata header (%q, %q): %v", hf.Name, hf.Value, err)
 				break
 			}
-			mdata[hf.Name] = append(mdata[hf.Name], v)
+			appendMD(hf.Name, v)
 		}
 	}
 
@@ -1667,6 +1689,11 @@ func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 		return
 	}
 
+	mdata := metadata.MD(md.Build())
+	if mdata == nil && defaultType {
+		mdata = defaultClientHeaderMD
+	}
+
 	// For headers, set them in s.header and close headerChan.  For trailers or
 	// trailers-only, closeStream will set the trailers and close headerChan as
 	// needed.
@@ -1692,14 +1719,14 @@ func (t *http2Client) operateHeaders(frame *http2.MetaHeadersFrame) {
 			s.statsHandler.HandleRPC(s.ctx, &stats.InHeader{
 				Client:      true,
 				WireLength:  int(frame.Header().Length),
-				Header:      metadata.MD(mdata).Copy(),
+				Header:      mdata.Copy(),
 				Compression: s.recvCompress,
 			})
 		} else {
 			s.statsHandler.HandleRPC(s.ctx, &stats.InTrailer{
 				Client:     true,
 				WireLength: int(frame.Header().Length),
-				Trailer:    metadata.MD(mdata).Copy(),
+				Trailer:    mdata.Copy(),
 			})
 		}
 	}

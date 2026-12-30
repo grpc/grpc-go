@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"google.golang.org/grpc/internal"
+	"google.golang.org/grpc/internal/metadata/mdutil"
 )
 
 func init() {
@@ -58,12 +59,11 @@ type MD map[string][]string
 // Keys beginning with "grpc-" are reserved for grpc-internal use only and may
 // result in errors if set in metadata.
 func New(m map[string]string) MD {
-	md := make(MD, len(m))
+	b := mdutil.NewBuilder(len(m))
 	for k, val := range m {
-		key := strings.ToLower(k)
-		md[key] = append(md[key], val)
+		b.Add(strings.ToLower(k), val)
 	}
-	return md
+	return b.Build()
 }
 
 // Pairs returns an MD formed by the mapping of key, value ...
@@ -83,12 +83,15 @@ func Pairs(kv ...string) MD {
 	if len(kv)%2 == 1 {
 		panic(fmt.Sprintf("metadata: Pairs got the odd number of input pairs for metadata: %d", len(kv)))
 	}
-	md := make(MD, len(kv)/2)
+	b := mdutil.NewBuilder(len(kv) / 2)
+	appendPairs(&b, kv)
+	return b.Build()
+}
+
+func appendPairs(b *mdutil.Builder, kv []string) {
 	for i := 0; i < len(kv); i += 2 {
-		key := strings.ToLower(kv[i])
-		md[key] = append(md[key], kv[i+1])
+		b.Add(strings.ToLower(kv[i]), kv[i+1])
 	}
-	return md
 }
 
 // loggableMetadataKeys is the set of metadata keys whose values are known not
@@ -168,11 +171,7 @@ func (md MD) Len() int {
 
 // Copy returns a copy of md.
 func (md MD) Copy() MD {
-	out := make(MD, len(md))
-	for k, v := range md {
-		out[k] = copyOf(v)
-	}
-	return out
+	return mdutil.Clone(md, false)
 }
 
 // Get obtains the values for a given key.
@@ -270,15 +269,7 @@ func FromIncomingContext(ctx context.Context) (MD, bool) {
 	if !ok {
 		return nil, false
 	}
-	out := make(MD, len(md))
-	for k, v := range md {
-		// We need to manually convert all keys to lower case, because MD is a
-		// map, and there's no guarantee that the MD attached to the context is
-		// created using our helper functions.
-		key := strings.ToLower(k)
-		out[key] = copyOf(v)
-	}
-	return out, true
+	return mdutil.Clone(md, true), true
 }
 
 // ValueFromIncomingContext returns the metadata value corresponding to the metadata
@@ -334,30 +325,26 @@ func FromOutgoingContext(ctx context.Context) (MD, bool) {
 		return nil, false
 	}
 
-	mdSize := len(raw.md)
-	for i := range raw.added {
-		mdSize += len(raw.added[i]) / 2
+	if len(raw.added) == 0 {
+		return mdutil.Clone(raw.md, true), true
 	}
 
-	out := make(MD, mdSize)
-	for k, v := range raw.md {
-		// We need to manually convert all keys to lower case, because MD is a
-		// map, and there's no guarantee that the MD attached to the context is
-		// created using our helper functions.
-		key := strings.ToLower(k)
-		out[key] = copyOf(v)
-	}
+	size := len(raw.md)
 	for _, added := range raw.added {
 		if len(added)%2 == 1 {
 			panic(fmt.Sprintf("metadata: FromOutgoingContext got an odd number of input pairs for metadata: %d", len(added)))
 		}
-
-		for i := 0; i < len(added); i += 2 {
-			key := strings.ToLower(added[i])
-			out[key] = append(out[key], added[i+1])
-		}
+		size += len(added) / 2
 	}
-	return out, ok
+	b := mdutil.NewBuilder(size)
+	for k, v := range raw.md {
+		// Callers can supply an MD literal with mixed-case keys.
+		b.SetValues(strings.ToLower(k), v)
+	}
+	for _, added := range raw.added {
+		appendPairs(&b, added)
+	}
+	return b.Build(), true
 }
 
 // ValueFromOutgoingContext returns the metadata value corresponding to the

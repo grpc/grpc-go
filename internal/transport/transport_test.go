@@ -3001,6 +3001,25 @@ func newTestHTTP2Client(cs *ClientStream) *http2Client {
 	}
 }
 
+func (s) TestClientResponseMetadataIsolation(t *testing.T) {
+	cs := newTestClientStream()
+	cs.ctx = t.Context()
+	cs.header = defaultClientHeaderMD
+	cs.headerValid = true
+	close(cs.headerChan)
+
+	md, err := cs.Header()
+	if err != nil {
+		t.Fatalf("Header() failed: %v", err)
+	}
+	md["content-type"][0] = "modified"
+	md.Set("x-extra", "value")
+	want := metadata.MD{"content-type": {"application/grpc"}}
+	if diff := cmp.Diff(want, defaultClientHeaderMD); diff != "" {
+		t.Errorf("shared response metadata changed (-want +got):\n%s", diff)
+	}
+}
+
 // TestClientDecodeHeader validates the handling of initial header frames that
 // do not signal the end of a stream. For all headers that indicate grpc content
 // type, http status will be ignored.

@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcutil"
+	"google.golang.org/grpc/internal/metadata/mdutil"
 	"google.golang.org/grpc/mem"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
@@ -135,9 +136,11 @@ func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats sta
 		st.timeout = to
 	}
 
-	metakv := []string{"content-type", contentType}
+	// Content-Type is already counted in r.Header; allow for :authority.
+	md := mdutil.NewBuilder(len(r.Header) + 1)
+	md.Add("content-type", contentType)
 	if r.Host != "" {
-		metakv = append(metakv, ":authority", r.Host)
+		md.Add(":authority", r.Host)
 	}
 	for k, vv := range r.Header {
 		k = strings.ToLower(k)
@@ -151,11 +154,10 @@ func NewServerHandlerTransport(w http.ResponseWriter, r *http.Request, stats sta
 				http.Error(w, msg, http.StatusBadRequest)
 				return nil, status.Error(codes.Internal, msg)
 			}
-			metakv = append(metakv, k, v)
+			md.Add(k, v)
 		}
 	}
-	st.headerMD = metadata.Pairs(metakv...)
-
+	st.headerMD = md.Build()
 	return st, nil
 }
 
