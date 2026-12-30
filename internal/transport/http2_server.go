@@ -41,6 +41,7 @@ import (
 	"google.golang.org/grpc/internal/envconfig"
 	"google.golang.org/grpc/internal/grpclog"
 	"google.golang.org/grpc/internal/grpcutil"
+	"google.golang.org/grpc/internal/metadata/mdutil"
 	"google.golang.org/grpc/internal/pretty"
 	istatus "google.golang.org/grpc/internal/status"
 	"google.golang.org/grpc/internal/syscall"
@@ -407,11 +408,13 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 		headerWireLength: int(frame.Header().Length),
 	}
 	s.Stream.buf.init(t.bufferPool)
+	// Typical requests include :method, :scheme, :path and te, none of
+	// which are stored in metadata. This is a hint; te can be absent.
+	md := mdutil.NewBuilder(max(len(frame.Fields)-4, 4))
 	var (
 		// if false, content-type was missing or invalid
 		isGRPC      = false
 		contentType = ""
-		mdata       = make(metadata.MD, len(frame.Fields))
 		httpMethod  string
 		// these are set if an error is encountered while parsing the headers
 		protocolError bool
@@ -429,12 +432,12 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 				contentType = hf.Value
 				break
 			}
-			mdata[hf.Name] = append(mdata[hf.Name], hf.Value)
+			md.Add(hf.Name, hf.Value)
 			s.contentSubtype = contentSubtype
 			isGRPC = true
 
 		case "grpc-accept-encoding":
-			mdata[hf.Name] = append(mdata[hf.Name], hf.Value)
+			md.Add(hf.Name, hf.Value)
 			if hf.Value == "" {
 				continue
 			}
@@ -472,10 +475,11 @@ func (t *http2Server) operateHeaders(ctx context.Context, frame *http2.MetaHeade
 				t.logger.Warningf("Failed to decode metadata header (%q, %q): %v", hf.Name, hf.Value, err)
 				break
 			}
-			mdata[hf.Name] = append(mdata[hf.Name], v)
+			md.Add(hf.Name, v)
 		}
 	}
 
+	mdata := md.Build()
 	// "If multiple Host headers or multiple :authority headers are present, the
 	// request must be rejected with an HTTP status code 400 as required by Host
 	// validation in RFC 7230 §5.4, gRPC status code INTERNAL, or RST_STREAM
@@ -959,15 +963,6 @@ func appendHeaderFieldsFromMD(headerFields []hpack.HeaderField, md metadata.MD) 
 	return headerFields
 }
 
-// headerFieldsCountFromMD returns the total number of key-value pairs in md.
-func headerFieldsCountFromMD(md metadata.MD) int {
-	n := 0
-	for _, vv := range md {
-		n += len(vv)
-	}
-	return n
-}
-
 func (t *http2Server) checkForHeaderListSize(hf []hpack.HeaderField) bool {
 	if t.maxSendHeaderListSize == nil {
 		return true
@@ -1077,7 +1072,7 @@ func (t *http2Server) writeHeaderLocked(s *ServerStream) error {
 	// Count the metadata header fields as well so the slice is not reallocated
 	// while they are appended below.
 	headerFieldCount := 2 // :status, content-type. Keep in sync with the appends below
-	headerFieldCount += headerFieldsCountFromMD(s.header)
+	headerFieldCount += mdutil.ValueCount(s.header)
 	if s.sendCompress != "" {
 		headerFieldCount++
 	}
@@ -1155,7 +1150,7 @@ func (t *http2Server) writeStatus(s *ServerStream, st *status.Status) error {
 		// +1 for optional grpc-status-details-bin
 		headerFieldCount++
 	}
-	headerFieldCount += headerFieldsCountFromMD(s.trailer)
+	headerFieldCount += mdutil.ValueCount(s.trailer)
 	if trailersOnly {
 		// Trailers-only response gets :status and content-type as well.
 		headerFieldCount += 2
