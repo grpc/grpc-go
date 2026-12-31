@@ -68,7 +68,7 @@ func (s *ServerStream) SendHeader(md metadata.MD) error {
 
 // Write writes the hdr and data bytes to the output stream.
 func (s *ServerStream) Write(hdr []byte, data mem.BufferSlice, opts *WriteOptions) error {
-	return s.st.write(s, hdr, data, opts)
+	return s.st.write(s, newMessageHeader(hdr), data, opts)
 }
 
 // WriteStatus sends the status of a stream to the client.  WriteStatus is

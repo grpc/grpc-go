@@ -874,8 +874,7 @@ const (
 
 // msgHeader returns a 5-byte header for the message being transmitted and the
 // payload, which is compData if non-nil or data otherwise.
-func msgHeader(data, compData mem.BufferSlice, pf payloadFormat) (hdr []byte, payload mem.BufferSlice) {
-	hdr = make([]byte, headerLen)
+func msgHeader(data, compData mem.BufferSlice, pf payloadFormat) (hdr [headerLen]byte, payload mem.BufferSlice) {
 	hdr[0] = byte(pf)
 
 	var length uint32

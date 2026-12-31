@@ -437,7 +437,7 @@ func (ht *serverHandlerTransport) writeCustomHeaders(s *ServerStream) {
 	s.hdrMu.Unlock()
 }
 
-func (ht *serverHandlerTransport) write(s *ServerStream, hdr []byte, data mem.BufferSlice, _ *WriteOptions) error {
+func (ht *serverHandlerTransport) write(s *ServerStream, hdr messageHeader, data mem.BufferSlice, _ *WriteOptions) error {
 	// Always take a reference because otherwise there is no guarantee the data will
 	// be available after this function returns. This is what callers to Write
 	// expect.
@@ -448,7 +448,7 @@ func (ht *serverHandlerTransport) write(s *ServerStream, hdr []byte, data mem.Bu
 		if !headersWritten {
 			ht.writePendingHeaders(s)
 		}
-		ht.rw.Write(hdr)
+		ht.rw.Write(hdr.bytes())
 		for _, b := range data {
 			_, _ = ht.rw.Write(b.ReadOnlyData())
 		}
