@@ -25,6 +25,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,11 +45,86 @@ import (
 	"google.golang.org/grpc/resolver/manual"
 	"google.golang.org/grpc/stats"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/tap"
 	"google.golang.org/protobuf/proto"
 
 	testgrpc "google.golang.org/grpc/interop/grpc_testing"
 	testpb "google.golang.org/grpc/interop/grpc_testing"
 )
+
+// Tests that a server using ServeHTTP sends a Trailers-Only response when an RPC
+// fails before any headers are sent, both from the method handler and from the tap
+// handle, so that the client retries it. An RPC with header metadata is committed
+// and must not be retried.
+func (s) TestRetryServeHTTP(t *testing.T) {
+	const retryPolicy = `{
+    "methodConfig": [{
+      "name": [{"service": "grpc.testing.TestService"}],
+      "retryPolicy": {
+        "MaxAttempts": 3,
+        "InitialBackoff": ".01s",
+        "MaxBackoff": ".01s",
+        "BackoffMultiplier": 1.0,
+        "RetryableStatusCodes": [ "UNAVAILABLE" ]
+      }
+    }]}`
+	errUnavailable := status.Error(codes.Unavailable, "retryable error")
+
+	tests := []struct {
+		name         string
+		tapErr       error
+		header       metadata.MD
+		wantAttempts int32
+	}{
+		{name: "method handler", wantAttempts: 3},
+		{name: "tap handle", tapErr: errUnavailable, wantAttempts: 3},
+		{name: "with header metadata", header: metadata.Pairs("key", "value"), wantAttempts: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			tap := func(ctx context.Context, _ *tap.Info) (context.Context, error) {
+				attempts.Add(1)
+				return ctx, tc.tapErr
+			}
+			ss := &stubserver.StubServer{
+				EmptyCallF: func(ctx context.Context, _ *testpb.Empty) (*testpb.Empty, error) {
+					if err := grpc.SetHeader(ctx, tc.header); err != nil {
+						return nil, err
+					}
+					if err := grpc.SetTrailer(ctx, metadata.Pairs("key", "value", "content-length", "5")); err != nil {
+						return nil, err
+					}
+					return nil, errUnavailable
+				},
+			}
+			if err := ss.StartHandlerServer(grpc.InTapHandle(tap)); err != nil {
+				t.Fatalf("Error starting server: %v", err)
+			}
+			defer ss.Stop()
+			if err := ss.StartClient(grpc.WithDefaultServiceConfig(retryPolicy)); err != nil {
+				t.Fatalf("Error starting client: %v", err)
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			var trailer metadata.MD
+			_, err := ss.Client.EmptyCall(ctx, &testpb.Empty{}, grpc.Trailer(&trailer))
+			if got, want := status.Code(err), codes.Unavailable; got != want {
+				t.Errorf("EmptyCall() returned code %v, want %v; err: %v", got, want, err)
+			}
+			if got := attempts.Load(); got != tc.wantAttempts {
+				t.Errorf("Server saw %d attempts, want %d", got, tc.wantAttempts)
+			}
+			if tc.tapErr == nil && !slices.Equal(trailer["key"], []string{"value"}) {
+				t.Errorf("Trailer metadata = %v, want key=value", trailer)
+			}
+			if got := trailer["content-length"]; len(got) > 0 {
+				t.Errorf("Trailer metadata has content-length %v, want none", got)
+			}
+		})
+	}
+}
 
 func (s) TestRetryUnary(t *testing.T) {
 	serverMu := sync.Mutex{}
