@@ -115,3 +115,14 @@ func TestValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestMDValueEqual(t *testing.T) {
+	a := mdValue{"a": {}}
+	b := mdValue{"b": {}}
+	if a.Equal(b) {
+		t.Errorf("%v.Equal(%v) = true, want false", a, b)
+	}
+	if !a.Equal(mdValue{"a": {}}) {
+		t.Errorf("%v.Equal(%v) = false, want true", a, mdValue{"a": {}})
+	}
+}
