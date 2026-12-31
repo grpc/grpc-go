@@ -44,8 +44,8 @@ func (m mdValue) Equal(o any) bool {
 		return false
 	}
 	for k, v := range m {
-		ov := om[k]
-		if len(ov) != len(v) {
+		ov, ok := om[k]
+		if !ok || len(ov) != len(v) {
 			return false
 		}
 		for i, ve := range v {
