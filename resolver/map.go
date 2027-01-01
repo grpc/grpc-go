@@ -118,12 +118,12 @@ func (a *AddressMapV2[T]) Delete(addr Address) {
 		return
 	}
 	if len(entryList) == 1 {
-		entryList = nil
-	} else {
-		copy(entryList[entry:], entryList[entry+1:])
-		entryList = entryList[:len(entryList)-1]
+		delete(a.m, addrKey)
+		return
 	}
-	a.m[addrKey] = entryList
+	copy(entryList[entry:], entryList[entry+1:])
+	entryList[len(entryList)-1] = nil
+	a.m[addrKey] = entryList[:len(entryList)-1]
 }
 
 // Len returns the number of entries in the map.
