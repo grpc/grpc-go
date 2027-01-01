@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -585,19 +586,23 @@ func (s) TestConfigUpdate_DataCacheSizeDecrease(t *testing.T) {
 
 	// Register an LB policy to act as the child policy for RLS LB policy.
 	childPolicyName := "test-child-policy" + t.Name()
-	e2e.RegisterRLSChildPolicy(childPolicyName, nil)
+	var childCloses atomic.Int32
+	e2e.RegisterRLSChildPolicy(childPolicyName, &e2e.BalancerFuncs{
+		Close: func() { childCloses.Add(1) },
+	})
 	t.Logf("Registered child policy with name %q", childPolicyName)
 
 	// Build RLS service config with header matchers.
 	rlsConfig := buildBasicRLSConfig(childPolicyName, rlsServer.Address)
 
-	// Start a couple of test backends, and set up the fake RLS server to return
-	// these as targets in the RLS response, based on request keys.
 	backendCh1, backendAddress1 := startBackend(t)
 	backendCh2, backendAddress2 := startBackend(t)
+	defaultBackendCh, defaultBackendAddress := startBackend(t)
 	rlsServer.SetResponseCallback(func(_ context.Context, req *rlspb.RouteLookupRequest) *rlstest.RouteLookupResponse {
 		if req.KeyMap["k1"] == "v1" {
-			return &rlstest.RouteLookupResponse{Resp: &rlspb.RouteLookupResponse{Targets: []string{backendAddress1}}}
+			return &rlstest.RouteLookupResponse{Resp: &rlspb.RouteLookupResponse{
+				Targets: []string{backendAddress1, backendAddress2, defaultBackendAddress},
+			}}
 		}
 		if req.KeyMap["k2"] == "v2" {
 			return &rlstest.RouteLookupResponse{Resp: &rlspb.RouteLookupResponse{Targets: []string{backendAddress2}}}
@@ -635,9 +640,10 @@ func (s) TestConfigUpdate_DataCacheSizeDecrease(t *testing.T) {
 	// Make sure an RLS request is sent out.
 	verifyRLSRequest(t, rlsReqCh, true)
 
-	// We currently have two cache entries. Setting the size to 1, will cause
-	// the entry corresponding to backend1 to be evicted.
+	// Evicting the first entry should close only backend1. The second entry
+	// still uses backend2, and the third target becomes the default.
 	rlsConfig.RouteLookupConfig.CacheSizeBytes = 1
+	rlsConfig.RouteLookupConfig.DefaultTarget = defaultBackendAddress
 
 	// Push the config update through the manual resolver.
 	scJSON, err := rlsConfig.ServiceConfigJSON()
@@ -648,6 +654,15 @@ func (s) TestConfigUpdate_DataCacheSizeDecrease(t *testing.T) {
 	r.UpdateState(resolver.State{ServiceConfig: sc})
 
 	<-clientConnUpdateDone
+	if got := childCloses.Load(); got != 1 {
+		t.Fatalf("Child policy closures after cache resize = %d, want 1", got)
+	}
+	makeTestRPCAndExpectItToReachBackend(ctxOutgoing, t, cc, backendCh2)
+	verifyRLSRequest(t, rlsReqCh, false)
+
+	// A lookup without matching headers fails and falls back to the default.
+	makeTestRPCAndExpectItToReachBackend(ctx, t, cc, defaultBackendCh)
+	verifyRLSRequest(t, rlsReqCh, true)
 
 	// Make an RPC to match the cache entry which got evicted above, and expect
 	// an RLS request to be made to fetch the targets.
@@ -897,9 +912,8 @@ func (s) TestPickerUpdateOnDataCacheSizeDecrease(t *testing.T) {
 // TestDataCachePurging verifies that the LB policy periodically evicts expired
 // entries from the data cache.
 func (s) TestDataCachePurging(t *testing.T) {
-	// Override the frequency of the data cache purger to a small one.
 	origDataCachePurgeTicker := dataCachePurgeTicker
-	ticker := time.NewTicker(defaultTestShortTimeout)
+	ticker := time.NewTicker(periodicCachePurgeFreq)
 	defer ticker.Stop()
 	dataCachePurgeTicker = func() *time.Ticker { return ticker }
 	defer func() { dataCachePurgeTicker = origDataCachePurgeTicker }()
@@ -916,7 +930,10 @@ func (s) TestDataCachePurging(t *testing.T) {
 
 	// Register an LB policy to act as the child policy for RLS LB policy.
 	childPolicyName := "test-child-policy" + t.Name()
-	e2e.RegisterRLSChildPolicy(childPolicyName, nil)
+	var childCloses atomic.Int32
+	e2e.RegisterRLSChildPolicy(childPolicyName, &e2e.BalancerFuncs{
+		Close: func() { childCloses.Add(1) },
+	})
 	t.Logf("Registered child policy with name %q", childPolicyName)
 
 	// Build RLS service config with header matchers and lookupService pointing to
@@ -939,7 +956,12 @@ func (s) TestDataCachePurging(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create gRPC client: %v", err)
 	}
-	defer cc.Close()
+	defer func() {
+		cc.Close()
+		if got := childCloses.Load(); got != 2 {
+			t.Errorf("Child policy closures after purge and shutdown = %d, want 2", got)
+		}
+	}()
 
 	// Make an RPC and ensure it gets routed to the test backend.
 	ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
@@ -958,8 +980,15 @@ func (s) TestDataCachePurging(t *testing.T) {
 	// Make sure an RLS request is sent out.
 	verifyRLSRequest(t, rlsReqCh, true)
 
-	// Wait for the data cache purging to happen before proceeding.
+	ticker.Reset(defaultTestShortTimeout)
 	<-dataCachePurgeDone
+	ticker.Stop()
+	if got := childCloses.Load(); got != 1 {
+		t.Errorf("Child policy closures after cache purge = %d, want 1", got)
+	}
+	if got := cc.GetState(); got != connectivity.Idle {
+		t.Fatalf("Channel state after cache purge = %v, want IDLE", got)
+	}
 
 	// Perform the same RPCs again and verify that they result in RLS requests.
 	ctxOutgoing = metadata.AppendToOutgoingContext(ctx, "n1", "v1")

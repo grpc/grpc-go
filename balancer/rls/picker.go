@@ -387,11 +387,7 @@ func (p *rlsPicker) setChildPolicyWrappersInCacheEntry(dcEntry *cacheEntry, newT
 	// then it must be reset. We construct a new list of child policies and
 	// then swap out the old list for the new one.
 	newChildPolicies := p.lb.acquireChildPolicyReferences(newTargets)
-	oldChildPolicyTargets := make([]string, len(dcEntry.childPolicyWrappers))
-	for i, cpw := range dcEntry.childPolicyWrappers {
-		oldChildPolicyTargets[i] = cpw.target
-	}
-	p.lb.releaseChildPolicyReferences(oldChildPolicyTargets)
+	p.lb.releaseChildPolicyReferences(dcEntry.childPolicyWrappers)
 	dcEntry.childPolicyWrappers = newChildPolicies
 }
 

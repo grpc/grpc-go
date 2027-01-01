@@ -142,6 +142,7 @@ func (rlsBB) Build(cc balancer.ClientConn, opts balancer.BuildOptions) balancer.
 	}
 	lb.logger = internalgrpclog.NewPrefixLogger(logger, fmt.Sprintf("[rls-experimental-lb %p] ", lb))
 	lb.dataCache = newDataCache(maxCacheSize, lb.logger, opts.Target.String())
+	lb.dataCache.onEvict = lb.releaseChildPolicyReferences
 	metricsRecorder := cc.MetricsRecorder()
 	lb.unregisterMetricHandler = metricsRecorder.RegisterAsyncReporter(lb, cacheEntriesMetric, cacheSizeMetric)
 	lb.bg = balancergroup.New(balancergroup.Options{
@@ -409,6 +410,8 @@ func (b *rlsBalancer) handleChildPolicyConfigUpdate(newCfg *lbConfig, ccs *balan
 			b.childPolicies[newCfg.defaultTarget] = cpw
 			b.bg.Add(newCfg.defaultTarget, b.childPolicyBuilder)
 			b.logger.Infof("Child policy %q added to BalancerGroup", newCfg.defaultTarget)
+		} else {
+			cpw.acquireRef()
 		}
 		if err := b.buildAndPushChildPolicyConfigs(newCfg.defaultTarget, newCfg, ccs); err != nil {
 			cpw.lamify(err)
@@ -696,13 +699,12 @@ func (b *rlsBalancer) acquireChildPolicyReferences(targets []string) []*childPol
 	return newChildPolicies
 }
 
-// releaseChildPolicyReferences releases references to childPolicyWrappers
-// corresponding to the passed in targets. If the release reference was the last
-// one, the child policy is removed from the BalancerGroup.
-func (b *rlsBalancer) releaseChildPolicyReferences(targets []string) {
+// releaseChildPolicyReferences removes child policies from the BalancerGroup
+// when their last reference is released.
+func (b *rlsBalancer) releaseChildPolicyReferences(children []*childPolicyWrapper) {
 	b.stateMu.Lock()
-	for _, target := range targets {
-		if cpw := b.childPolicies[target]; cpw.releaseRef() {
+	for _, cpw := range children {
+		if cpw.releaseRef() {
 			delete(b.childPolicies, cpw.target)
 			b.bg.Remove(cpw.target)
 		}
