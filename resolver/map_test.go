@@ -131,6 +131,30 @@ func (s) TestAddressMap_Delete(t *testing.T) {
 	}
 }
 
+func (s) TestAddressMapV2_DeleteRemovesMapKey(t *testing.T) {
+	addrMap := NewAddressMapV2[int]()
+	addrMap.Set(addr1, 1)
+	addrMap.Delete(addr1)
+	if got := len(addrMap.m); got != 0 {
+		t.Fatalf("len(addrMap.m) after deleting sole entry = %d; want 0", got)
+	}
+
+	// addr1 and addr3 share the same map key (Addr/ServerName) with different Attributes.
+	addrMap.Set(addr1, 1)
+	addrMap.Set(addr3, 3)
+	addrMap.Delete(addr1)
+	if got := len(addrMap.m); got != 1 {
+		t.Fatalf("len(addrMap.m) with one remaining entry = %d; want 1", got)
+	}
+	if got, ok := addrMap.Get(addr3); !ok || got != 3 {
+		t.Fatalf("addrMap.Get(addr3) = %v, %v; want 3, true", got, ok)
+	}
+	addrMap.Delete(addr3)
+	if got := len(addrMap.m); got != 0 {
+		t.Fatalf("len(addrMap.m) after deleting all entries = %d; want 0", got)
+	}
+}
+
 func (s) TestAddressMap_Keys(t *testing.T) {
 	addrMap := NewAddressMapV2[int]()
 	addrMap.Set(addr1, 1)
