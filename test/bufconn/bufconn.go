@@ -278,16 +278,28 @@ func (c *conn) SetReadDeadline(t time.Time) error {
 	p := c.Reader.(*pipe)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.rtimer.Stop()
-	p.rtimedout = false
-	if !t.IsZero() {
-		p.rtimer = time.AfterFunc(time.Until(t), func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.rtimedout = true
-			p.rwait.Broadcast()
-		})
+	if p.rtimer != nil {
+		p.rtimer.Stop()
 	}
+	p.rtimedout = false
+	if t.IsZero() {
+		// A timer created for a past deadline can already be waiting for the
+		// pipe mutex. Detach it so its stale callback cannot mark the cleared
+		// deadline as timed out.
+		p.rtimer = nil
+		return nil
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(t), func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.rtimer != timer {
+			return
+		}
+		p.rtimedout = true
+		p.rwait.Broadcast()
+	})
+	p.rtimer = timer
 	return nil
 }
 
@@ -295,16 +307,25 @@ func (c *conn) SetWriteDeadline(t time.Time) error {
 	p := c.Writer.(*pipe)
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.wtimer.Stop()
-	p.wtimedout = false
-	if !t.IsZero() {
-		p.wtimer = time.AfterFunc(time.Until(t), func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			p.wtimedout = true
-			p.wwait.Broadcast()
-		})
+	if p.wtimer != nil {
+		p.wtimer.Stop()
 	}
+	p.wtimedout = false
+	if t.IsZero() {
+		p.wtimer = nil
+		return nil
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(time.Until(t), func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.wtimer != timer {
+			return
+		}
+		p.wtimedout = true
+		p.wwait.Broadcast()
+	})
+	p.wtimer = timer
 	return nil
 }
 

@@ -326,3 +326,55 @@ func (s) TestDeadline(t *testing.T) {
 		}
 	}
 }
+
+func (s) TestReadDeadlineClearedAfterPastDeadline(t *testing.T) {
+	l := Listen(1024)
+	defer l.Close()
+
+	serverConnCh := make(chan net.Conn, 1)
+	go func() {
+		serverConn, err := l.Accept()
+		if err == nil {
+			serverConnCh <- serverConn
+		}
+	}()
+
+	clientConn, err := l.Dial()
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer clientConn.Close()
+
+	serverConn := <-serverConnCh
+	defer serverConn.Close()
+
+	for i := 0; i < 50; i++ {
+		if err := clientConn.SetReadDeadline(time.Unix(1, 0)); err != nil {
+			t.Fatalf("SetReadDeadline(past): %v", err)
+		}
+		if err := clientConn.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatalf("SetReadDeadline(clear): %v", err)
+		}
+
+		readErr := make(chan error, 1)
+		go func() {
+			_, err := clientConn.Read(make([]byte, 1))
+			readErr <- err
+		}()
+
+		// Give the stale, already-expired timer a chance to fire.
+		time.Sleep(2 * time.Millisecond)
+		if _, err := serverConn.Write([]byte("x")); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+
+		select {
+		case err := <-readErr:
+			if err != nil {
+				t.Fatalf("Read after cleared deadline failed on iteration %d: %v", i, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("Read timed out after deadline was cleared on iteration %d", i)
+		}
+	}
+}
