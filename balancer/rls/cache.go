@@ -168,6 +168,7 @@ type dataCache struct {
 	currentSize     int64 // Current size.
 	keys            *lru  // Cache keys maintained in lru order.
 	entries         map[cacheKey]*cacheEntry
+	onEvict         func([]*childPolicyWrapper)
 	logger          *internalgrpclog.PrefixLogger
 	shutdown        *grpcsync.Event
 	rlsServerTarget string
@@ -358,19 +359,18 @@ func (dc *dataCache) removeEntryForTesting(key cacheKey) {
 	dc.deleteAndCleanup(key, entry)
 }
 
-// deleteAndCleanup performs actions required at the time of deleting an entry
-// from the data cache.
-// - the entry is removed from the map of entries
-// - current size of the data cache is update
-// - the key is removed from the LRU
 func (dc *dataCache) deleteAndCleanup(key cacheKey, entry *cacheEntry) {
 	delete(dc.entries, key)
 	dc.currentSize -= entry.size
 	dc.keys.removeEntry(key)
-
+	if dc.onEvict != nil {
+		dc.onEvict(entry.childPolicyWrappers)
+	}
 }
 
 func (dc *dataCache) stop() {
+	// The balancer group has already closed its children.
+	dc.onEvict = nil
 	for key, entry := range dc.entries {
 		dc.deleteAndCleanup(key, entry)
 	}
