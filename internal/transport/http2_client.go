@@ -1163,9 +1163,10 @@ func (t *http2Client) write(s *ClientStream, hdr []byte, data mem.BufferSlice, o
 	df := &dataFrame{
 		streamID:  s.id,
 		endStream: opts.Last,
-		h:         hdr,
+		hdr:       newMessageHeader(hdr),
 		data:      data,
 	}
+	df.h = df.hdr.bytes()
 	dataLen := data.Len()
 	if hdr != nil || dataLen != 0 { // If it's not an empty data frame, check quota.
 		if err := s.wq.get(int32(len(hdr) + dataLen)); err != nil {

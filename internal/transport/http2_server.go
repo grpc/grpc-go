@@ -1212,7 +1212,7 @@ func (t *http2Server) writeStatus(s *ServerStream, st *status.Status) error {
 
 // Write converts the data into HTTP2 data frame and sends it out. Non-nil error
 // is returns if it fails (e.g., framing error, transport error).
-func (t *http2Server) write(s *ServerStream, hdr []byte, data mem.BufferSlice, _ *WriteOptions) error {
+func (t *http2Server) write(s *ServerStream, hdr messageHeader, data mem.BufferSlice, _ *WriteOptions) error {
 	if !s.isHeaderSent() { // Headers haven't been written yet.
 		if err := t.writeHeader(s, nil); err != nil {
 			return err
@@ -1226,12 +1226,13 @@ func (t *http2Server) write(s *ServerStream, hdr []byte, data mem.BufferSlice, _
 
 	df := &dataFrame{
 		streamID:    s.id,
-		h:           hdr,
+		hdr:         hdr,
 		data:        data,
 		onEachWrite: t.setResetPingStrikes,
 	}
+	df.h = df.hdr.bytes()
 	dataLen := data.Len()
-	if err := s.wq.get(int32(len(hdr) + dataLen)); err != nil {
+	if err := s.wq.get(int32(len(df.h) + dataLen)); err != nil {
 		return t.streamContextErr(s)
 	}
 	data.Ref()

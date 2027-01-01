@@ -33,7 +33,7 @@ import (
 type PreparedMsg struct {
 	// Struct for preparing msg before sending them
 	encodedData mem.BufferSlice
-	hdr         []byte
+	hdr         [headerLen]byte
 	payload     mem.BufferSlice
 	pf          payloadFormat
 }

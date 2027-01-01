@@ -770,7 +770,7 @@ type ServerTransport interface {
 type internalServerTransport interface {
 	ServerTransport
 	writeHeader(s *ServerStream, md metadata.MD) error
-	write(s *ServerStream, hdr []byte, data mem.BufferSlice, opts *WriteOptions) error
+	write(s *ServerStream, hdr messageHeader, data mem.BufferSlice, opts *WriteOptions) error
 	writeStatus(s *ServerStream, st *status.Status) error
 	incrMsgRecv()
 	adjustWindow(s *ServerStream, n uint32)

@@ -1064,6 +1064,14 @@ func (cs *clientStream) bufferForRetryLocked(sz int, op func(a *csAttempt) error
 	cs.replayBuffer = append(cs.replayBuffer, replayOp{op: op, cleanup: cleanup})
 }
 
+// sendMsgOp returns an op that sends a message. Sending and buffering need
+// separate ops: a shared one would be heap allocated for every message.
+func sendMsgOp(m any, hdr [headerLen]byte, payld mem.BufferSlice, dataLength, payloadLength int) func(*csAttempt) error {
+	return func(a *csAttempt) error {
+		return a.sendMsg(m, hdr, payld, dataLength, payloadLength)
+	}
+}
+
 func (cs *clientStream) SendMsg(m any) (err error) {
 	defer func() {
 		if err != nil && err != io.EOF {
@@ -1107,17 +1115,14 @@ func (cs *clientStream) SendMsg(m any) (err error) {
 	// always take an extra ref in case data == payload (i.e. when the data isn't
 	// compressed). The original ref will always be freed by the deferred free above.
 	payload.Ref()
-	op := func(a *csAttempt) error {
-		return a.sendMsg(m, hdr, payload, dataLen, payloadLen)
-	}
 
 	// onSuccess is invoked when the op is captured for a subsequent retry. If the
 	// stream was established by a previous message and therefore retries are
 	// disabled, onSuccess will not be invoked, and payloadRef can be freed
 	// immediately.
 	onSuccessCalled := false
-	err = cs.withRetry(op, func() {
-		cs.bufferForRetryLocked(len(hdr)+payloadLen, op, payload.Free)
+	err = cs.withRetry(sendMsgOp(m, hdr, payload, dataLen, payloadLen), func() {
+		cs.bufferForRetryLocked(len(hdr)+payloadLen, sendMsgOp(m, hdr, payload, dataLen, payloadLen), payload.Free)
 		onSuccessCalled = true
 	})
 	if !onSuccessCalled {
@@ -1261,7 +1266,7 @@ func (cs *clientStream) finish(err error) {
 	cs.cancel()
 }
 
-func (a *csAttempt) sendMsg(m any, hdr []byte, payld mem.BufferSlice, dataLength, payloadLength int) error {
+func (a *csAttempt) sendMsg(m any, hdr [headerLen]byte, payld mem.BufferSlice, dataLength, payloadLength int) error {
 	cs := a.cs
 	if a.trInfo != nil {
 		a.mu.Lock()
@@ -1270,7 +1275,7 @@ func (a *csAttempt) sendMsg(m any, hdr []byte, payld mem.BufferSlice, dataLength
 		}
 		a.mu.Unlock()
 	}
-	if err := a.transportStream.Write(hdr, payld, &transport.WriteOptions{Last: !cs.desc.ClientStreams}); err != nil {
+	if err := a.transportStream.Write(hdr[:], payld, &transport.WriteOptions{Last: !cs.desc.ClientStreams}); err != nil {
 		return io.EOF
 	}
 	if a.statsHandler != nil {
@@ -1631,7 +1636,7 @@ func (as *addrConnStream) SendMsg(m any) (err error) {
 		return status.Errorf(codes.ResourceExhausted, "trying to send message larger than max (%d vs. %d)", payload.Len(), *as.callInfo.maxSendMessageSize)
 	}
 
-	if err := as.transportStream.Write(hdr, payload, &transport.WriteOptions{Last: !as.desc.ClientStreams}); err != nil {
+	if err := as.transportStream.Write(hdr[:], payload, &transport.WriteOptions{Last: !as.desc.ClientStreams}); err != nil {
 		return io.EOF
 	}
 
@@ -1907,7 +1912,7 @@ func (ss *serverStream) SendMsg(m any) (err error) {
 	if payloadLen > ss.maxSendMessageSize {
 		return status.Errorf(codes.ResourceExhausted, "trying to send message larger than max (%d vs. %d)", payloadLen, ss.maxSendMessageSize)
 	}
-	if err := ss.s.Write(hdr, payload, &transport.WriteOptions{Last: false}); err != nil {
+	if err := ss.s.Write(hdr[:], payload, &transport.WriteOptions{Last: false}); err != nil {
 		return toRPCErr(err)
 	}
 
@@ -2036,7 +2041,7 @@ func MethodFromServerStream(stream ServerStream) (string, bool) {
 // compression was made and therefore whether the payload needs to be freed in
 // addition to the returned data. Freeing the payload if the returned boolean is
 // false can lead to undefined behavior.
-func prepareMsg(m any, codec baseCodec, cp Compressor, comp encoding.Compressor, pool mem.BufferPool) (hdr []byte, data, payload mem.BufferSlice, pf payloadFormat, err error) {
+func prepareMsg(m any, codec baseCodec, cp Compressor, comp encoding.Compressor, pool mem.BufferPool) (hdr [headerLen]byte, data, payload mem.BufferSlice, pf payloadFormat, err error) {
 	if preparedMsg, ok := m.(*PreparedMsg); ok {
 		return preparedMsg.hdr, preparedMsg.encodedData, preparedMsg.payload, preparedMsg.pf, nil
 	}
@@ -2044,12 +2049,12 @@ func prepareMsg(m any, codec baseCodec, cp Compressor, comp encoding.Compressor,
 	// Marshal and Compress the data at this point
 	data, err = encode(codec, m)
 	if err != nil {
-		return nil, nil, nil, 0, err
+		return hdr, nil, nil, 0, err
 	}
 	compData, pf, err := compress(data, cp, comp, pool)
 	if err != nil {
 		data.Free()
-		return nil, nil, nil, 0, err
+		return hdr, nil, nil, 0, err
 	}
 	hdr, payload = msgHeader(data, compData, pf)
 	return hdr, data, payload, pf, nil

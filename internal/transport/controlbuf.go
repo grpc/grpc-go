@@ -223,13 +223,30 @@ type earlyAbortStream struct {
 // frame. It is never queued on the client.
 func (*earlyAbortStream) isTransportResponseFrame(s side) bool { return s == serverSide }
 
+// messageHeader holds the header of a gRPC message, if any. It is passed by
+// value to avoid a heap allocation.
+type messageHeader struct {
+	buf [5]byte
+	len uint8
+}
+
+func newMessageHeader(hdr []byte) (h messageHeader) {
+	h.len = uint8(copy(h.buf[:], hdr))
+	return h
+}
+
+func (h *messageHeader) bytes() []byte {
+	return h.buf[:h.len]
+}
+
 type dataFrame struct {
 	nonTransportResponseFrame
 	streamID   uint32
 	endStream  bool
-	h          []byte
-	data       mem.BufferSlice
+	hdr        messageHeader
 	processing bool
+	h          []byte // unwritten part of hdr
+	data       mem.BufferSlice
 	// onEachWrite is called every time
 	// a part of data is written out.
 	onEachWrite func()
