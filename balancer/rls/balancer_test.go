@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -584,8 +585,16 @@ func (s) TestConfigUpdate_DataCacheSizeDecrease(t *testing.T) {
 	overrideAdaptiveThrottler(t, neverThrottlingThrottler())
 
 	// Register an LB policy to act as the child policy for RLS LB policy.
+	childPolicyClosed := make(chan struct{}, 10)
 	childPolicyName := "test-child-policy" + t.Name()
-	e2e.RegisterRLSChildPolicy(childPolicyName, nil)
+	e2e.RegisterRLSChildPolicy(childPolicyName, &e2e.BalancerFuncs{
+		Close: func() {
+			select {
+			case childPolicyClosed <- struct{}{}:
+			default:
+			}
+		},
+	})
 	t.Logf("Registered child policy with name %q", childPolicyName)
 
 	// Build RLS service config with header matchers.
@@ -649,6 +658,15 @@ func (s) TestConfigUpdate_DataCacheSizeDecrease(t *testing.T) {
 
 	<-clientConnUpdateDone
 
+	// Evicting a cache entry should release its reference to the child policy.
+	// If this was the last reference, the child policy is removed from the
+	// BalancerGroup and closed.
+	select {
+	case <-childPolicyClosed:
+	case <-time.After(defaultTestTimeout):
+		t.Fatal("Timeout waiting for evicted child policy to be closed")
+	}
+
 	// Make an RPC to match the cache entry which got evicted above, and expect
 	// an RLS request to be made to fetch the targets.
 	ctxOutgoing = metadata.AppendToOutgoingContext(ctx, "n1", "v1")
@@ -673,7 +691,23 @@ func (cc *stateCapturingCC) UpdateState(bs balancer.State) {
 func newStateCapturingCC(cc balancer.ClientConn) *stateCapturingCC {
 	return &stateCapturingCC{
 		ClientConn: cc,
-		stateCh:    make(chan balancer.State, 10), // Some operations result in multiple UpdateState calls.
+		stateCh:    make(chan balancer.State, 100), // Some operations result in multiple UpdateState calls.
+	}
+}
+
+// waitForBalancerState waits until the given connectivity state is received on
+// the channel, failing the test if the context expires first.
+func waitForBalancerState(ctx context.Context, t *testing.T, stateCh <-chan balancer.State, want connectivity.State) {
+	t.Helper()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("Timeout waiting for RLS LB policy to report state %s", want)
+		case got := <-stateCh:
+			if got.ConnectivityState == want {
+				return
+			}
+		}
 	}
 }
 
@@ -907,7 +941,12 @@ func (s) TestDataCachePurging(t *testing.T) {
 	// Override the data cache purge hook to get notified.
 	dataCachePurgeDone := make(chan struct{}, 1)
 	origDataCachePurgeHook := dataCachePurgeHook
-	dataCachePurgeHook = func() { dataCachePurgeDone <- struct{}{} }
+	dataCachePurgeHook = func() {
+		select {
+		case dataCachePurgeDone <- struct{}{}:
+		default:
+		}
+	}
 	defer func() { dataCachePurgeHook = origDataCachePurgeHook }()
 
 	// Start an RLS server and set the throttler to never throttle requests.
@@ -915,8 +954,18 @@ func (s) TestDataCachePurging(t *testing.T) {
 	overrideAdaptiveThrottler(t, neverThrottlingThrottler())
 
 	// Register an LB policy to act as the child policy for RLS LB policy.
+	// Record invocations of Close() to verify that evicted cache entries
+	// release their references to child policies.
+	childPolicyClosed := make(chan struct{}, 10)
 	childPolicyName := "test-child-policy" + t.Name()
-	e2e.RegisterRLSChildPolicy(childPolicyName, nil)
+	e2e.RegisterRLSChildPolicy(childPolicyName, &e2e.BalancerFuncs{
+		Close: func() {
+			select {
+			case childPolicyClosed <- struct{}{}:
+			default:
+			}
+		},
+	})
 	t.Logf("Registered child policy with name %q", childPolicyName)
 
 	// Build RLS service config with header matchers and lookupService pointing to
@@ -932,8 +981,37 @@ func (s) TestDataCachePurging(t *testing.T) {
 		return &rlstest.RouteLookupResponse{Resp: &rlspb.RouteLookupResponse{Targets: []string{backendAddress}}}
 	})
 
+	// Register a top-level wrapping balancer which forwards calls to the RLS
+	// LB policy, and captures its state updates.
+	topLevelBalancerName := t.Name() + "top-level"
+	var ccWrapper *stateCapturingCC
+	stub.Register(topLevelBalancerName, stub.BalancerFuncs{
+		Init: func(bd *stub.BalancerData) {
+			ccWrapper = newStateCapturingCC(bd.ClientConn)
+			bd.ChildBalancer = balancer.Get(Name).Build(ccWrapper, bd.BuildOptions)
+		},
+		ParseConfig: func(sc json.RawMessage) (serviceconfig.LoadBalancingConfig, error) {
+			parser := balancer.Get(Name).(balancer.ConfigParser)
+			return parser.ParseConfig(sc)
+		},
+		UpdateClientConnState: func(bd *stub.BalancerData, ccs balancer.ClientConnState) error {
+			return bd.ChildBalancer.UpdateClientConnState(ccs)
+		},
+		Close: func(bd *stub.BalancerData) {
+			bd.ChildBalancer.Close()
+		},
+	})
+
 	// Register a manual resolver and push the RLS service config through it.
-	r := startManualResolverWithConfig(t, rlsConfig)
+	scJSON, err := rlsConfig.ServiceConfigJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	scJSON = strings.Replace(scJSON, `"rls_experimental"`, fmt.Sprintf("%q", topLevelBalancerName), 1)
+	sc := internal.ParseServiceConfig.(func(string) *serviceconfig.ParseResult)(scJSON)
+	r := manual.NewBuilderWithScheme("rls-e2e")
+	r.InitialState(resolver.State{ServiceConfig: sc})
+	t.Cleanup(r.Close)
 
 	cc, err := grpc.NewClient(r.Scheme()+":///", grpc.WithResolvers(r), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -958,8 +1036,26 @@ func (s) TestDataCachePurging(t *testing.T) {
 	// Make sure an RLS request is sent out.
 	verifyRLSRequest(t, rlsReqCh, true)
 
+	// Wait for the RLS LB policy to report READY before the cache entries are
+	// evicted.
+	waitForBalancerState(ctx, t, ccWrapper.stateCh, connectivity.Ready)
+
 	// Wait for the data cache purging to happen before proceeding.
 	<-dataCachePurgeDone
+
+	// Both cache entries have expired and are evicted by the periodic purge.
+	// When the last cache entry is evicted, the child policy should be removed
+	// from the BalancerGroup and closed. This verifies that evicting cache
+	// entries releases references to child policies.
+	select {
+	case <-childPolicyClosed:
+	case <-time.After(defaultTestTimeout):
+		t.Fatal("Timeout waiting for child policy to be closed after cache entries were evicted")
+	}
+
+	// With no cache entries and no default target configured, the RLS LB policy
+	// should report IDLE.
+	waitForBalancerState(ctx, t, ccWrapper.stateCh, connectivity.Idle)
 
 	// Perform the same RPCs again and verify that they result in RLS requests.
 	ctxOutgoing = metadata.AppendToOutgoingContext(ctx, "n1", "v1")
