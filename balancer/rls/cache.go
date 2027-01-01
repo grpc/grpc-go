@@ -172,6 +172,11 @@ type dataCache struct {
 	shutdown        *grpcsync.Event
 	rlsServerTarget string
 
+	// releaseChildPolicyRefs is invoked with the targets of child policies
+	// referenced by cache entries that are evicted. It is set by the RLS LB
+	// policy and is called with the cache lock held.
+	releaseChildPolicyRefs func([]string)
+
 	// Read only after initialization.
 	grpcTarget string
 	uuid       string
@@ -207,6 +212,7 @@ func (dc *dataCache) resize(size int64) (backoffCancelled bool) {
 	}
 
 	backoffCancelled = false
+	var evictedChildPolicyTargets []string
 	for dc.currentSize > size {
 		key := dc.keys.getLeastRecentlyUsed()
 		entry, ok := dc.entries[key]
@@ -237,9 +243,10 @@ func (dc *dataCache) resize(size int64) (backoffCancelled bool) {
 				backoffCancelled = true
 			}
 		}
-		dc.deleteAndCleanup(key, entry)
+		evictedChildPolicyTargets = append(evictedChildPolicyTargets, dc.deleteAndCleanup(key, entry)...)
 	}
 	dc.maxSize = size
+	dc.releaseChildPolicyReferences(evictedChildPolicyTargets)
 	return backoffCancelled
 }
 
@@ -256,6 +263,7 @@ func (dc *dataCache) evictExpiredEntries() bool {
 	}
 
 	evicted := false
+	var evictedChildPolicyTargets []string
 	for key, entry := range dc.entries {
 		// Only evict entries for which both the data expiration time and
 		// backoff expiration time fields are in the past.
@@ -263,9 +271,10 @@ func (dc *dataCache) evictExpiredEntries() bool {
 		if entry.expiryTime.After(now) || entry.backoffExpiryTime.After(now) {
 			continue
 		}
-		dc.deleteAndCleanup(key, entry)
+		evictedChildPolicyTargets = append(evictedChildPolicyTargets, dc.deleteAndCleanup(key, entry)...)
 		evicted = true
 	}
+	dc.releaseChildPolicyReferences(evictedChildPolicyTargets)
 	return evicted
 }
 
@@ -361,16 +370,38 @@ func (dc *dataCache) removeEntryForTesting(key cacheKey) {
 // deleteAndCleanup performs actions required at the time of deleting an entry
 // from the data cache.
 // - the entry is removed from the map of entries
-// - current size of the data cache is update
+// - current size of the data cache is updated
 // - the key is removed from the LRU
-func (dc *dataCache) deleteAndCleanup(key cacheKey, entry *cacheEntry) {
+// - the entry's child policy wrappers are cleared
+//
+// The return value contains the targets of the child policies referenced by
+// the deleted entry. The caller must release the references to these child
+// policies exactly once. Clearing the wrappers on the entry ensures that a
+// subsequent deletion of the same entry does not release the references again.
+func (dc *dataCache) deleteAndCleanup(key cacheKey, entry *cacheEntry) []string {
 	delete(dc.entries, key)
 	dc.currentSize -= entry.size
 	dc.keys.removeEntry(key)
 
+	targets := make([]string, 0, len(entry.childPolicyWrappers))
+	for _, cpw := range entry.childPolicyWrappers {
+		targets = append(targets, cpw.target)
+	}
+	entry.childPolicyWrappers = nil
+	return targets
+}
+
+// releaseChildPolicyReferences releases references to the child policies
+// corresponding to the given targets. Caller must hold the cache lock.
+func (dc *dataCache) releaseChildPolicyReferences(targets []string) {
+	if dc.releaseChildPolicyRefs != nil && len(targets) > 0 {
+		dc.releaseChildPolicyRefs(targets)
+	}
 }
 
 func (dc *dataCache) stop() {
+	// The RLS LB policy closes all child policies when it is closed, so there
+	// is no need to release child policy references here.
 	for key, entry := range dc.entries {
 		dc.deleteAndCleanup(key, entry)
 	}
