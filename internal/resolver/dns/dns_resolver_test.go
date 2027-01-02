@@ -47,7 +47,6 @@ import (
 )
 
 const (
-	txtBytesLimit           = 255
 	defaultTestTimeout      = 10 * time.Second
 	defaultTestShortTimeout = 10 * time.Millisecond
 
@@ -564,6 +563,65 @@ func (s) TestDNSResolver_Basic(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
 			defer cancel()
 			verifyUpdateFromResolver(ctx, t, stateCh, test.want)
+		})
+	}
+}
+
+// Tests the case where the service config name has multiple TXT records.
+// Verifies that the first record with the "grpc_config=" attribute is used, and
+// that the other records are ignored.
+func (s) TestDNSResolver_MultipleTXTRecords(t *testing.T) {
+	const (
+		target         = "foo.bar.com"
+		goodRecord     = "grpc_config=" + txtRecordGood
+		otherRecord    = `grpc_config=[{"serviceConfig":{"loadBalancingPolicy": "grpclb"}}]`
+		unrelatedValue = "v=spf1 -all"
+	)
+	tests := []struct {
+		name       string
+		txtRecords []string
+		wantSC     string
+	}{
+		{
+			name:       "unrelated record before service config",
+			txtRecords: []string{unrelatedValue, goodRecord},
+			wantSC:     scJSON,
+		},
+		{
+			name:       "unrelated record after service config",
+			txtRecords: []string{goodRecord, unrelatedValue},
+			wantSC:     scJSON,
+		},
+		{
+			name:       "multiple service configs",
+			txtRecords: []string{goodRecord, otherRecord},
+			wantSC:     scJSON,
+		},
+		{
+			name:       "no service config",
+			txtRecords: []string{unrelatedValue, "foo=bar"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			overrideTimeAfterFunc(t, 2*defaultTestTimeout)
+			overrideNetResolver(t, &testNetResolver{
+				hostLookupTable: map[string][]string{target: {"1.2.3.4"}},
+				txtLookupTable:  map[string][]string{"_grpc_config." + target: test.txtRecords},
+			})
+			_, stateCh, _ := buildResolverWithTestClientConn(t, target)
+
+			want := resolverUpdate{
+				addrs:     []resolver.Address{{Addr: "1.2.3.4" + colonDefaultPort}},
+				endpoints: []resolver.Endpoint{{Addresses: []resolver.Address{{Addr: "1.2.3.4" + colonDefaultPort}}}},
+			}
+			if test.wantSC != "" {
+				want.serviceConfig = mustParseServiceConfig(t, test.wantSC)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), defaultTestTimeout)
+			defer cancel()
+			verifyUpdateFromResolver(ctx, t, stateCh, want)
 		})
 	}
 }
