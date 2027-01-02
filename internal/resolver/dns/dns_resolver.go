@@ -301,21 +301,18 @@ func (d *dnsResolver) lookupTXT(ctx context.Context) *serviceconfig.ParseResult 
 		}
 		return nil
 	}
-	var res string
-	for _, s := range ss {
-		res += s
-	}
 
-	// TXT record must have "grpc_config=" attribute in order to be used as
-	// service config.
-	if !strings.HasPrefix(res, txtAttribute) {
-		logger.Warningf("dns: TXT record %v missing %v attribute", res, txtAttribute)
-		// This is not an error; it is the equivalent of not having a service
-		// config.
-		return nil
+	// Each string is a complete TXT record. A record must have the
+	// "grpc_config=" attribute in order to be used as service config. Use the
+	// first such record and ignore the others.
+	for _, s := range ss {
+		if sc, ok := strings.CutPrefix(s, txtAttribute); ok {
+			return d.cc.ParseServiceConfig(canaryingSC(sc))
+		}
 	}
-	sc := canaryingSC(strings.TrimPrefix(res, txtAttribute))
-	return d.cc.ParseServiceConfig(sc)
+	logger.Warningf("dns: TXT records %q missing %v attribute", ss, txtAttribute)
+	// This is not an error; it is the equivalent of not having a service config.
+	return nil
 }
 
 func (d *dnsResolver) lookupHost(ctx context.Context) ([]resolver.Address, error) {

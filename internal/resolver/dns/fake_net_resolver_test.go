@@ -104,23 +104,12 @@ func (tr *testNetResolver) UpdateTXTLookupTable(table map[string][]string) {
 	tr.mu.Unlock()
 }
 
-// txtRecordServiceConfig generates a slice of strings (aggregately representing
-// a single service config file) for the input config string, that represents
-// the result from a real DNS TXT record lookup.
+// txtRecordServiceConfig returns the result of a DNS TXT record lookup for a
+// name with a single TXT record that holds the input service config.
 func txtRecordServiceConfig(cfg string) []string {
 	// In DNS, service config is encoded in a TXT record via the mechanism
-	// described in RFC-1464 using the attribute name grpc_config.
-	b := append([]byte("grpc_config="), []byte(cfg)...)
-
-	// Split b into multiple strings, each with a max of 255 bytes, which is
-	// the DNS TXT record limit.
-	var r []string
-	for i := 0; i < len(b); i += txtBytesLimit {
-		if i+txtBytesLimit > len(b) {
-			r = append(r, string(b[i:]))
-		} else {
-			r = append(r, string(b[i:i+txtBytesLimit]))
-		}
-	}
-	return r
+	// described in RFC-1464 using the attribute name grpc_config. A record
+	// longer than 255 bytes is split into multiple strings, which
+	// net.Resolver.LookupTXT concatenates into one string per record.
+	return []string{"grpc_config=" + cfg}
 }
